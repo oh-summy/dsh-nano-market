@@ -36,6 +36,11 @@ const zh = {
   statusRunning: "隧道运行中",
   statusStopped: "隧道已停止——远程入口关闭，无链接也无需密码",
   statusReading: "隧道状态读取中…",
+  faultTitle: "隧道故障",
+  upstreamDown: "DSH 上游未就绪（127.0.0.1:3080 无响应）：远端访问会被挡住，等 DSH web 起来即可。",
+  notifyFaultTitle: "飞书通知未送达",
+  faultHintNetwork: "看着像网络/代理问题：把 api.trycloudflare.com 加进直连规则，或关掉代理的 TUN 模式后再试。",
+  faultHintGeneric: "先看下方事件日志的详情；必要时在这里「停止远程访问」再「启动远程访问」。",
   stop: "停止远程访问",
   start: "启动远程访问",
   stopping: "正在停止…",
@@ -141,6 +146,11 @@ const en = {
   statusRunning: "Tunnel running",
   statusStopped: "Tunnel stopped — the remote entrance is closed; no link and no password needed",
   statusReading: "Reading tunnel status…",
+  faultTitle: "Tunnel fault",
+  upstreamDown: "DSH upstream is not ready (127.0.0.1:3080 not responding): remote access is blocked until dsh web is up.",
+  notifyFaultTitle: "Feishu notification not delivered",
+  faultHintNetwork: "Looks like a network/proxy problem: add api.trycloudflare.com to the direct rules, or turn the proxy's TUN mode off and retry.",
+  faultHintGeneric: "Check the event log below for details; if needed, stop and start remote access from this page.",
   stop: "Stop remote access",
   start: "Start remote access",
   stopping: "Stopping…",
@@ -267,6 +277,8 @@ const RC_CSS = `
 .rc-link:hover{text-decoration:underline}
 .rc-msg{color:var(--dsw-alias-label-secondary);font-size:13px;min-height:18px;margin:0}
 .rc-msg.err{color:var(--dsw-alias-state-error-primary)}
+.rc-fault{border:1px solid rgba(220,38,38,.35);background:rgba(220,38,38,.08);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:4px}
+.rc-fault .rc-msg{white-space:pre-wrap;word-break:break-word;min-height:0}
 .rc-danger{color:var(--dsw-alias-state-error-primary)}
 .rc-sec{font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);text-transform:uppercase;letter-spacing:.05em;margin:10px 0 0}
 .rc-events{border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:10px 12px;max-height:200px;overflow:auto;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-3);display:flex;flex-direction:column;gap:2px}
@@ -490,11 +502,25 @@ function RemoteManager({ t: hostT, locale }) {
       : state ? jsx(P.Tag, { tone: state.running ? "success" : "neutral", children: state.running ? t("statusRunning") : t("statusStopped") })
       : null,
     state?.running
-      ? jsx(P.Button, { variant: "outline", size: "sm", className: "rc-danger", disabled: busy, onClick: () => act("/rc-api/toggle", t("stopping")), children: t("stop") })
+      ? jsx(P.Button, { variant: "outline", size: "sm", className: "rc-danger", disabled: busy, onClick: () => act("/rc-api/toggle", t("stopping"), { enabled: false }), children: t("stop") })
       : state
-        ? jsx(P.Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => act("/rc-api/toggle", t("starting")), children: t("start") })
+        ? jsx(P.Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => act("/rc-api/toggle", t("starting"), { enabled: true }), children: t("start") })
         : null,
   ] });
+
+  // 故障横幅（事故 2026-11-28 后新增）：把失败原因直接摆出来——
+  // 用户最需要知道的是「不是你插件坏了，是本机代理把 Cloudflare 域名劫持了」。
+  // 提示语要看故障类型：网络/代理类的才给「加直连规则」的建议，
+  // 其他故障给通用建议——一律套代理提示会误导人（复审 P2-14）。
+  const faultText = [state?.lastError, state?.notifyError].filter(Boolean).join(" ");
+  const networkish = /连接|DNS|超时|拒绝|代理|reset|refused|timeout|fetch failed/i.test(faultText);
+  const upstreamDown = state && state.upstreamReady === false;
+  const faultRow = (state?.lastError || state?.notifyError || upstreamDown) ? jsx("div", { className: "rc-fault", role: "alert", children: [
+    state?.lastError ? jsx("p", { className: "rc-msg err", children: t("faultTitle") + "：" + state.lastError }) : null,
+    state?.notifyError ? jsx("p", { className: "rc-msg err", children: t("notifyFaultTitle") + "：" + state.notifyError }) : null,
+    upstreamDown ? jsx("p", { className: "rc-msg err", children: t("upstreamDown") }) : null,
+    jsx("p", { className: "rc-msg", children: t(networkish ? "faultHintNetwork" : "faultHintGeneric") }),
+  ] }) : null;
 
   const urlRow = state?.running && state.url ? jsxs("div", { className: "rc-row", children: [
     jsx("a", { className: "rc-link", target: "_blank", href: state.url, children: state.url }),
@@ -609,6 +635,7 @@ function RemoteManager({ t: hostT, locale }) {
     jsx("style", { children: RC_CSS }),
     errorRow,
     statusRow,
+    faultRow,
     autoStartRow,
     urlRow,
     passwordRow,

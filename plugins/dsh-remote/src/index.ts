@@ -4,7 +4,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
 import crypto from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,11 +17,26 @@ const RUN_DIR = join(homedir(), ".remote-control", "run-plugin");
 
 const UPSTREAM_HOST = "127.0.0.1:3080"; // DSH web 的 authority（Host 头必须是裸 host:port，不能带 scheme）
 const UPSTREAM = "http://" + UPSTREAM_HOST; // Caddy 的上游
-const TUNNEL_ENTRY = "http://127.0.0.1:4080"; // cloudflared 的 --url 指向 Caddy 门（绝不直连 DSH）
-const GATE_PORT = 4080;
+const GATE_PORT = 4080; // 密码门端口（Caddy 站点 + cloudflared 目标都从它派生，别再各写一份）
+const TUNNEL_ENTRY = `http://127.0.0.1:${GATE_PORT}`; // cloudflared 的 --url 指向 Caddy 门（绝不直连 DSH）
 const LOGIN_PORT = 9091;
 const URL_TIMEOUT_MS = 45_000;
 const RESPAWN_DELAY_MS = 5_000;
+// 重拉退避上限（事故 2026-11-28：隧道起不来时固定 5s 死循环，纯烧网络 + 刷飞书）
+const RESPAWN_MAX_DELAY_MS = 60_000;
+// 同一次持续故障的 down 通知闸门：最多 10 分钟一条（原来每 5 秒一条 → 飞书刷屏）
+const DOWN_NOTIFY_INTERVAL_MS = 10 * 60_000;
+// 隧道地址轮询间隔
+const URL_POLL_MS = 2_000;
+// 稳定窗口：隧道连续存活这么久才算「已恢复」（抖动场景永远走不到 → 不会刷「已恢复」）
+const STABILITY_MS = 30_000;
+// 故障事件（incident）收尾窗口：连续健康这么久，事件才关闭、闸门才复位。
+// 事件未关闭前「已断开」「已恢复」各只推一条 —— 抖动风暴下最多两条，绝不成对刷屏。
+const INCIDENT_CLOSE_MS = 10 * 60_000;
+// 事件收尾巡检间隔
+const INCIDENT_WATCHDOG_MS = 15_000;
+// 上游存活探测缓存时长（/rc-auth 用，避免每次远端请求都去连一次 3080）
+const UPSTREAM_CHECK_TTL_MS = 1_500;
 const LOGIN_LOCK_MS = 300_000;
 const LOGIN_MAX_FAILS = 5;
 const REVEAL_FREQ_MS = 60_000;
@@ -188,10 +203,28 @@ async function readBody(req: http.IncomingMessage, limit = BODY_LIMIT): Promise<
 
 const events: Array<{ time: string; type: string; detail: string }> = [];
 
+// 读回上一段进程留下的事件（重启不该把排查线索清零——复审 A-P2-4 / B-P2-5）
+function loadEvents(): void {
+  try {
+    const prev = JSON.parse(readFileSync(join(RUN_DIR, "events.json"), "utf8"));
+    if (!Array.isArray(prev)) return;
+    for (const e of prev.slice(0, 20)) {
+      if (e && typeof e.time === "string" && typeof e.detail === "string") {
+        events.push({ time: e.time, type: String(e.type || ""), detail: e.detail });
+      }
+    }
+  } catch { /* 没有或坏了 → 从空开始 */ }
+}
+
 function pushEvent(type: string, detail: string) {
   events.unshift({ time: new Date().toISOString().replace("T", " ").slice(0, 19), type, detail });
   if (events.length > 20) events.pop();
-  try { writeFileSync(join(RUN_DIR, "events.json"), JSON.stringify(events, null, 2)); } catch { /* best effort */ }
+  // 原子写（复审 P2-12）：直写会在崩溃时留下半截 JSON，管理页与测试都 JSON.parse 失败
+  try {
+    const tmp = join(RUN_DIR, "events.json.tmp");
+    writeFileSync(tmp, JSON.stringify(events, null, 2));
+    renameSync(tmp, join(RUN_DIR, "events.json"));
+  } catch { /* best effort */ }
 }
 
 // ---------- module state ----------
@@ -219,15 +252,38 @@ export function verifySession(token: string, secret: string, now = Date.now()): 
 }
 let dshSessionSecret = ""; // DSH 的 browser-session secret（签 dsh-auth-* cookie，读自凭据缝文件）
 let password = "";
-let caddyChild: ChildProcess | null = null;
-let cloudflaredChild: ChildProcess | null = null;
-let loginServer: http.Server | null = null;
+// ---------- 代（generation）隔离 ----------
+// 复审 B-P0-1/P0-2：句柄原先是模块级变量，条目重载（HMR/patchReload live）时
+// 「上一代的 disposer」会杀掉**新一代**的子进程并关掉新一代的管理面，
+// 而上一代的子进程反而变成孤儿占着 4080 → 插件彻底哑火、且每次重载泄漏一个 9091 listener。
+// 现在每个 fiber 代持有自己的句柄：disposer 只收自己那一代；新一代启动时先把上一代收干净。
+interface GenState {
+  dead: boolean;
+  caddy: ChildProcess | null;
+  tunnel: ChildProcess | null;
+  server: http.Server | null;
+}
+let gen: GenState = { dead: false, caddy: null, tunnel: null, server: null };
 let urlTimer: NodeJS.Timeout | null = null;
 let stopping = false; // 命令式停止中：子进程 exit 回调不得当作崩溃重拉
 let fiberAlive: (() => boolean) | null = null; // 当前 fiber 的生命旗标（spawn 系函数经它判定是否续命）
 const timers = new Set<NodeJS.Timeout>(); // respawn 定时器登记：disposer 统一清理（第 2 轮自审 P0-1）
 const failCounts = new Map<string, { count: number; until: number }>();
 const revealAt = new Map<string, number>();
+let failStreak = 0; // 连续失败次数（退避用；事件关闭后清零）
+let stabilityTimer: NodeJS.Timeout | null = null; // 稳定窗口定时器（确认恢复用）
+let gateFailStreak = 0; // 密码门（caddy）侧连续失败次数——与隧道侧各算各的
+let caddyStartedAt = 0; // 密码门本次启动时刻（判断「稳定跑过一分钟」）
+let cloudflaredStartedAt = 0; // 隧道本次启动时刻（稳定窗口要「同一个进程连续存活够久」）
+let lastFailReason = ""; // 最近一次失败原因（管理面展示 + 通知正文）
+let lastNotifyError = ""; // 最近一次飞书投递失败原因——「为什么我没收到消息」要能在页面上看到
+// 故障事件（incident）状态机：从第一次失败起，到连续健康 INCIDENT_CLOSE_MS 为止算一次事件。
+// 事件内「已断开」「已恢复」各只推一条 —— 抖动风暴（隧道起来就死）不会成对刷屏。
+// 事故 2026-11-28 的旧实现把闸门绑在「上次通知时间」上，恢复时清零 → 抖动时闸门等于没有。
+let incident = newIncidentState();
+let incidentTimer: NodeJS.Timeout | null = null; // 事件收尾巡检定时器
+let upstreamReady = true; // DSH 上游 3080 是否可达（/rc-auth 探测）
+let upstreamCheckedAt = 0; // 上次探测时间戳
 
 function notifyText(): string {
   return password; // 换址通知必带完整密码（自救需要，用户拍板不做档位）
@@ -257,6 +313,158 @@ export function applyCapturedUrl(url: string, lastAnnouncedUrl: string): { curre
   const announce = url !== lastAnnouncedUrl;
   const changed = lastAnnouncedUrl !== "" && announce; // 有已推送旧值且 URL 变化 = changed；首捕获 = started
   return { currentUrl: url, changed, announce };
+}
+
+// ---------- 隧道地址解析（事故 2026-11-28 的致命项） ----------
+// cloudflared 建隧道成功时打印 https://<隧道ID>.trycloudflare.com；
+// 但它「请求隧道失败」时打印的是请求地址 https://api.trycloudflare.com/tunnel。
+// 旧正则 /https:\/\/[a-z0-9-]+\.trycloudflare\.com/ 分不清这两者，后果有两条：
+//   ① 推给飞书的「访问地址」变成 api.trycloudflare.com——打不开，密码还跟着发出去；
+//   ② 隧道根本没起来，却对外宣称「远程访问已开启」。
+// 现在只认真正的隧道地址：子域名必须是 cloudflared 分配的隧道 ID（多词连字符形状），
+// 且排除 Cloudflare 的 API 端点（api / api-2 …）。
+// 注意：不再按「这行含不含 error」来跳过——cloudflared 2026.8.2 的地址行与
+// 「Your quick Tunnel has been created!」是**两行**，且日后文案可能变；靠形状校验更稳。
+const RESERVED_TUNNEL_HOSTS = new Set(["api", "www", "blog", "docs", "help"]);
+
+export function isTunnelLabel(label: string): boolean {
+  const l = String(label || "").toLowerCase();
+  if (!l) return false;
+  if (RESERVED_TUNNEL_HOSTS.has(l)) return false;
+  if (l.startsWith("api")) return false; // api / api-2：Cloudflare 的 API 端点，不是隧道
+  return l.includes("-") || /\d/.test(l);
+}
+
+export function extractTunnelUrl(logText: string): string {
+  for (const line of String(logText || "").split("\n")) {
+    const m = /https:\/\/([a-z0-9-]+)\.trycloudflare\.com/i.exec(line);
+    if (!m) continue;
+    if (!isTunnelLabel(m[1])) continue;
+    return "https://" + m[1].toLowerCase() + ".trycloudflare.com";
+  }
+  return "";
+}
+
+// 失败原因翻译（可诊断）：cloudflared 的报错行 → 一句人话 + 原始尾巴。
+// 尾巴保留是有意的：fake-ip（198.18.0.x）这类代理劫持线索就在里面。
+// 绝不抛异常：诊断代码一旦抛错就会打断「重拉 + 通知」这条主链路（事故复审 P0-1）。
+export function describeTunnelFailure(logText: string): string {
+  try {
+    const text = String(logText || "");
+    // 每个分支都必须带捕获组，否则 m[1] 是 undefined（复审 P0-1 的原始 bug）
+    const m = /failed to request quick Tunnel:?\s*([^\n]*)/i.exec(text)
+      || /\b(?:ERR|FATAL|ERROR)\b[:\s]+([^\n]*)/i.exec(text)
+      || /\berror:\s*([^\n]*)/i.exec(text);
+    const raw = String((m && m[1]) || "").trim().replace(/["']+$/, "");
+    if (!raw) return "";
+    let reason = "";
+    if (/connection reset by peer/i.test(raw)) reason = "连接被重置";
+    else if (/no such host/i.test(raw)) reason = "DNS 解析失败";
+    else if (/timeout|timed out/i.test(raw)) reason = "连接超时";
+    else if (/connection refused/i.test(raw)) reason = "连接被拒绝";
+    else if (/forbidden|unauthorized/i.test(raw)) reason = "被拒绝";
+    else if (/certificate|tls|ssl/i.test(raw)) reason = "TLS 握手失败";
+    const tail = raw.length > 140 ? raw.slice(0, 140) + "…" : raw;
+    return reason ? reason + "：" + tail : tail;
+  } catch {
+    return ""; // 诊断失败不许影响主链路
+  }
+}
+
+// 重拉退避（纯函数，可测）：5s → 10s → 20s → 40s → 60s（封顶）。
+// 事故 2026-11-28：固定 5s 重试在「网络起不来」时等于每 5 秒烧一次 + 推一条飞书。
+export function respawnDelayMs(attempt: number): number {
+  const n = Math.max(0, Math.floor(Number(attempt) || 0));
+  return Math.min(RESPAWN_DELAY_MS * Math.pow(2, n), RESPAWN_MAX_DELAY_MS);
+}
+
+// ---------- 故障事件状态机（纯函数，可测） ----------
+// 一次「事件」= 从第一次失败开始，到连续健康 INCIDENT_CLOSE_MS 为止。
+// 两条推送通道，各自节流：
+//   「已断开」：主人刚被告知「已恢复」之后又坏了 → **必须**送达（否则主人的认知停在「已正常」）；
+//              否则按 DOWN_NOTIFY_INTERVAL_MS 节流（同一次持续故障不刷屏）。
+//   「已恢复」：按 DOWN_NOTIFY_INTERVAL_MS 节流（抖动时不成对刷屏）。
+// 事件关闭时若地址换过，补推一条最新地址（保证主人手里的链接是最新的）。
+export interface IncidentState {
+  open: boolean; // 故障事件进行中
+  notified: boolean; // 本事件是否已推过「已断开」
+  recovered: boolean; // 本事件是否已推过「已恢复」
+  lastFailureAt: number; // 最近一次失败时刻
+  lastDownAt: number; // 上次「已断开」推送时刻（节流）
+  lastRecoveredAt: number; // 上次「已恢复」推送时刻（节流）
+  lastWasRecovered: boolean; // 上一条推送是不是「已恢复」——= 主人以为一切正常
+}
+
+export function newIncidentState(): IncidentState {
+  return { open: false, notified: false, recovered: false, lastFailureAt: 0, lastDownAt: 0, lastRecoveredAt: 0, lastWasRecovered: false };
+}
+
+// 发生失败：新事件必推「已断开」；老事件里「刚恢复过又坏了」也必推；其余按节流静默
+export function incidentOnFailure(s: IncidentState, now: number, intervalMs = DOWN_NOTIFY_INTERVAL_MS): { state: IncidentState; notify: boolean } {
+  if (!s.open) {
+    return {
+      state: { open: true, notified: true, recovered: false, lastFailureAt: now, lastDownAt: now, lastRecoveredAt: s.lastRecoveredAt, lastWasRecovered: false },
+      notify: true,
+    };
+  }
+  const notify = s.lastWasRecovered || (now - s.lastDownAt >= intervalMs);
+  return {
+    state: { ...s, lastFailureAt: now, notified: s.notified || notify, lastDownAt: notify ? now : s.lastDownAt, lastWasRecovered: false },
+    notify,
+  };
+}
+
+// 确认恢复（稳定窗口到了）：按节流推「已恢复」（带最新地址 + 密码）
+export function incidentOnRecovery(s: IncidentState, now: number, intervalMs = DOWN_NOTIFY_INTERVAL_MS): { state: IncidentState; notify: boolean } {
+  const notify = s.open && (now - s.lastRecoveredAt >= intervalMs);
+  return {
+    state: { ...s, recovered: s.recovered || notify, lastRecoveredAt: notify ? now : s.lastRecoveredAt, lastWasRecovered: notify },
+    notify,
+  };
+}
+
+// 连续健康够久：关闭事件（下次故障可以重新推；节流时间戳保留）
+export function incidentOnHealthy(s: IncidentState, now: number, closeMs = INCIDENT_CLOSE_MS): { state: IncidentState; closed: boolean } {
+  if (!s.open) return { state: s, closed: false };
+  if (now - s.lastFailureAt < closeMs) return { state: s, closed: false };
+  return { state: { ...newIncidentState(), lastDownAt: s.lastDownAt, lastRecoveredAt: s.lastRecoveredAt }, closed: true };
+}
+
+// ---------- 孤儿进程识别（纯函数，可测） ----------
+// 严格按 argv 形状认进程，绝不用子串匹配：
+// 事故复审 P0-2：子串匹配 "http://127.0.0.1:4080" 会连用户的
+// `curl http://127.0.0.1:4080/...`、`grep 127.0.0.1:4080` 一起杀掉。
+export interface OwnedPidOptions {
+  caddyConfigPath: string; // 本插件 Caddyfile 的绝对路径（精确相等）
+  tunnelEntry: string; // 本插件的 tunnel 目标（精确相等）
+}
+
+export function findOwnedPids(psOutput: string, opts: OwnedPidOptions): number[] {
+  const found: number[] = [];
+  for (const line of String(psOutput || "").split("\n")) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (!pid || pid === process.pid) continue;
+    const argv = m[2].trim().split(/\s+/);
+    const bin = (argv[0] || "").split("/").pop() || "";
+    if (bin === "caddy") {
+      // caddy run --config <本插件的 Caddyfile>
+      const i = argv.indexOf("--config");
+      if (i >= 0 && argv[i + 1] === opts.caddyConfigPath) found.push(pid);
+      continue;
+    }
+    if (bin === "cloudflared") {
+      // 只认我们自己 spawn 的**完整形状**：tunnel --url <入口> --no-autoupdate --protocol http2
+      // （只是「包含 --url 相同」会把用户自己手起的同款 quick tunnel 也杀掉——复审 B-P2-11）
+      const args = argv.slice(1);
+      const expect = ["tunnel", "--url", opts.tunnelEntry, "--no-autoupdate", "--protocol", "http2"];
+      if (args.length !== expect.length) continue;
+      if (!args.every((a, i) => a === expect[i])) continue;
+      found.push(pid);
+    }
+  }
+  return found;
 }
 
 // 展示层 IP 掩码：只留前两段（足以区分机器，不暴露完整内网地址）。
@@ -298,7 +506,13 @@ async function sendWebhook(card: any): Promise<void> {
   if (!res.ok) throw new Error("webhook HTTP " + res.status);
 }
 
+// tenant_access_token 有效期 2h —— 缓存起来，重试时不必每次重新取（少一半请求、少一半延迟）
+let tenantToken = "";
+let tenantTokenAt = 0;
+const TENANT_TOKEN_TTL_MS = 90 * 60_000;
+
 async function getTenantToken(): Promise<string> {
+  if (tenantToken && Date.now() - tenantTokenAt < TENANT_TOKEN_TTL_MS) return tenantToken;
   const appId = cfg.notifyAppId || "";
   const appSecret = await getSecret(APP_SECRET_REF);
   if (!appId || !appSecret) throw new Error("App ID / App Secret 未配置（先在通知设置里填好）");
@@ -310,7 +524,9 @@ async function getTenantToken(): Promise<string> {
   });
   const tokenJson = await tokenRes.json() as any;
   if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
-  return tokenJson.tenant_access_token as string;
+  tenantToken = tokenJson.tenant_access_token as string;
+  tenantTokenAt = Date.now();
+  return tenantToken;
 }
 
 async function sendApp(card: any): Promise<void> {
@@ -327,16 +543,81 @@ async function sendApp(card: any): Promise<void> {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const sendJson = await sendRes.json() as any;
-  if (sendJson.code !== 0) throw new Error("发送失败 code " + sendJson.code + "：" + (sendJson.msg || "unknown") + "（常见原因：应用缺 im:message 发消息权限）");
+  if (sendJson.code !== 0) {
+    // 权限/参数类错误是「永久」的：重试 4 次只会拖 30 秒，收不到消息还是收不到（复审 B-P1-2）
+    const msg = String(sendJson.msg || "unknown");
+    const permanent = sendJson.code === 99991672 || sendJson.code === 99991661
+      || /scope|权限|not found|invalid receive_id/i.test(msg);
+    const err = new Error("发送失败 code " + sendJson.code + "：" + msg + (permanent ? "" : "（常见原因：应用缺 im:message 发消息权限）")) as Error & { permanent?: boolean };
+    err.permanent = permanent;
+    throw err;
+  }
 }
 
-async function sendNotify(ctx: AnyCtx, event: string, url: string | null): Promise<{ ok: boolean; error?: string }> {
+// 错误文本（可诊断）：undici 的 "fetch failed" 本身没有信息量，真正的原因在 cause 里
+// （最常见：ECONNREFUSED 127.0.0.1:7897 —— 本机代理端口没人监听）。
+function errText(e: unknown): string {
+  const err = e as { message?: string; cause?: { code?: string; message?: string } };
+  const msg = String(err?.message || e);
+  const cause = err?.cause;
+  const detail = cause ? String(cause.code || cause.message || "") : "";
+  if (!detail) return msg;
+  if (/ECONNREFUSED/.test(detail)) return msg + "（本机代理端口拒绝连接——代理是不是没开？）";
+  return msg + "（" + detail + "）";
+}
+
+// 通知重试：飞书投递是本插件的命门——链接和密码只能靠它送到手机。
+// 一次网络抖动（代理刚重启 / 网络切换）不该让主人收不到链接。4 次尝试，约 30s 收敛。
+const NOTIFY_RETRY_DELAYS_MS = [0, 2_000, 8_000, 20_000];
+
+// 可中断的等待：登记进 timers（disposer 统一清理）+ unref（不吊住事件循环，复审 B-P1-1）
+function sleepManaged(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { timers.delete(t); resolve(); }, ms);
+    timers.add(t);
+    if (typeof t.unref === "function") t.unref();
+  });
+}
+
+// 宿主还活着吗：disposer 会把 fiberAlive 置空 → 重试链要能自己停下，
+// 否则用户 stop 之后还会收到一条迟到的「已断开」（复审 P2-7）。
+function hostAlive(): boolean {
+  return fiberAlive ? fiberAlive() : false;
+}
+
+async function sendNotifyWithRetry(ctx: AnyCtx, event: string, url: string | null, extra?: NotifyExtra): Promise<boolean> {
+  if ((cfg.notifyChannel || "off") === "off") return false; // 没开通知就别空转 30s（复审 P2-5）
+  let lastError = "";
+  for (let i = 0; i < NOTIFY_RETRY_DELAYS_MS.length; i++) {
+    // 等待要可被 disposer 打断：登记进 timers（disposer 会清）并 unref（别吊住宿主事件循环）
+    if (NOTIFY_RETRY_DELAYS_MS[i] > 0) await sleepManaged(NOTIFY_RETRY_DELAYS_MS[i]);
+    if (stopping || !hostAlive()) return false; // 已停止/宿主在关停：不再投递迟到消息
+    // 中间几次失败不写事件日志（否则 4 次重试刷 4 条），最后一次才落账
+    const r = await sendNotify(ctx, event, url, extra, i < NOTIFY_RETRY_DELAYS_MS.length - 1);
+    if (r.ok) return true;
+    lastError = r.error || "";
+    if (r.permanent) break; // 权限/参数类错误：重试没有意义，别拖 30 秒
+  }
+  pushEvent("notify", `投递失败（${NOTIFY_RETRY_DELAYS_MS.length} 次尝试）：${lastError}`);
+  say(ctx, "warn", `[dsh-remote] 通知投递失败（已尝试 ${NOTIFY_RETRY_DELAYS_MS.length} 次）：${event}`);
+  return false;
+}
+
+export interface NotifyExtra {
+  reason?: string;
+  streak?: number;
+  what?: string; // "tunnel" | "gate"
+  kind?: "exited" | "no-url"; // 进程退出 / 进程还活着但没拿到地址
+  autoRestart?: boolean; // 是否会自动重拉
+}
+
+async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?: NotifyExtra, quiet = false): Promise<{ ok: boolean; error?: string; permanent?: boolean }> {
   const channel = cfg.notifyChannel || "off";
   if (channel === "off") return { ok: false, error: "通知未开启" };
   const meta: Record<string, [string, string]> = {
     started: ["远程访问已开启", "green"], changed: ["访问地址已变化", "blue"],
     down: ["远程访问已断开", "red"], recovered: ["远程访问已恢复", "green"], test: ["测试通知", "grey"],
-    enabled: ["通知已开启", "green"],
+    enabled: ["通知已开启", "green"], password: ["访问密码已重置", "orange"],
   };
   const [baseTitle, color] = meta[event] ?? ["远程访问", "grey"];
   // 机器身份进标题（负责人 2026-11-23 定版）：推送标题即带 别名 · 主机名 · IP 前两段。
@@ -344,9 +625,29 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null): Promi
   const tier = notifyText(); // 换址必带完整密码：能自救（用户拍板，不做档位）
   // 独立区块 + 分隔线：机器身份在标题（卡片头一行即可分辨机器），地址和密码各自前后留白。
   let lines: string[];
-  if (event === "down" || event === "recovered") {
-    lines = url ? ["**最新地址**", url] : ["隧道进程已退出，正在自动恢复。"];
-
+  if (event === "recovered") {
+    // 恢复 = 新地址 + 密码直接送达（主人要的「链接和密码」闭环）
+    lines = url ? ["**访问地址**", url, "---", "**访问密码**", tier] : ["隧道已恢复，但暂时没拿到新地址。"];
+  } else if (event === "down") {
+    // 断开通知带原因与连续失败次数（事故 2026-11-28：原来只有一句「正在自动恢复」，
+    // 用户完全看不出是本机代理/VPN 把 Cloudflare 域名劫持了）。
+    // 区分「隧道」与「密码门」：密码门挂了隧道其实还活着，说成「隧道进程已退出」是错的。
+    // 也区分「进程退出」与「进程活着但没拿到地址」——后者不能说成「已退出」（复审 A-P1-3）。
+    const what = extra?.what === "gate" ? "密码门" : "隧道";
+    const willRecover = extra?.autoRestart !== false;
+    if (extra?.kind === "no-url") {
+      lines = [`${what}进程仍在运行，但一直没拿到访问地址，正在等待…`];
+    } else if (willRecover) {
+      lines = [`${what}进程已退出，正在自动恢复。`];
+    } else {
+      lines = [`${what}进程已退出，自动重启已关闭——远程访问当前不可用。`];
+    }
+    if (extra?.reason) lines.push("**原因**", extra.reason);
+    if (extra?.streak) {
+      lines.push(willRecover
+        ? `已连续失败 ${extra.streak} 次，重试间隔会自动拉长（最长 60s）。`
+        : `已连续失败 ${extra.streak} 次。`);
+    }
   } else {
     lines = url ? ["**访问地址**", url, "---", "**访问密码**", tier] : ["（隧道未运行，暂无访问地址）", "**访问密码**", tier];
   }
@@ -363,12 +664,14 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null): Promi
       await sendApp(card);
     }
     pushEvent(event, "通知已发送");
+    lastNotifyError = "";
     return { ok: true };
   } catch (e) {
-    const m = (e as Error).message;
-    pushEvent(event, "通知失败：" + m);
-    say(ctx, "warn", `[dsh-remote] notify failed: ${m}`);
-    return { ok: false, error: m };
+    const m = errText(e);
+    lastNotifyError = m;
+    if (!quiet) pushEvent(event, "通知失败：" + m);
+    say(ctx, "warn", "[dsh-remote] notify failed: " + m);
+    return { ok: false, error: m, permanent: (e as { permanent?: boolean })?.permanent === true };
   }
 }
 
@@ -382,7 +685,10 @@ function fallbackSecrets(): Record<string, string> {
 // 凭据缝 resolve 可能在宿主启动早期挂起（2026-11-21 launchd boot 实测）：
 // 管理面接口一律带超时兜底——宁可短暂显示「未配置」，也不能把接口挂死（CLI 轮询/页面都会卡）。
 function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
-  return Promise.race([p, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+  // 注意：Promise.race 不会取消落败方 → 定时器必须自己清，否则每次请求都留一个悬空 timer
+  let timer: NodeJS.Timeout | undefined;
+  const guard = new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); });
+  return Promise.race([p, guard]).finally(() => { if (timer) clearTimeout(timer); });
 }
 async function getSecret(ref: string): Promise<string | null> {
   const ctx = (globalThis as any).__dshRemoteCtx;
@@ -554,8 +860,22 @@ function startLoginServer(ctx: AnyCtx): http.Server {
       if (req.method === "GET" && path === "/rc-auth") {
         const cv = /rc_session=([^;]+)/.exec(String(req.headers.cookie || ""))?.[1] ?? "";
         const ok = Boolean(cv) && verifySession(cv, sessionSecret);
-        res.writeHead(ok ? 200 : 401, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end(ok ? "ok" : "unauthorized");
+        if (!ok) {
+          res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("unauthorized");
+          return;
+        }
+        // 会话有效但上游没起来 → 明确 503，而不是把用户弹回登录页（死循环）。
+        // 事故 2026-11-28 次生症状「无法进去输入密码」：Caddy 的 handle_errors 把上游
+        // 502 也重定向到 /rc-login → 输密码 → 再弹回 → 永远进不去。
+        // forward_auth 会把非 2xx 原样透给浏览器（已实测），用户一眼看到原因。
+        if (!(await upstreamAlive())) {
+          res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(`DSH 上游未就绪（${UPSTREAM_HOST} 无响应）：稍等几秒刷新；若持续如此，请在本机确认 dsh web 已启动。`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("ok");
         return;
       }
 
@@ -569,9 +889,10 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           const appSecret = await withTimeout(getSecret(APP_SECRET_REF), 2500, null);
           // 掩码只到前几位：页面能看出"已配置"，但完整身份串不出管理面
           const mask = (v: unknown, n: number) => (v ? String(v).slice(0, n) + "••••••" : "");
+          void upstreamAlive(); // 后台刷新上游可达性（不阻塞本响应）
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
-            running: !!cloudflaredChild?.pid && pidAlive(cloudflaredChild.pid),
+            running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
             url: currentUrl,
             passwordMask: password.slice(0, 4) + "••••••••",
             autoStart: cfg.autoStart === true,
@@ -589,6 +910,12 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             appSecretMask: mask(appSecret, 4),
             chatId: cfg.notifyChatId || "",
             chatName: cfg.notifyChatName || "",
+            // 故障面（事故 2026-11-28 后新增）：原因 + 连续失败次数 + 上游可达性
+            lastError: lastFailReason,
+            notifyError: lastNotifyError,
+            failStreak,
+            incidentOpen: incident.open,
+            upstreamReady, // 缓存值立即返回；后台刷新（不拖慢管理页，复审 B-P2-1）
             events,
           }));
           return;
@@ -642,6 +969,9 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           // RC_TOKEN 已移出 Caddyfile：重置无需重启 Caddy（审查三轮 P1-4 更优修复）。
           // 旧 rc_session 因 sessionSecret 轮换全部失效；dsh-auth 单独放行路径已删除 → 远程访问彻底失效。
           pushEvent("password", "密码已重置（所有远程会话已失效；请用新密码重新通过门禁）");
+          // 新密码必须送达：重置会让所有远程会话立刻失效，若不推，主人（尤其是远端自己重置的）
+          // 就此既进不去、也永远收不到新密码（复审 A-P1-4）——本插件的立命之本就是靠飞书送达。
+          void sendNotifyWithRetry(ctx, "password", currentUrl || null);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -657,7 +987,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             const ready = ch === "dm" ? !!cfg.notifyOpenId
               : ch === "group" ? (!!cfg.notifyChatId || !!(await getSecret(WEBHOOK_REF)))
               : false;
-            if (ready) void sendNotify(ctx, "enabled", currentUrl);
+            if (ready) void sendNotifyWithRetry(ctx, "enabled", currentUrl);
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
@@ -670,10 +1000,17 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           if (toggleBusy) { res.writeHead(409, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "启停操作进行中，请稍候" })); return; }
           toggleBusy = true;
           try {
-            const target = !cfg.enabled;
+            // 目标态语义：body 里带 enabled 就用它（幂等，双击不会变成「启→停」）；
+          // 旧客户端（无 body）仍按翻转处理（复审 B-P2-2）
+          let want: boolean | null = null;
+          try {
+            const parsed = JSON.parse((await readBody(req)) || "{}") as { enabled?: unknown };
+            if (typeof parsed.enabled === "boolean") want = parsed.enabled;
+          } catch { /* 没有 body 或不是 JSON → 按翻转 */ }
+          const target = want === null ? !cfg.enabled : want;
             if (target) await startTunnel(ctx);
             else stopTunnel(ctx);
-            if (target && (!cloudflaredChild?.pid || !pidAlive(cloudflaredChild.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志"); // await 后重查（审查 #48）
+            if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志"); // await 后重查（审查 #48）
             cfg = { ...cfg, enabled: target } as Config;
             if (!saveSettings()) throw new Error("settings persist failed"); // 进程已实际切换：cfg 与之对齐，仅上报持久化失败
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -739,7 +1076,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             (fields.notifyChannel && fields.notifyChannel !== "off") ||
             fields.notifyChatId ||
             fields.notifyOpenId;
-          if (becameReady && (cfg.notifyChannel || "off") !== "off" && currentUrl) void sendNotify(ctx, "enabled", currentUrl);
+          if (becameReady && (cfg.notifyChannel || "off") !== "off" && currentUrl) void sendNotifyWithRetry(ctx, "enabled", currentUrl);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -802,6 +1139,83 @@ function portBusy(port: number): Promise<boolean> {
   });
 }
 
+// 上游存活探测（HTTP 层）：只探 TCP 端口不够——DSH 进程在、web 还没起来时端口已经在
+// listen，用户会撞上「弹回登录页 → 输密码 → 再弹回」的死循环（复审 P0-3 附注 / 事故复盘）。
+// 这里发一个真 HTTP 请求：拿到任何响应（含 401/403/404）都算「上游已就绪」。
+// agent:false —— 明确不走代理：本机上游走代理只会把请求送到代理端口去。
+function upstreamHttpOk(timeoutMs = 1_500): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => { if (done) return; done = true; resolve(ok); };
+    let req: http.ClientRequest;
+    try {
+      req = http.request({
+        host: "127.0.0.1",
+        port: Number(UPSTREAM_HOST.split(":")[1]) || 3080,
+        path: "/",
+        method: "GET",
+        agent: false,
+        timeout: timeoutMs,
+        headers: { "User-Agent": "dsh-remote-upstream-probe" },
+      }, (res) => {
+        res.resume(); // 读掉并丢弃，别让 keep-alive 挂着
+        finish(true);
+      });
+    } catch {
+      finish(false);
+      return;
+    }
+    req.on("timeout", () => { req.destroy(); finish(false); });
+    req.on("error", () => finish(false));
+    req.end();
+  });
+}
+
+// 上游存活探测（带 TTL + 单飞）：多个并发请求共用一次探测。
+let upstreamProbe: Promise<boolean> | null = null;
+async function upstreamAlive(): Promise<boolean> {
+  const now = Date.now();
+  if (now - upstreamCheckedAt < UPSTREAM_CHECK_TTL_MS) return upstreamReady;
+  if (!upstreamProbe) {
+    upstreamProbe = upstreamHttpOk().finally(() => { upstreamProbe = null; });
+  }
+  upstreamReady = await upstreamProbe;
+  upstreamCheckedAt = Date.now(); // TTL 从探测完成起算（复审 P0-3 附注：原实现负缓存几乎不生效）
+  return upstreamReady;
+}
+
+// 读文件尾部若干字节（从日志里找原因；避免把 16MB 的 caddy.log 整个读进内存）
+function tailFile(path: string, bytes: number): string {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const len = Math.min(bytes, size);
+      const buf = Buffer.alloc(len);
+      // 注意用实际读到的字节数：文件在 fstat 与 read 之间被截断时，
+      // 剩下的缓冲区是 NUL 填充 → 原因会变成几千个 \u0000（复审 P2-3）
+      const read = readSync(fd, buf, 0, len, size - len);
+      return buf.subarray(0, read).toString("utf8").trim();
+    } finally {
+      closeSync(fd);
+    }
+  } catch { return ""; }
+}
+
+// caddy 的错误行是结构化 JSON：{"level":"error","logger":"http.log.error","msg":"..."}。
+// 注意：access log 写在**另一个文件**（RUN_DIR/access.log），caddy.log 里没有请求内容，
+// 所以远端无法伪造 error 行（复审 B-P2-8 核实过）。这里只认 http 日志器的 error/fatal。
+function caddyErrorReason(path: string): string {
+  const lines = tailFile(path, 8000).split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/"level":"(?:error|fatal)"/i.test(lines[i])) continue;
+    if (!/"logger":"http\.log/i.test(lines[i])) continue;
+    const m = /"msg":"((?:[^"\\]|\\.)*)"/.exec(lines[i]);
+    if (m && m[1]) return m[1].slice(0, 140);
+  }
+  return "";
+}
+
 function waitPortFree(port: number, tries = 10): Promise<boolean> {
   return new Promise((resolve) => {
     const tick = (left: number) => {
@@ -824,6 +1238,25 @@ function procName(pid: number): string {
 
 function readPid(name: string): number {
   try { return Number(readFileSync(join(RUN_DIR, name + ".pid"), "utf8").trim()); } catch { return 0; }
+}
+
+// 子进程回收：SIGTERM → 等 300ms → 还活着就 SIGKILL。
+// 事故 2026-11-28：DSH 退出后 caddy 仍占着 4080（孤儿进程），下一次启动直接撞端口失败。
+function killChild(child: ChildProcess | null): void {
+  const pid = child?.pid;
+  if (!pid) return;
+  try { process.kill(pid, "SIGTERM"); } catch { return; } // 已经没了
+  sleepSync(300); // 给它优雅退出的时间（只阻塞关停路径，不占事件循环线程）
+  if (!pidAlive(pid)) return;
+  try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+}
+
+// 同步小睡（仅关停路径用）：Atomics.wait 会**阻塞事件循环**（复审 P2-8：旧注释写错了）。
+// 只在关停/回收这类「马上就退出」的路径上用，阻塞几百毫秒可以接受。
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch { /* 环境不支持就跳过 */ }
 }
 
 // 运行时设置存本插件自己的文件（RUN_DIR/settings.json）：写 profile 用户层会触发
@@ -905,9 +1338,11 @@ function loadSettings(): Config {
     return parsed as Record<string, unknown>;
   })();
   const s = raw as Config;
-  s.notifyChannel = migrateChannel(s.notifyChannel) as Config["notifyChannel"];
+  // 只在**真的有来源**时才写这两个键：否则默认值（off/false）会盖掉宿主传入的配置
+  // （复审 A-P2-3：首启且 profile 没写这两项时，宿主配置被无声吃掉）
+  if (raw.notifyChannel !== undefined) s.notifyChannel = migrateChannel(raw.notifyChannel) as Config["notifyChannel"];
   // autoStart 未设置的老用户：沿用旧行为（enabled=true 本来就是「每次启动自动拉起」）
-  if (s.autoStart === undefined) s.autoStart = s.enabled === true;
+  if (s.autoStart === undefined && raw.enabled !== undefined) s.autoStart = raw.enabled === true;
   if (!s.notifyChatId && s.notifyChannel === "group" && s.notifyOpenId) {
     // app+open_id 且没选过群 → 语义上更像私聊
     s.notifyChannel = "dm";
@@ -949,113 +1384,276 @@ async function reapOrphans(ctx: AnyCtx): Promise<void> {
       rmSync(join(RUN_DIR, name + ".pid"));
     }
   }
+  // pid 文件丢失/损坏时的兜底：按 argv 形状找出本插件的残留进程。
+  // 事故 2026-11-28：DSH 被强杀后 caddy 变孤儿且 pid 文件已丢 → 端口 4080 被占 →
+  // 启动直接失败（「插件没生效」）。
+  // 形状匹配（不是子串匹配）：子串匹配会连用户的 curl/grep 一起杀掉（复审 P0-2）。
+  const psOut = spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" }).stdout || "";
+  const owned = findOwnedPids(psOut, { caddyConfigPath: join(RUN_DIR, "Caddyfile"), tunnelEntry: TUNNEL_ENTRY });
+  for (const pid of owned) {
+    if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // 自己刚起的那个
+    try { process.kill(pid, "SIGTERM"); say(ctx, "info", `[dsh-remote] reaped orphan by argv (pid ${pid})`); } catch { /* gone */ }
+    // 等它真的死；不听话就 SIGKILL（复审 P1-4：只发 SIGTERM 会留下占端口的孤儿）
+    for (let i = 0; i < 15 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+    if (pidAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); say(ctx, "warn", `[dsh-remote] orphan (pid ${pid}) ignored SIGTERM → SIGKILL`); } catch { /* gone */ }
+    }
+  }
+  if (owned.length) await waitPortFree(GATE_PORT, 20);
   if (!(await waitPortFree(GATE_PORT))) {
     throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关在跑：先 dsh-web stop）— fail loud，不抢端口`);
   }
-  // 9091 是本插件专属：启动期上一代 fiber 释放有延迟，等待即可（listen 自带重试）
-  await waitPortFree(LOGIN_PORT);
+  // 9091 是本插件专属：上一代 fiber 释放有延迟 —— 但 login server 的 listen 自带 EADDRINUSE 重试，
+  // 自己的 server 正占着这个端口时干等 3 秒纯属浪费（复审 P2-6）
+  if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
 
-function spawnCaddy(ctx: AnyCtx): void {
+function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   const alive = () => fiberAlive?.() ?? false;
   const caddyfile = join(RUN_DIR, "Caddyfile");
-  writeFileSync(caddyfile, renderCaddyfile());
-  caddyChild = spawn(findBinary(cfg, "caddy"), ["run", "--config", caddyfile], {
+  caddyStartedAt = Date.now();
+  // 原子写：宿主在写一半时被杀 → 截断的 Caddyfile 会让下次启动用坏配置（复审 B-P2-10）
+  try {
+    const tmp = caddyfile + ".tmp";
+    writeFileSync(tmp, renderCaddyfile());
+    renameSync(tmp, caddyfile);
+  } catch {
+    writeFileSync(caddyfile, renderCaddyfile()); // 兜底直写
+  }
+  g.caddy = spawn(findBinary(cfg, "caddy"), ["run", "--config", caddyfile], {
     cwd: RUN_DIR,
     env: { ...process.env, RC_UPSTREAM: UPSTREAM, RC_LOG_DIR: RUN_DIR },
     stdio: ["ignore", "ignore", "ignore"],
   });
-  writeFileSync(join(RUN_DIR, "caddy.pid"), String(caddyChild.pid));
-  caddyChild.on("error", (e) => { pushEvent("down", "caddy 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] caddy error: " + e.message); });
-  caddyChild.on("exit", () => {
+  writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid));
+  g.caddy.on("error", (e) => { pushEvent("down", "caddy 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] caddy error: " + e.message); });
+  const child = g.caddy; // 身份校验用（复审 P2-7）
+  child.on("exit", () => {
+    // 只删「还属于自己」的 pid 文件：两代共用同一个文件，
+    // 旧代的 exit 若无条件删，会把新一代刚写的 pid 抹掉（复审三轮：代际隔离用例不稳定）
+    try { if (readPid("caddy") === child.pid) rmSync(join(RUN_DIR, "caddy.pid"), { force: true }); } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉
-    if (!alive()) return;
+    if (!alive()) return; // fiber 已死（宿主关停中）：不重拉不通知
+    if (g.caddy !== child) return; // 已经换了一代进程
+    if (g.dead) return; // 本代已销毁：不重拉（否则会把进程写进新一代）
+    if (Date.now() - caddyStartedAt > 60_000) gateFailStreak = 0; // 稳定跑过 1 分钟 = 上次故障已自愈
+    gateFailStreak += 1;
+    // 又死了：稳定窗口重新开始算
+    if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
+    // caddy 的真实死因在它自己的日志里（stdio 丢弃，日志走 RUN_DIR/caddy.log）。
+    // 只取结构化 error 行的 msg —— access log 也在同一个文件里，
+    // 直接捞尾巴会把请求头碎片当原因推给主人（复审 P1-2）。
+    const reason = caddyErrorReason(join(RUN_DIR, "caddy.log")) || "密码门进程（caddy）已退出";
+    lastFailReason = reason; // 页面红色横幅要显示它（复审 C-D3）
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; } // 不重拉就别再轮询已死进程的地址（审查 P2）
       pushEvent("down", "caddy 退出（自动重启已关闭）");
+      openIncident(ctx, reason, gateFailStreak, "密码门");
       return;
     }
-    pushEvent("down", "caddy 退出，5s 后自动重拉");
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false) spawnCaddy(ctx); }, RESPAWN_DELAY_MS);
+    const delay = respawnDelayMs(gateFailStreak - 1);
+    pushEvent("down", `密码门（caddy）退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${gateFailStreak} 次）`);
+    openIncident(ctx, reason, gateFailStreak, "密码门");
+    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g); }, delay);
     timers.add(t);
   });
 }
 
-function spawnCloudflared(ctx: AnyCtx): void {
+function spawnCloudflared(ctx: AnyCtx, g: GenState): void {
   const alive = () => fiberAlive?.() ?? false;
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   const logFile = join(RUN_DIR, "cloudflared.log");
   writeFileSync(logFile, ""); // fresh log：URL grep 只看本次
   const out = openSync(logFile, "a");
-  cloudflaredChild = spawn(findBinary(cfg, "cloudflared"),
+  // 上一轮的地址随进程一起失效了：先删掉，别让页面/CLI 继续显示死链
+  try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+  g.tunnel = spawn(findBinary(cfg, "cloudflared"),
     ["tunnel", "--url", TUNNEL_ENTRY, "--no-autoupdate", "--protocol", "http2"],
     { stdio: ["ignore", out, out] });
-  writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(cloudflaredChild.pid));
-  say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${cloudflaredChild.pid})`);
+  writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+  say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${g.tunnel.pid})`);
 
   const startedAt = Date.now();
+  cloudflaredStartedAt = startedAt; // 稳定窗口要用「连续存活时长」（复审 P1-1）
   let announced = ""; // 每次 spawn 独立捕获（审查二轮 P2-3：无新 URL 时 45s 超时语义正确）
+  let urlTimeoutFired = false; // 45s 超时只报一次
   currentUrl = ""; // spawn 时清空；捕获到合法 URL（无论新旧）立即恢复（审查三轮 P1-1 回归修复）
   urlTimer = setInterval(() => {
+    // 进程已死就别再从上一轮的旧日志里捞地址：否则 currentUrl 会被填成死链，
+    // 稳定窗口也会在「隧道已死」的时刻被武装 → 推出一条假的「已恢复」（复审 P1-1）
+    if (!child.pid || !pidAlive(child.pid)) return;
     const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
-    const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
-    if (m) {
-      const captured = applyCapturedUrl(m[0], lastAnnouncedUrl);
+    // 只认真隧道地址：失败日志里的 api.trycloudflare.com 是 API 端点（事故 2026-11-28）
+    const found = extractTunnelUrl(text);
+    if (found) {
+      const captured = applyCapturedUrl(found, lastAnnouncedUrl);
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
       writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
-      if (captured.announce) {
-        const changed = captured.changed;
+      lastFailReason = "";
+      if (incident.open) {
+        // 故障事件进行中：等稳定窗口（30s 不断）再报「已恢复」——抖动一次刷一条。
+        // 只在没武装时武装：URL 每 2s 轮询命中一次，反复重置会让窗口永远不结束。
+        if (!stabilityTimer) armStabilityTimer(ctx, g);
+      } else if (captured.announce) {
         lastAnnouncedUrl = captured.currentUrl;
-      writeFileSync(join(RUN_DIR, "url"), m[0] + "\n");
-      say(ctx, "info", `[dsh-remote] tunnel ${changed ? "changed" : "up"}: ${m[0]}`);
-        pushEvent(changed ? "changed" : "started", m[0]);
-        void sendNotify(ctx, changed ? "changed" : "started", m[0]);
+        const event = captured.changed ? "changed" : "started";
+        say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
+        pushEvent(event, captured.currentUrl);
+        void sendNotifyWithRetry(ctx, event, captured.currentUrl);
         // 不 clear：changed 检测需要持续监听（watchdog 语义）；disposer 统一清理
       }
-    } else if (!announced && Date.now() - startedAt > URL_TIMEOUT_MS) {
-      clearInterval(urlTimer!); urlTimer = null;
+    } else if (!announced && !urlTimeoutFired && Date.now() - startedAt > URL_TIMEOUT_MS) {
+      // 45s 没拿到地址：报一次（此前只写事件、不通知、不写原因——主人完全看不到）。
+      // 不停轮询：隧道可能只是慢，晚到的地址照样要抓（否则页面永远显示无链接）。
+      urlTimeoutFired = true;
+      const reason = describeTunnelFailure(text) || "45s 内未拿到隧道地址（cloudflared 没能建立隧道）";
+      lastFailReason = reason;
       say(ctx, "warn", `[dsh-remote] no URL within 45s — see ${logFile}`);
-      pushEvent("down", "45s 内未捕获到 URL");
+      pushEvent("down", "45s 内未捕获到隧道地址：" + reason);
+      openIncident(ctx, reason, failStreak, "隧道", "no-url");
     }
-  }, 2000);
+  }, URL_POLL_MS);
 
-  cloudflaredChild.on("error", (e) => { pushEvent("down", "cloudflared 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message); });
-  cloudflaredChild.on("exit", () => {
+  g.tunnel.on("error", (e) => { pushEvent("down", "cloudflared 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message); });
+  const child = g.tunnel; // 身份校验用：stop→start 竞态下旧进程的 exit 不该排重拉（复审 P2-7）
+  child.on("exit", () => {
     closeSync(out);
+    // 同上：pid 文件是共用的，只删自己那份
+    try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉不通知
-    if (!alive()) return;
+    if (!alive()) return; // fiber 已死（宿主关停中）：不重拉不通知
+    if (g.tunnel !== child) return; // 已经换了一代进程 —— 不是这一代的崩溃
+    if (g.dead) return; // 本代已销毁：不重拉、不通知（否则会写进新一代）
+    // 进程没了，地址就失效了：立刻下架，别让页面/CLI 显示死链（复审 P1-1）
+    currentUrl = "";
+    try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+    failStreak += 1;
+    // 又死了：稳定窗口重新开始算
+    if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
+    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    lastFailReason = reason;
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; } // 不重拉就别再轮询已死进程的地址（审查 P2）
-      pushEvent("down", "cloudflared 退出（自动重启已关闭）"); say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
+      pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
+      say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
+      openIncident(ctx, reason, failStreak, "隧道");
       return;
     }
-    pushEvent("down", "cloudflared 退出，5s 后自动重拉（quick tunnel 会自己死，事实 13）");
-    void sendNotify(ctx, "down", currentUrl || null);
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false) spawnCloudflared(ctx); }, RESPAWN_DELAY_MS);
+    // 退避重拉：5s → 10s → 20s → 40s → 60s（封顶）。固定 5s 在「网络起不来」时
+    // 等于每 5 秒烧一次隧道请求 + 推一条飞书（事故 2026-11-28 的刷屏根因之一）。
+    const delay = respawnDelayMs(failStreak - 1);
+    pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
+    openIncident(ctx, reason, failStreak, "隧道");
+    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCloudflared(ctx, g); }, delay);
     timers.add(t);
   });
+}
+
+// ---------- 故障事件（incident）----------
+// 一次事件 = 从第一次失败到连续健康 INCIDENT_CLOSE_MS。
+// 事件内「已断开」「已恢复」各只推一条 → 抖动风暴下最多两条消息（复审 P0-3）。
+function openIncident(ctx: AnyCtx, reason: string, streak: number, what: "隧道" | "密码门", kind: "exited" | "no-url" = "exited"): void {
+  const r = incidentOnFailure(incident, Date.now());
+  incident = r.state;
+  ensureIncidentWatchdog(ctx); // 事件要有人收尾：连续健康够久才关闭（闸门复位）
+  if (!r.notify) {
+    pushEvent("down", "持续故障中：本次不再重复通知（同一事件只推一条）");
+    return;
+  }
+  // 原因不许为空：被 SIGKILL / 系统回收时日志里没有错误行，也得给主人一句人话（复审 A-P2-1）
+  const why = reason || (what === "密码门"
+    ? "密码门进程退出，日志里没有更多信息（可能被系统回收）"
+    : "隧道进程退出，日志里没有更多信息（可能被系统回收）");
+  pushEvent("down", `${what}故障：${why}`);
+  void sendNotifyWithRetry(ctx, "down", null, {
+    reason: why, streak, what: what === "密码门" ? "gate" : "tunnel",
+    autoRestart: cfg.autoRestart !== false, kind,
+  });
+}
+
+// 事件收尾巡检：连续健康够久就关闭事件（闸门复位），若期间地址换过则补推最新地址。
+function ensureIncidentWatchdog(ctx: AnyCtx): void {
+  // 句柄可能已被别处清掉（stopTunnel 会清 timers 里的定时器）→ 宁可重建，别留陈旧句柄
+  if (incidentTimer) { clearInterval(incidentTimer); timers.delete(incidentTimer); incidentTimer = null; }
+  const t = setInterval(() => {
+    const r = incidentOnHealthy(incident, Date.now());
+    if (!r.closed) return;
+    incident = r.state;
+    failStreak = 0; // 事件关闭：退避重置
+    gateFailStreak = 0;
+    // 期间地址换过（抖动时每次重拉都是新地址）→ 补推一条，保证主人手里的链接是最新的
+    if (currentUrl && currentUrl !== lastAnnouncedUrl) {
+      lastAnnouncedUrl = currentUrl;
+      say(ctx, "info", `[dsh-remote] tunnel changed after incident: ${currentUrl}`);
+      pushEvent("changed", currentUrl);
+      void sendNotifyWithRetry(ctx, "changed", currentUrl);
+    }
+  }, INCIDENT_WATCHDOG_MS);
+  incidentTimer = t;
+  timers.add(t);
+}
+
+// 稳定窗口：隧道与密码门都连续存活 STABILITY_MS 才算「已恢复」。
+// 抖动场景（起来就死）永远走不到这里 → 不会刷「已恢复」卡片。
+function armStabilityTimer(ctx: AnyCtx, g: GenState): void {
+  const child = g.tunnel;
+  const pid = child?.pid ?? 0;
+  if (!pid || !child) return;
+  const t = setTimeout(() => {
+    timers.delete(t);
+    stabilityTimer = null;
+    if (!incident.open) return;
+    if (!pidAlive(pid)) return; // 那个进程死了：等下一次
+    if (g.tunnel !== child) return; // 已经换人了：等下一次
+    // 进程已退出但 exit 事件还没派发时，kill(pid,0) 仍返回成功（僵尸窗口）——
+    // 用 ChildProcess 自己的状态判断才准（复审 A-P2-2）
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (Date.now() - cloudflaredStartedAt < STABILITY_MS) return; // 同一个进程连续存活不够久
+    if (!g.caddy?.pid || !pidAlive(g.caddy.pid)) return; // 密码门还挂着：不算恢复
+    const url = currentUrl;
+    if (!url) return; // 没有地址就别把「已恢复」记成已推送（复审 C）
+    const r = incidentOnRecovery(incident, Date.now());
+    incident = r.state;
+    if (!r.notify) return; // 节流期内，不重复报恢复
+    lastAnnouncedUrl = url;
+    say(ctx, "info", `[dsh-remote] tunnel recovered: ${url}`);
+    pushEvent("recovered", url);
+    void sendNotifyWithRetry(ctx, "recovered", url);
+  }, STABILITY_MS);
+  stabilityTimer = t;
+  timers.add(t);
 }
 
 // ---------- 命令式启停（toggle 用；不动 profile = 不触发条目重启） ----------
 
 async function startTunnel(ctx: AnyCtx): Promise<void> {
-  if (cloudflaredChild?.pid && pidAlive(cloudflaredChild.pid)) return; // 已在跑（双击防抖）
+  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 已在跑（双击防抖）
   stopping = false;
   await reapOrphans(ctx);
-  spawnCaddy(ctx);
-  spawnCloudflared(ctx);
+  // await 期间宿主可能已经关停：这时再 spawn 出来的子进程没人持有句柄 → 永远不会被回收，
+  // 还会占着 4080（复审 B-P0-3）
+  if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
+  spawnCaddy(ctx, gen);
+  spawnCloudflared(ctx, gen);
 }
 
 function stopTunnel(ctx: AnyCtx): void {
-  if (!cloudflaredChild && !caddyChild) { currentUrl = ""; return; }
+  if (!gen.tunnel && !gen.caddy) { currentUrl = ""; return; }
   stopping = true;
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+  if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
   for (const t of timers) clearTimeout(t);
   timers.clear();
-  try { if (caddyChild?.pid) process.kill(caddyChild.pid); } catch { /* gone */ }
-  try { if (cloudflaredChild?.pid) process.kill(cloudflaredChild.pid); } catch { /* gone */ }
-  caddyChild = null; cloudflaredChild = null; currentUrl = "";
+  // 巡检器也在 timers 里，被一起清掉了 → 句柄必须置空，
+  // 否则 ensureIncidentWatchdog 看到「非空」就不再重建 → 事件永不关闭 → 之后故障全静默（复审 P0-2）
+  if (incidentTimer) { clearInterval(incidentTimer); incidentTimer = null; }
+  killChild(gen.caddy);
+  killChild(gen.tunnel);
+  gen.caddy = null; gen.tunnel = null; currentUrl = "";
+  // 事件状态一并复位：手动 stop→start 之后若又失败，必须能再推一条「已断开」（复审 P1-2）
+  incident = newIncidentState();
+  failStreak = 0; gateFailStreak = 0;
   for (const f of ["caddy.pid", "cloudflared.pid", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
   pushEvent("down", "远程访问已停止（链接已失效）");
   say(ctx, "info", "[dsh-remote] tunnel + gate stopped by owner");
@@ -1073,7 +1671,7 @@ function renderCaddyfile(): string {
 	}
 }
 
-:4080 {
+:${GATE_PORT} {
 	bind 127.0.0.1
 	# 访问日志：定位"远程 403"到底有没有到我们的门（没到 = 网络路径被拦）
 	log {
@@ -1151,6 +1749,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
     say(ctx, "error", "[dsh-remote] settings.json 读取失败，已用默认配置启动：" + (error as Error).message);
   }
   mkdirSync(RUN_DIR, { recursive: true });
+  loadEvents(); // 读回历史事件（重启不丢排查线索）
 
   // 生命周期整体挂 ctx.effect（事实 14）：setup 现在跑，disposer 在 fiber 销毁时跑。
   // dead/isAlive 是本条 fiber 的生命旗标——所有异步路径（boot 的 await 间隙、respawn 定时器、
@@ -1158,20 +1757,31 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
   // 管理 listener（登录页 + /rc-api）常驻：不随隧道启停——否则停止后连"启动按钮"都没有。
   ctx.effect(() => {
     materializeCli(ctx); // dsh-web 命令物化（软链；幂等；disposer 不删——见上方设计决策）
-    let dead = false;
-    const isAlive = () => !dead;
+    // 本代私有状态：disposer 只收自己这一代，绝不碰新一代（复审 B-P0-1）
+    const myGen: GenState = { dead: false, caddy: null, tunnel: null, server: null };
+    const isAlive = () => !myGen.dead;
+    const prevGen = gen;
+    gen = myGen; // 新一代接管模块级引用
     fiberAlive = isAlive;
+    // 上一代还没收干净（重载时序：新 apply 先于旧 disposer 执行）→ 先把它收掉，
+    // 否则两代并存：端口冲突 + 互相误杀 + 9091 listener 泄漏（复审 B-P0-1/P0-2）
+    if (prevGen && !prevGen.dead) {
+      prevGen.dead = true;
+      killChild(prevGen.caddy);
+      killChild(prevGen.tunnel);
+      try { prevGen.server?.close(); } catch { /* closed */ }
+    }
 
     const boot = async () => {
       await ensureSecrets(ctx);
       if (!isAlive()) return;
-      loginServer = startLoginServer(ctx);
+      myGen.server = startLoginServer(ctx);
       // 启动期 entry 重启竞态：上一代 fiber 的 listener 释放有延迟，重试而不是失败
       for (let attempt = 0; ; attempt++) {
         try {
           await new Promise<void>((resolve, reject) => {
-            loginServer!.once("error", reject);
-            loginServer!.listen(LOGIN_PORT, "127.0.0.1", () => resolve());
+            myGen.server!.once("error", reject);
+            myGen.server!.listen(LOGIN_PORT, "127.0.0.1", () => resolve());
           });
           break;
         } catch (e) {
@@ -1180,15 +1790,16 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
           await new Promise((r) => setTimeout(r, 500));
         }
       }
-      if (!isAlive()) { try { loginServer!.close(); } catch { /* not listening */ } loginServer = null; return; }
+      if (!isAlive()) { try { myGen.server!.close(); } catch { /* not listening */ } myGen.server = null; return; }
       say(ctx, "info", `[dsh-remote] login/api listening on 127.0.0.1:${LOGIN_PORT}`);
       // 跟随启动模式：每次宿主启动自动拉起隧道（URL 捕获后会经飞书推送 started 通知）；
       // 手动模式：隧道保持停止，等用户在管理面点「启动」。
       if (cfg.autoStart !== true) return; // idle：管理面在，隧道不在
       await reapOrphans(ctx);
       if (!isAlive()) return;
-      spawnCaddy(ctx);
-      spawnCloudflared(ctx);
+      stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
+      spawnCaddy(ctx, myGen);
+      spawnCloudflared(ctx, myGen);
       cfg = { ...cfg, enabled: true } as Config; // autoStart 拉起后同步状态（审查 #48：cfg 与实际一致）
       saveSettings();
     };
@@ -1197,16 +1808,22 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       pushEvent("down", "启动失败：" + (e as Error).message);
     });
 
-    return () => { // disposer
-      dead = true;
-      fiberAlive = null;
+    return () => { // disposer —— 只收本代
+      myGen.dead = true;
+      if (fiberAlive === isAlive) fiberAlive = null; // 只清自己的旗标，别把新一代的置空
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
       for (const t of timers) clearTimeout(t);
       timers.clear();
-      try { if (caddyChild?.pid) process.kill(caddyChild.pid); } catch { /* gone */ }
-      try { if (cloudflaredChild?.pid) process.kill(cloudflaredChild.pid); } catch { /* gone */ }
-      try { loginServer?.close(); } catch { /* closed */ }
-      caddyChild = null; cloudflaredChild = null; loginServer = null; currentUrl = "";
+      // SIGTERM → SIGKILL 兜底：宿主退出后不留占端口的孤儿（事故 2026-11-28）
+      killChild(myGen.caddy);
+      killChild(myGen.tunnel);
+      try { myGen.server?.close(); } catch { /* closed */ }
+      myGen.caddy = null; myGen.tunnel = null; myGen.server = null;
+      if (gen === myGen) { gen.caddy = null; gen.tunnel = null; gen.server = null; currentUrl = ""; }
+      if (incidentTimer) { clearInterval(incidentTimer); timers.delete(incidentTimer); incidentTimer = null; }
+      incident = newIncidentState();
+      failStreak = 0; gateFailStreak = 0;
       for (const f of ["caddy.pid", "cloudflared.pid", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
       say(ctx, "info", "[dsh-remote] tunnel + gate + login server stopped, state cleaned");
     };

@@ -104,6 +104,41 @@ Credentials never land in configuration files — they go through DSH's credenti
 - **Primary channel (bot DM):** your Feishu open id (`ou_...`). Requires [`lark-cli`](https://github.com/larksuite/cli) installed and configured; the app bot needs IM permission and must be able to DM you.
 - **Fallback channel:** group custom-bot webhook — works without lark-cli. If both are set, DM is used and webhook only on failure.
 
+### 通知节奏（v0.5.2 起，不再刷屏）
+
+两条推送通道，各自按 **10 分钟**节流：
+
+| 时刻 | 推送 | 内容 |
+|---|---|---|
+| 隧道/密码门进程退出 | 「远程访问已断开」 | 失败原因 + 重试间隔说明 |
+| 故障持续中 | **不推** | 只记进事件日志；10 分钟内不重复打扰 |
+| 隧道与密码门都连续存活 30s | 「远程访问已恢复」 | **新地址 + 访问密码** |
+| 恢复之后又坏了 | 「远程访问已断开」 | 会立刻送达（上一条是「已恢复」，不能让你以为一切正常） |
+| 距最后一次失败满 10 分钟 | 故障事件关闭 | 期间若换过地址，补推一条「访问地址已变化」 |
+
+- 重拉采用指数退避：5s → 10s → 20s → 40s → 60s（封顶），网络不通时不会每 5 秒烧一次隧道请求。
+- 「远程访问已开启 / 访问地址已变化」只在**拿到真实隧道地址**时推——地址取自 cloudflared 成功日志，
+  绝不会把 `api.trycloudflare.com`（Cloudflare 的 API 端点）误当成隧道地址推给你。
+- 投递本身带重试（4 次，约 30s）：一次网络抖动不该让你收不到地址。
+- 隧道一死，对应地址立刻下架：页面与 CLI 不会继续显示打不开的旧链接。
+- **重置访问密码会立刻推一张带新密码的卡片**——重置会让所有远程会话失效，
+  不推送的话你就再也进不去、也拿不到新密码了。
+
+### 排障：链接打不开 / 收不到消息
+
+插件详情页顶部的**红色横幅**直接写着最近一次失败原因（隧道故障 / 通知没送达 / DSH 上游未就绪），
+不用翻日志：
+
+- **「连接被重置」/ 报文里出现 `198.18.x.x`** —— 本机代理（Clash Verge 等）的 fake-ip / TUN 模式把
+  Cloudflare 的域名劫持了。关掉 TUN 模式，或把 `api.trycloudflare.com` 加进直连规则。
+- **「DNS 解析失败」** —— 同上，先查 DNS。
+- **「本机代理端口拒绝连接」** —— 代理软件没开，但环境变量还指着它的端口；DSH 会读取
+  `http_proxy` / `https_proxy`，启动前 `unset` 掉或把代理开起来。（这一条出现在
+  「飞书通知未送达」里：它是**投递**失败，不是隧道失败。）
+- **「DSH 上游未就绪（127.0.0.1:3080 无响应）」** —— DSH 的 web 还没起来。
+  已经通过密码门登录的远端请求会收到明确的 503 提示，而不是被弹回登录页反复要求输密码；
+  未登录的请求仍会先看到登录页（那是正常的门禁行为）。
+
 ## Requirements
 
 - macOS (x86_64 / arm64) or Linux (x86_64 / arm64); `cloudflared` + `caddy` must be installed beforehand — the plugin probes `~/.remote-control/bin/` then `PATH` at startup, and missing binaries are flagged by the management page's environment check.

@@ -645,6 +645,10 @@ async function cmdStatus(deps, st) {
     lines.push(st.apiState.running
       ? "✅ 隧道运行中：" + st.apiState.url
       : "✗ 隧道未开启 → dsh-web start（或在插件页点启动）");
+    // 故障面（2026-11-28 事故复审）：隧道挂着但坏着时，不能只显示「运行中」
+    if (st.apiState.lastError) lines.push("⚠ 最近故障：" + st.apiState.lastError);
+    if (st.apiState.notifyError) lines.push("⚠ 通知投递失败：" + st.apiState.notifyError);
+    if (st.apiState.upstreamReady === false) lines.push("⚠ DSH 上游未就绪（127.0.0.1:3080 无响应）——远端访问会被挡住");
     if (st.apiState.machineLine) lines.push("🖥 机器：" + st.apiState.machineLine);
     lines.push("📨 通知通道：" + (st.apiState.channel || "off"));
   } else {
