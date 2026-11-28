@@ -3,6 +3,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
+import https from "node:https";
 import crypto from "node:crypto";
 import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
@@ -50,6 +51,9 @@ const LOCAL_HOSTS = new Set([
 ]);
 // CORS 白名单：只有本机 DSH 页面（3080）需要跨端口访问 4080 的 /rc-api；远端页面同源，不需要 CORS
 const CORS_ORIGINS = new Set(["http://127.0.0.1:3080", "http://localhost:3080", "http://[::1]:3080"]);
+// 飞书开放平台根地址：唯一出网域名（国内服务，直连即正解）。
+// 独立成常量是为了测试可注入（storm harness 打补丁指向本地假服务器）。
+const FEISHU_BASE = "https://open.feishu.cn";
 const PASSWORD_REF = credentialRef("DSH_REMOTE_PASSWORD");
 const SESSION_REF = credentialRef("DSH_REMOTE_SESSION_SECRET");
 const WEBHOOK_REF = credentialRef("DSH_REMOTE_WEBHOOK_URL");
@@ -497,13 +501,11 @@ function cardFor(title: string, color: string, lines: string[], note: string) {
 async function sendWebhook(card: any): Promise<void> {
   const hook = await getSecret(WEBHOOK_REF);
   if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
-  const res = await fetch(hook, {
+  const r = await directRequest(hook, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ msg_type: "interactive", card }),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error("webhook HTTP " + res.status);
+  if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
 }
 
 // tenant_access_token 有效期 2h —— 缓存起来，重试时不必每次重新取（少一半请求、少一半延迟）
@@ -516,13 +518,10 @@ async function getTenantToken(): Promise<string> {
   const appId = cfg.notifyAppId || "";
   const appSecret = await getSecret(APP_SECRET_REF);
   if (!appId || !appSecret) throw new Error("App ID / App Secret 未配置（先在通知设置里填好）");
-  const tokenRes = await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  const tokenJson = await tokenRes.json() as any;
+  const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
+    app_id: appId,
+    app_secret: appSecret,
+  }) as any;
   if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
   tenantToken = tokenJson.tenant_access_token as string;
   tenantTokenAt = Date.now();
@@ -536,13 +535,11 @@ async function sendApp(card: any): Promise<void> {
   if (!receiveId) throw new Error("接收者未配置：点「拉取群列表」选群，或填私聊 open_id / union_id");
   const receiveIdType = cfg.notifyChatId ? "chat_id" : String(receiveId).startsWith("on_") ? "union_id" : "open_id";
   const token = await getTenantToken();
-  const sendRes = await fetch(`https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-    body: JSON.stringify({ receive_id: receiveId, msg_type: "interactive", content: JSON.stringify(card) }),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  const sendJson = await sendRes.json() as any;
+  const sendJson = await postJson(
+    `${FEISHU_BASE}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`,
+    { receive_id: receiveId, msg_type: "interactive", content: JSON.stringify(card) },
+    { Authorization: "Bearer " + token },
+  ) as any;
   if (sendJson.code !== 0) {
     // 权限/参数类错误是「永久」的：重试 4 次只会拖 30 秒，收不到消息还是收不到（复审 B-P1-2）
     const msg = String(sendJson.msg || "unknown");
@@ -552,6 +549,65 @@ async function sendApp(card: any): Promise<void> {
     err.permanent = permanent;
     throw err;
   }
+}
+
+// ---------- 直连 HTTP（与代理彻底解耦） ----------
+// 为什么不用 fetch：DSH 宿主会按环境变量安装**进程级** dispatcher（setGlobalDispatcher），
+// fetch 一律被劫持去走代理——代理死了（Clash 关了但 shell 变量还在）插件通知就瘫。
+// node:http/https 的 request 不经过 undici dispatcher、也不读环境代理变量，
+// agent:false 每次新建即毁的连接（通知是低频请求，无连接池负担、无泄漏面）。
+// Clash TUN 模式在网络层自动分流（国内直连/国外代理），Clash 关了就是纯直连——
+// 两种状态对这里的「直连」都成立（飞书是国内服务，Cloudflare 边缘实测可直连）。
+function directRequest(urlStr: string, opts: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number }): Promise<{ status: number; text: string }> {
+  const u = new URL(urlStr);
+  const mod = u.protocol === "https:" ? https : http;
+  const timeoutMs = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let body = "";
+    const finish = (err: Error | null, status = 0, text = "") => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err); else resolve({ status, text });
+    };
+    const req = mod.request({
+      // IPv6 字面量：http.request 的 hostname 要裸 ::1，不能带方括号（getaddrinfo ENOTFOUND [::1]）
+      hostname: u.hostname.replace(/^\[|\]$/g, ""),
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: u.pathname + u.search,
+      method: opts.method || "GET",
+      headers: opts.headers,
+      agent: false, // 用完即毁，绝不复用死代理时代的连接
+    }, (res) => {
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => {
+        body += c;
+        if (body.length > BODY_LIMIT) req.destroy(new Error("响应体超过上限"));
+      });
+      res.on("end", () => finish(null, res.statusCode || 0, body));
+      res.on("error", (e: Error) => finish(e));
+    });
+    // 双定时器：socket 空闲超时（对端停发字节）+ 总时限（慢滴流/连接黑洞兜底）。
+    // req.setTimeout 只是空闲超时——对端每 timeoutMs 内滴一个字节就能永远挂住（复审 P2-2）。
+    const total = setTimeout(() => req.destroy(new Error("请求总超时（" + Math.round(timeoutMs / 1000) + "s）")), timeoutMs);
+    total.unref?.(); // 不吊住宿主事件循环
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("请求超时（" + Math.round(timeoutMs / 1000) + "s）")));
+    req.on("close", () => clearTimeout(total));
+    req.on("error", (e: Error) => finish(e));
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+// POST JSON 并解析响应（飞书 API 的统一形态）；解析失败按错误处理，绝不静默
+async function postJson(url: string, payload: unknown, headers: Record<string, string> = {}): Promise<Record<string, unknown>> {
+  const r = await directRequest(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(payload),
+  });
+  try { return JSON.parse(r.text || "{}") as Record<string, unknown>; }
+  catch { throw new Error("响应不是合法 JSON（HTTP " + r.status + "）：" + r.text.slice(0, 80)); }
 }
 
 // 错误文本（可诊断）：undici 的 "fetch failed" 本身没有信息量，真正的原因在 cause 里
@@ -928,17 +984,15 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             const token = await getTenantToken();
             out.token = true;
             try {
-              const r = await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=1", { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-              out.imChat = ((await r.json()) as any).code === 0;
+              const r = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=1", { headers: { Authorization: "Bearer " + token } });
+              out.imChat = (JSON.parse(r.text || "{}") as any).code === 0;
             } catch { /* 网络问题保持 null */ }
             try {
-              const r = await fetch("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-                body: JSON.stringify({ receive_id: "ou_0000000000000000000000000000", msg_type: "text", content: "{\"text\":\"x\"}" }),
-                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-              });
-              const j = (await r.json()) as any;
+              const j = await postJson(
+                FEISHU_BASE + "/open-apis/im/v1/messages?receive_id_type=open_id",
+                { receive_id: "ou_0000000000000000000000000000", msg_type: "text", content: JSON.stringify({ text: "x" }) },
+                { Authorization: "Bearer " + token },
+              ) as any;
               const denied = j.code === 99991672 || j.code === 99991661 || /scope|权限/.test(String(j.msg || ""));
               out.imMessage = !denied;
             } catch { /* 保持 null */ }
@@ -1027,11 +1081,9 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           // 拉取机器人所在群列表（im/v1/chats）：「通知到群」可自动选择，绕开 open_id 不可自动获取的限制
           try {
             const token = await getTenantToken();
-            const chatsRes = await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=50", {
+            const chatsJson = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=50", {
               headers: { Authorization: "Bearer " + token },
-              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-            });
-            const chatsJson = await chatsRes.json() as any;
+            }).then((r) => JSON.parse(r.text || "{}") as any);
             if (chatsJson.code !== 0) throw new Error("拉取失败 code " + chatsJson.code + "：" + (chatsJson.msg || "") + "（应用需要 im:chat 群组权限，且机器人要已被拉进群）");
             const chats = (chatsJson.data?.items || []).map((c: any) => ({ chatId: c.chat_id, name: c.name }));
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -1102,7 +1154,8 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           // 隧道链路自检：运行中时从公网侧把当前链接拉一遍，登录页可达 = 全链路通
           if (currentUrl) {
             try {
-              const r = await fetch(currentUrl, { redirect: "manual", signal: AbortSignal.timeout(8000) });
+              // redirect 语义：http.request 不跟随重定向，302 原样返回（与 fetch manual 相同）
+              const r = await directRequest(currentUrl, { timeoutMs: 8000 });
               out.tunnelLink = { ok: r.status > 0 && r.status < 500, status: r.status };
             } catch (e) { out.tunnelLink = { ok: false, status: String((e as Error).message).slice(0, 60) }; }
           }

@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
+import https from "node:https";
 import crypto from "node:crypto";
 import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
@@ -42,6 +43,7 @@ const CORS_ORIGINS = /* @__PURE__ */ new Set([
 	"http://localhost:3080",
 	"http://[::1]:3080"
 ]);
+const FEISHU_BASE = "https://open.feishu.cn";
 const PASSWORD_REF = credentialRef("DSH_REMOTE_PASSWORD");
 const SESSION_REF = credentialRef("DSH_REMOTE_SESSION_SECRET");
 const WEBHOOK_REF = credentialRef("DSH_REMOTE_WEBHOOK_URL");
@@ -445,16 +447,14 @@ function cardFor(title, color, lines, note) {
 async function sendWebhook(card) {
 	const hook = await getSecret(WEBHOOK_REF);
 	if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
-	const res = await fetch(hook, {
+	const r = await directRequest(hook, {
 		method: "POST",
-		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
 			msg_type: "interactive",
 			card
-		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+		})
 	});
-	if (!res.ok) throw new Error("webhook HTTP " + res.status);
+	if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
 }
 let tenantToken = "";
 let tenantTokenAt = 0;
@@ -464,15 +464,10 @@ async function getTenantToken() {
 	const appId = cfg.notifyAppId || "";
 	const appSecret = await getSecret(APP_SECRET_REF);
 	if (!appId || !appSecret) throw new Error("App ID / App Secret 未配置（先在通知设置里填好）");
-	const tokenJson = await (await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			app_id: appId,
-			app_secret: appSecret
-		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-	})).json();
+	const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
+		app_id: appId,
+		app_secret: appSecret
+	});
 	if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
 	tenantToken = tokenJson.tenant_access_token;
 	tenantTokenAt = Date.now();
@@ -483,25 +478,73 @@ async function sendApp(card) {
 	if (!receiveId) throw new Error("接收者未配置：点「拉取群列表」选群，或填私聊 open_id / union_id");
 	const receiveIdType = cfg.notifyChatId ? "chat_id" : String(receiveId).startsWith("on_") ? "union_id" : "open_id";
 	const token = await getTenantToken();
-	const sendJson = await (await fetch(`https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Authorization: "Bearer " + token
-		},
-		body: JSON.stringify({
-			receive_id: receiveId,
-			msg_type: "interactive",
-			content: JSON.stringify(card)
-		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-	})).json();
+	const sendJson = await postJson(`${FEISHU_BASE}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`, {
+		receive_id: receiveId,
+		msg_type: "interactive",
+		content: JSON.stringify(card)
+	}, { Authorization: "Bearer " + token });
 	if (sendJson.code !== 0) {
 		const msg = String(sendJson.msg || "unknown");
 		const permanent = sendJson.code === 99991672 || sendJson.code === 99991661 || /scope|权限|not found|invalid receive_id/i.test(msg);
 		const err = /* @__PURE__ */ new Error("发送失败 code " + sendJson.code + "：" + msg + (permanent ? "" : "（常见原因：应用缺 im:message 发消息权限）"));
 		err.permanent = permanent;
 		throw err;
+	}
+}
+function directRequest(urlStr, opts) {
+	const u = new URL(urlStr);
+	const mod = u.protocol === "https:" ? https : http;
+	const timeoutMs = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let body = "";
+		const finish = (err, status = 0, text = "") => {
+			if (settled) return;
+			settled = true;
+			if (err) reject(err);
+			else resolve({
+				status,
+				text
+			});
+		};
+		const req = mod.request({
+			hostname: u.hostname.replace(/^\[|\]$/g, ""),
+			port: u.port || (u.protocol === "https:" ? 443 : 80),
+			path: u.pathname + u.search,
+			method: opts.method || "GET",
+			headers: opts.headers,
+			agent: false
+		}, (res) => {
+			res.setEncoding("utf8");
+			res.on("data", (c) => {
+				body += c;
+				if (body.length > BODY_LIMIT) req.destroy(/* @__PURE__ */ new Error("响应体超过上限"));
+			});
+			res.on("end", () => finish(null, res.statusCode || 0, body));
+			res.on("error", (e) => finish(e));
+		});
+		const total = setTimeout(() => req.destroy(/* @__PURE__ */ new Error("请求总超时（" + Math.round(timeoutMs / 1e3) + "s）")), timeoutMs);
+		total.unref?.();
+		req.setTimeout(timeoutMs, () => req.destroy(/* @__PURE__ */ new Error("请求超时（" + Math.round(timeoutMs / 1e3) + "s）")));
+		req.on("close", () => clearTimeout(total));
+		req.on("error", (e) => finish(e));
+		if (opts.body) req.write(opts.body);
+		req.end();
+	});
+}
+async function postJson(url, payload, headers = {}) {
+	const r = await directRequest(url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			...headers
+		},
+		body: JSON.stringify(payload)
+	});
+	try {
+		return JSON.parse(r.text || "{}");
+	} catch {
+		throw new Error("响应不是合法 JSON（HTTP " + r.status + "）：" + r.text.slice(0, 80));
 	}
 }
 function errText(e) {
@@ -883,25 +926,15 @@ function startLoginServer(ctx) {
 						const token = await getTenantToken();
 						out.token = true;
 						try {
-							out.imChat = (await (await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=1", {
-								headers: { Authorization: "Bearer " + token },
-								signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-							})).json()).code === 0;
+							const r = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=1", { headers: { Authorization: "Bearer " + token } });
+							out.imChat = JSON.parse(r.text || "{}").code === 0;
 						} catch {}
 						try {
-							const j = await (await fetch("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id", {
-								method: "POST",
-								headers: {
-									"Content-Type": "application/json",
-									Authorization: "Bearer " + token
-								},
-								body: JSON.stringify({
-									receive_id: "ou_0000000000000000000000000000",
-									msg_type: "text",
-									content: "{\"text\":\"x\"}"
-								}),
-								signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-							})).json();
+							const j = await postJson(FEISHU_BASE + "/open-apis/im/v1/messages?receive_id_type=open_id", {
+								receive_id: "ou_0000000000000000000000000000",
+								msg_type: "text",
+								content: JSON.stringify({ text: "x" })
+							}, { Authorization: "Bearer " + token });
 							out.imMessage = !(j.code === 99991672 || j.code === 99991661 || /scope|权限/.test(String(j.msg || "")));
 						} catch {}
 					} catch (e) {
@@ -987,10 +1020,7 @@ function startLoginServer(ctx) {
 				if (req.method === "GET" && path === "/rc-api/chats") {
 					try {
 						const token = await getTenantToken();
-						const chatsJson = await (await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=50", {
-							headers: { Authorization: "Bearer " + token },
-							signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-						})).json();
+						const chatsJson = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=50", { headers: { Authorization: "Bearer " + token } }).then((r) => JSON.parse(r.text || "{}"));
 						if (chatsJson.code !== 0) throw new Error("拉取失败 code " + chatsJson.code + "：" + (chatsJson.msg || "") + "（应用需要 im:chat 群组权限，且机器人要已被拉进群）");
 						const chats = (chatsJson.data?.items || []).map((c) => ({
 							chatId: c.chat_id,
@@ -1068,10 +1098,7 @@ function startLoginServer(ctx) {
 					out.dshSecret = !!dshSessionSecret;
 					out.cfAccount = true;
 					if (currentUrl) try {
-						const r = await fetch(currentUrl, {
-							redirect: "manual",
-							signal: AbortSignal.timeout(8e3)
-						});
+						const r = await directRequest(currentUrl, { timeoutMs: 8e3 });
 						out.tunnelLink = {
 							ok: r.status > 0 && r.status < 500,
 							status: r.status

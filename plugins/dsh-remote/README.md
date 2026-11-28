@@ -47,16 +47,20 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 
 装好本插件且 entry 打开后，机器上就有 `dsh-web` 命令——插件装载时把包内 `bin/dsh-web.mjs` 以**软链**物化到 `~/.dsh/bin/dsh-web`，再软链 `~/.npm-global/bin/dsh-web`（该目录已在 PATH 内）。
 
+> **本机入口 vs 公网入口**：本机入口是 DSH 自带的免登录直连地址（带启动 token，仅本机可访问），
+> 每次启动都会换——`dsh-web start` 从 DSH 的启动日志里取**最新一条**并先探测再使用，
+> 历史旧 token 一律不采纳；公网入口走 Cloudflare 隧道 + 密码门（见上文）。两者互不影响。
+
 > **软链生命周期（0.5.0 起，规范定版）**：软链只在**装载**时创建（已存在且目标一致则跳过；绝不覆盖用户自建文件）；**停用/卸载一律不删除**——普通 stop/disposer 无法安全区分「本插件创建的软链」与用户自建文件，而悬空软链天然失效（命令不存在），无副作用。卸载后软链**保留为悬空状态**（宿主 `dsh plugin remove` 与插件自身都不删除）；如需清理，手动删除 `~/.dsh/bin/dsh-web` 与 `~/.npm-global/bin/dsh-web` 即可。
 
 | 命令 | 行为 |
 |---|---|
-| `dsh-web` | **= start**：后台拉起 DSH（detached + unref，终端可关）→ 起隧道 → 打印 URL + 访问密码 + 速查表；幂等（已在跑时不重复拉起） |
+| `dsh-web` | **= start**：后台拉起 DSH（detached + unref，终端可关）→ 起隧道 → 打印**本机入口**（`http://127.0.0.1:3080/?token=…`，探测通过后**自动在浏览器打开**）+ **公网入口** + 访问密码 + 速查表；幂等（已在跑时不重复拉起） |
 | `dsh-web help` | 只打印命令速查表 |
 | `dsh-web stop` | 停隧道（本机 API toggle）+ 停 DSH 进程（按 3080 端口属主核对后终止，非 DSH 拒绝）；装了开机自启 agent 的机器会先 `bootout` 卸载 agent，防止 KeepAlive 复活 |
 | `dsh-web restart` | stop → start |
-| `dsh-web status` | DSH 进程 / 插件装载 / 隧道 / 通知通道 / 开机自启 agent 在不在 |
-| `dsh-web url` | 当前公网入口 URL |
+| `dsh-web status` | DSH 进程 / 插件装载 / 隧道 / 本机入口 / 通知通道 / 开机自启 agent 在不在 |
+| `dsh-web url` | 当前公网入口 URL（附本机入口） |
 | `dsh-web password` | 访问密码明文（仅本机打印） |
 | `dsh-web logs [caddy\|cloudflared\|access\|dsh]` | 尾部日志（缺省 `cloudflared`） |
 
@@ -138,6 +142,16 @@ Credentials never land in configuration files — they go through DSH's credenti
 - **「DSH 上游未就绪（127.0.0.1:3080 无响应）」** —— DSH 的 web 还没起来。
   已经通过密码门登录的远端请求会收到明确的 503 提示，而不是被弹回登录页反复要求输密码；
   未登录的请求仍会先看到登录页（那是正常的门禁行为）。
+
+## 网络与代理（与 Clash 解耦）
+
+插件的全部出网请求（飞书通知、隧道链路自检）走 **node:http/https 直连**（`agent: false`），
+不经过 DSH 宿主的进程级代理 dispatcher、也不读 shell 的代理环境变量：
+
+- **Clash 开着（TUN 模式）**：流量在网络层按你的规则自动分流——国内（飞书）直连、国外（Cloudflare）走代理；
+- **Clash 关了**：纯直连，`open.feishu.cn` 与 Cloudflare 边缘实测均可直连——通知照发、隧道照建；
+- 已知例外：**DSH 官方自己的出网**（如 LLM 供应商调用）会按环境变量走代理，代理死了会失败——
+  那是官方行为，本插件不干预；`open.feishu.cn` 的通知不受此影响。
 
 ## Requirements
 

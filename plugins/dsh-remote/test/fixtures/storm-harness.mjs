@@ -37,6 +37,7 @@ const MODE = process.env.STORM_MODE || "tunnel";
 const TEST_GATE_PORT = 14081;
 const TEST_LOGIN_PORT = 19091;
 const TEST_STABILITY_MS = 3000; // 稳定窗口缩短，抖动场景不用等 30s
+const TEST_FEISHU_PORT = 24100; // 假飞书端口（插件副本的 FEISHU_BASE 会指向它）
 const TEST_UPSTREAM_PORT = 23081; // 假上游端口（不能让用例去戳真机的 3080）
 
 const RUN_DIR = join(HOME, ".remote-control", "run-plugin");
@@ -53,6 +54,7 @@ const source = readFileSync(PLUGIN_SRC, "utf8");
 // 每项给「候选正则」列表：产物写法变了（字面量 ↔ 模板）也能命中；
 // 全部候选都不命中才 abort —— 不能因为某一种写法不存在就卡死。
 const patches = [
+  [[/const FEISHU_BASE = "[^"]*";/g], `const FEISHU_BASE = "http://127.0.0.1:${TEST_FEISHU_PORT}";`],
   [[/const GATE_PORT = [^;]+;/g], `const GATE_PORT = ${TEST_GATE_PORT};`],
   [[/const LOGIN_PORT = [^;]+;/g], `const LOGIN_PORT = ${TEST_LOGIN_PORT};`],
   [[/const UPSTREAM_HOST = "[^"]*";/g], `const UPSTREAM_HOST = "127.0.0.1:${TEST_UPSTREAM_PORT}";`],
@@ -86,6 +88,7 @@ for (const [res, to] of patches) {
 }
 // 替换后逐个核对关键常量（数字子串会误伤，所以精确匹配声明）
 const expected = [
+  [`const FEISHU_BASE = "http://127.0.0.1:${TEST_FEISHU_PORT}";`, "FEISHU_BASE"],
   [`const GATE_PORT = ${TEST_GATE_PORT};`, "GATE_PORT"],
   [`const LOGIN_PORT = ${TEST_LOGIN_PORT};`, "LOGIN_PORT"],
   [`const UPSTREAM_HOST = "127.0.0.1:${TEST_UPSTREAM_PORT}";`, "UPSTREAM_HOST"],
@@ -169,33 +172,48 @@ writeFileSync(join(RUN_DIR, "settings.json"), JSON.stringify({
   notifyChatId: "", notifyChatName: "", sessionDays: 7, alias: "测试机",
 }, null, 2));
 
-// ---- 拦截飞书投递：token 端点给假 token，消息端点计数 ----
-// 本机请求（harness 自己驱动 /rc-api/toggle 用）要放行 —— 否则 toggle 打不到插件
-const realFetch = globalThis.fetch;
+// ---- 假飞书：本地 HTTP 服务器 ----
+// 插件出网走直连（node:http/https, agent:false），不经过 global fetch —— 拦截方式改为
+// 把插件副本里的 FEISHU_BASE 打补丁指向本地假服务器（端口隔离机制与 GATE/LOGIN 一致）。
+// 假服务器随 harness 进程退出自动关闭（所有路径都 process.exit）。
+const httpMod = await import("node:http");
+// 毒化 fetch：直连改造后的插件应当完全不碰 globalThis.fetch（DSH 宿主的进程级 dispatcher
+// 正是从这里劫持的）。谁回归 fetch，谁在 harness 下立刻全红（复审 P2-5）。
+const harnessFetch = globalThis.fetch;
+delete globalThis.fetch;
 let sent = 0;
 const titles = [];
-globalThis.fetch = async (url, init) => {
-  const u = String(url);
-  if (u.includes("127.0.0.1") || u.includes("localhost")) return realFetch(url, init);
-  if (u.includes("tenant_access_token")) {
-    return { ok: true, status: 200, json: async () => ({ tenant_access_token: "t" }) };
-  }
-  if (u.includes("/im/v1/messages")) {
-    const failFirst = Number(process.env.STORM_FAIL_FIRST || 0);
-    if (failFirst > 0 && sent < failFirst) {
-      sent++;
-      throw new Error("模拟投递失败");
+const failFirst = Number(process.env.STORM_FAIL_FIRST || 0);
+const fakeFeishu = httpMod.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => { body += c; });
+  req.on("end", () => {
+    if (req.url.includes("tenant_access_token")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ tenant_access_token: "t", code: 0 }));
+      return;
     }
-    sent++;
-    try {
-      const card = JSON.parse(JSON.parse(init.body).content);
-      const lines = (card.elements || []).map((e) => e.text && e.text.content).filter(Boolean);
-      titles.push(card.header.title.content + " || " + lines.join(" / "));
-    } catch { titles.push("?"); }
-    return { ok: true, status: 200, json: async () => ({ code: 0 }) };
-  }
-  return { ok: true, status: 200, json: async () => ({}) };
-};
+    if (req.url.includes("/im/v1/messages")) {
+      sent++;
+      if (failFirst > 0 && sent <= failFirst) {
+        // 模拟网络层失败：直接断开连接（走直连路径的 error 分支）
+        res.destroy();
+        return;
+      }
+      try {
+        const card = JSON.parse(JSON.parse(body).content);
+        const lines = (card.elements || []).map((e) => e.text && e.text.content).filter(Boolean);
+        titles.push(card.header.title.content + " || " + lines.join(" / "));
+      } catch { titles.push("?"); }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0 }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ code: 0, data: { items: [] } }));
+  });
+});
+await new Promise((r) => fakeFeishu.listen(TEST_FEISHU_PORT, "127.0.0.1", r));
 
 const { apply } = await import(PLUGIN_COPY);
 const secrets = new Map([["DSH_REMOTE_APP_SECRET", "secret"]]);
@@ -220,7 +238,7 @@ const readEvents = () => {
 const countRetries = () => readEvents().filter((e) => /退出，\d+s 后自动重拉/.test(e.detail)).length;
 const toggle = async () => {
   try {
-    const r = await fetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-api/toggle`, { method: "POST" });
+    const r = await harnessFetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-api/toggle`, { method: "POST" });
     return r.status;
   } catch { return 0; }
 };
@@ -276,7 +294,7 @@ if (MODE === "auth") {
   await waitUntil(async () => true, 1);
   // redirect:"manual" —— 登录成功会 302 到 /，fetch 默认会跟过去（/ 不是路由 → 404），
   // 那样就看不到 302 与 Set-Cookie 了
-  const login = await fetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-login`, {
+  const login = await harnessFetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-login`, {
     method: "POST",
     redirect: "manual",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -286,7 +304,7 @@ if (MODE === "auth") {
   const loginBody = await login.text().catch(() => "(no body)");
   const probe = async () => {
     try {
-      const r = await fetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-auth`, { headers: { Cookie: cookie } });
+      const r = await harnessFetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-auth`, { headers: { Cookie: cookie } });
       return r.status;
     } catch { return 0; }
   };
