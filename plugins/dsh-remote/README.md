@@ -79,7 +79,7 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 
 ### PATH 说明
 
-- 首选落点 `~/.npm-global/bin/dsh-web`（`dsh` 本身就在那儿）；该目录不可写，或同名路径已存在普通文件/指向别处的软链时，插件**只创建、绝不覆盖**，跳过并告警（日志提示「把 `~/.dsh/bin` 加入 PATH」）；两级链接都就绪才打「命令已就绪」。
+- 首选落点 `~/.npm-global/bin/dsh-web`（`dsh` 本身就在那儿）；该目录不可写，或同名路径已存在普通文件/指向别处的软链时，插件**只创建、绝不覆盖**，跳过并告警（日志写明被占路径与现有指向）；两级链接都就绪才打「命令已就绪」。
 - 物化是软链不是拷贝：插件卸载后软链悬空，命令随之消失；不会留下「能敲但啥也干不了」的僵尸命令。
 - 端口硬约束：整条链路写死 DSH 默认端口 **3080**（插件 Caddy 上游 `UPSTREAM_HOST`），改端口会打断链路。
 - **launchd 协同**（装了开机自启 agent 的 macOS）：DSH 的启停只归一方管理，绝不双实例——`start` 在 DSH 未运行时优先 `bootstrap` 重新装载 agent（由 launchd 拉起）；`stop` 停隧道后 `bootout` 卸载 agent（否则 KeepAlive 会立刻复活 DSH，「已停止」就是假的）；无 agent 的机器由 CLI 直接 detached 拉起。
@@ -105,8 +105,12 @@ Browser ──HTTPS──▶ Cloudflare edge (Quick Tunnel: https://<random>.try
 
 Credentials never land in configuration files — they go through DSH's credential seam (`~/.dsh/.credentials.yaml`), and the page shows masked values only.
 
-- **Primary channel (bot DM):** your Feishu open id (`ou_...`). Requires [`lark-cli`](https://github.com/larksuite/cli) installed and configured; the app bot needs IM permission and must be able to DM you.
-- **Fallback channel:** group custom-bot webhook — works without lark-cli. If both are set, DM is used and webhook only on failure.
+Two channels (pick on the plugin page; credentials live in DSH's credential seam, never in config files):
+
+- **Bot DM (私聊):** Feishu app id + app secret + your open id (`ou_…`). The app needs the `im:message` send permission.
+- **Group (群聊):** pick a chat via the page's "拉取群列表" (app identity, needs `im:chat` + bot in the group), **or** paste a group custom-bot webhook URL — the page's health check (`应用体检`) verifies both permission kinds.
+
+> The page's `测试通知` button sends a real card so you can verify delivery before relying on it.
 
 ### 通知节奏（v0.5.2 起，不再刷屏）
 
@@ -180,7 +184,7 @@ caddy/cloudflared（TERM → 1s → KILL）、清掉 pid/url 文件、自己退�
 
 - DSH keeps binding to `127.0.0.1` only; the only public surface is the Cloudflare edge behind the password gate.
 - Password: 128-bit random, stored locally with `600` permissions; failed logins lock the source IP for 5 minutes (HTTP 429).
-- Session cookie is `HttpOnly` + `SameSite=Lax`, valid 7 days.
+- Session cookie is `HttpOnly` + `SameSite=Strict` + `Secure`, valid 1–30 days (default 7).
 - Runtime data (password, token, logs) lives in `~/.remote-control/` with `600` permissions and never enters git.
 
 ## Development

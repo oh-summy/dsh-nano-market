@@ -15,9 +15,14 @@
 //   tunnel     隧道请求被代理重置 → 进程立刻退出（事故原样）
 //   gate       密码门反复退出
 //   flap       隧道先「起来」再死（抖动，活 2s < 稳定窗口）——验「不推假恢复、不显示死链」
-//   watchdog   交替「失败 / 成功活 4s 再死」——验「事件关闭后新故障还能再推」
+//   watchdog   交替「失败 / 成功活 4s 再死」——验「事件关闭后新故障还能再推」（无 cycle 模式）
 //   stopstart  失败 → stop → start → 再失败——验「stop 之后还能再推一条」
 //   recover    失败 → 成功并保持 → 验「已恢复」带最新地址与密码
+//   nourl      进程活着但 45s 拿不到地址——验超时文案
+//   reload     同一宿主 apply 两次——验代际隔离（旧 disposer 不杀新一代）
+//   booted-ok  启动即成功常驻——验「DSH 已启动」蓝卡
+//   shutdown / shutdown-disposer——验宿主级灰卡（CLI 路径去重 / disposer 兜底）
+//   crash      隧道起来后 SIGKILL 自己——验宿主看门狗收尾（配 crash-pids.json）
 //   auth       验 /rc-auth：上游在 → 200；上游挂 → 503（不跳登录页）
 //   orphan     密码门忽略 SIGTERM → disposer 必须 SIGKILL 收掉（不留占端口的孤儿）
 // 另外 STORM_EXPECT（正则）：命中某张卡片就收工——比死等事件更快更稳

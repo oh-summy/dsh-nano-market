@@ -299,8 +299,6 @@ function respawnDelayMs(attempt) {
 function newIncidentState() {
 	return {
 		open: false,
-		notified: false,
-		recovered: false,
 		lastFailureAt: 0,
 		lastDownAt: 0,
 		lastRecoveredAt: 0,
@@ -311,8 +309,6 @@ function incidentOnFailure(s, now, intervalMs = DOWN_NOTIFY_INTERVAL_MS) {
 	if (!s.open) return {
 		state: {
 			open: true,
-			notified: true,
-			recovered: false,
 			lastFailureAt: now,
 			lastDownAt: now,
 			lastRecoveredAt: s.lastRecoveredAt,
@@ -325,7 +321,6 @@ function incidentOnFailure(s, now, intervalMs = DOWN_NOTIFY_INTERVAL_MS) {
 		state: {
 			...s,
 			lastFailureAt: now,
-			notified: s.notified || notify,
 			lastDownAt: notify ? now : s.lastDownAt,
 			lastWasRecovered: false
 		},
@@ -337,7 +332,6 @@ function incidentOnRecovery(s, now, intervalMs = DOWN_NOTIFY_INTERVAL_MS) {
 	return {
 		state: {
 			...s,
-			recovered: s.recovered || notify,
 			lastRecoveredAt: notify ? now : s.lastRecoveredAt,
 			lastWasRecovered: notify
 		},
@@ -916,8 +910,6 @@ function startLoginServer(ctx) {
 						chatName: cfg.notifyChatName || "",
 						lastError: lastFailReason,
 						notifyError: lastNotifyError,
-						failStreak,
-						incidentOpen: incident.open,
 						upstreamReady,
 						events
 					}));
@@ -1318,12 +1310,7 @@ function readUserBlock() {
 			end = i;
 			break;
 		}
-		return {
-			lines,
-			start,
-			end,
-			text: lines.slice(start, end).join("\n")
-		};
+		return { text: lines.slice(start, end).join("\n") };
 	} catch {
 		return null;
 	}
@@ -1520,7 +1507,7 @@ function spawnCaddy(ctx, g) {
 		say(ctx, "error", "[dsh-remote] caddy error: " + e.message);
 	});
 	const child = g.caddy;
-	child.on("exit", () => {
+	child.on("close", () => {
 		try {
 			if (readPid("caddy") === child.pid) rmSync(join(RUN_DIR, "caddy.pid"), { force: true });
 		} catch {}
@@ -1631,10 +1618,13 @@ function spawnCloudflared(ctx, g, opts = {}) {
 		say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message);
 	});
 	const child = g.tunnel;
-	child.on("exit", () => {
-		if (out >= 0) try {
-			closeSync(out);
-		} catch {}
+	child.on("close", () => {
+		if (out >= 0) {
+			try {
+				closeSync(out);
+			} catch {}
+			out = -1;
+		}
 		try {
 			if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true });
 		} catch {}
@@ -1704,6 +1694,11 @@ function ensureIncidentWatchdog(ctx) {
 		incident = r.state;
 		failStreak = 0;
 		gateFailStreak = 0;
+		if (incidentTimer) {
+			clearInterval(incidentTimer);
+			timers.delete(incidentTimer);
+			incidentTimer = null;
+		}
 		if (currentUrl && currentUrl !== lastAnnouncedUrl) {
 			lastAnnouncedUrl = currentUrl;
 			say(ctx, "info", `[dsh-remote] tunnel changed after incident: ${currentUrl}`);
@@ -1716,8 +1711,8 @@ function ensureIncidentWatchdog(ctx) {
 }
 function armStabilityTimer(ctx, g) {
 	const child = g.tunnel;
-	const pid = child?.pid ?? 0;
-	if (!pid || !child) return;
+	if (!child?.pid) return;
+	const pid = child.pid;
 	const t = setTimeout(() => {
 		timers.delete(t);
 		stabilityTimer = null;
@@ -1794,7 +1789,10 @@ function renderCaddyfile() {
 	admin off
 	auto_https off
 	log {
-		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))}
+		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))} {
+			roll_size 1MiB
+			roll_keep 2
+		}
 		level WARN
 	}
 }

@@ -109,13 +109,6 @@ const DSH_BIN_DIR = join(homedir(), ".dsh", "bin");
 const CLI_LINK = join(DSH_BIN_DIR, "dsh-web"); // 第一级软链 → 插件已安装副本内的 bin
 const NPM_BIN = join(homedir(), ".npm-global", "bin", "dsh-web"); // 第二级软链（PATH 已含 ~/.npm-global/bin）
 
-function isSymlinkTo(p: string, target: string): boolean {
-  try {
-    const st = lstatSync(p);
-    return st.isSymbolicLink() && readlinkSync(p) === target;
-  } catch { return false; }
-}
-
 // 只创建、绝不覆盖：路径不存在才建软链；已存在且指向精确自有目标 → ok；
 // 悬空且目标含 ownStaleMarker（本插件旧安装残留：宿主被杀没跑 disposer 的合法悬空链）→ 接管重建；
 // 其余（外来软链/普通文件/目录）→ 告警并跳过，绝不动用户文件。
@@ -395,29 +388,27 @@ export function respawnDelayMs(attempt: number): number {
 // 事件关闭时若地址换过，补推一条最新地址（保证主人手里的链接是最新的）。
 export interface IncidentState {
   open: boolean; // 故障事件进行中
-  notified: boolean; // 本事件是否已推过「已断开」
-  recovered: boolean; // 本事件是否已推过「已恢复」
-  lastFailureAt: number; // 最近一次失败时刻
+  lastFailureAt: number; // 最近一次失败时刻（事件关闭的计时基准）
   lastDownAt: number; // 上次「已断开」推送时刻（节流）
   lastRecoveredAt: number; // 上次「已恢复」推送时刻（节流）
   lastWasRecovered: boolean; // 上一条推送是不是「已恢复」——= 主人以为一切正常
 }
 
 export function newIncidentState(): IncidentState {
-  return { open: false, notified: false, recovered: false, lastFailureAt: 0, lastDownAt: 0, lastRecoveredAt: 0, lastWasRecovered: false };
+  return { open: false, lastFailureAt: 0, lastDownAt: 0, lastRecoveredAt: 0, lastWasRecovered: false };
 }
 
 // 发生失败：新事件必推「已断开」；老事件里「刚恢复过又坏了」也必推；其余按节流静默
 export function incidentOnFailure(s: IncidentState, now: number, intervalMs = DOWN_NOTIFY_INTERVAL_MS): { state: IncidentState; notify: boolean } {
   if (!s.open) {
     return {
-      state: { open: true, notified: true, recovered: false, lastFailureAt: now, lastDownAt: now, lastRecoveredAt: s.lastRecoveredAt, lastWasRecovered: false },
+      state: { open: true, lastFailureAt: now, lastDownAt: now, lastRecoveredAt: s.lastRecoveredAt, lastWasRecovered: false },
       notify: true,
     };
   }
   const notify = s.lastWasRecovered || (now - s.lastDownAt >= intervalMs);
   return {
-    state: { ...s, lastFailureAt: now, notified: s.notified || notify, lastDownAt: notify ? now : s.lastDownAt, lastWasRecovered: false },
+    state: { ...s, lastFailureAt: now, lastDownAt: notify ? now : s.lastDownAt, lastWasRecovered: false },
     notify,
   };
 }
@@ -426,7 +417,7 @@ export function incidentOnFailure(s: IncidentState, now: number, intervalMs = DO
 export function incidentOnRecovery(s: IncidentState, now: number, intervalMs = DOWN_NOTIFY_INTERVAL_MS): { state: IncidentState; notify: boolean } {
   const notify = s.open && (now - s.lastRecoveredAt >= intervalMs);
   return {
-    state: { ...s, recovered: s.recovered || notify, lastRecoveredAt: notify ? now : s.lastRecoveredAt, lastWasRecovered: notify },
+    state: { ...s, lastRecoveredAt: notify ? now : s.lastRecoveredAt, lastWasRecovered: notify },
     notify,
   };
 }
@@ -986,8 +977,6 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             // 故障面（事故 2026-11-28 后新增）：原因 + 连续失败次数 + 上游可达性
             lastError: lastFailReason,
             notifyError: lastNotifyError,
-            failStreak,
-            incidentOpen: incident.open,
             upstreamReady, // 缓存值立即返回；后台刷新（不拖慢管理页，复审 B-P2-1）
             events,
           }));
@@ -1348,7 +1337,7 @@ function sleepSync(ms: number): void {
 const PROFILE_PATCH = join(homedir(), ".dsh", "profiles", "web", "cordis.patch.yml");
 const SETTINGS_FILE = join(RUN_DIR, "settings.json");
 
-function readUserBlock(): { lines: string[]; start: number; end: number; text: string } | null {
+function readUserBlock(): { text: string } | null {
   try {
     const s = readFileSync(PROFILE_PATCH, "utf8");
     const lines = s.split("\n");
@@ -1361,7 +1350,7 @@ function readUserBlock(): { lines: string[]; start: number; end: number; text: s
     for (let i = start + 1; i < lines.length; i++) {
       if (/^- /.test(lines[i])) { end = i; break; }
     }
-    return { lines, start, end, text: lines.slice(start, end).join("\n") };
+    return { text: lines.slice(start, end).join("\n") };
   } catch { return null; }
 }
 
@@ -1549,7 +1538,9 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   try { writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid)); } catch { /* 写失败只丢兜底能力（复审 P2-1） */ }
   g.caddy.on("error", (e) => { pushEvent("down", "caddy 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] caddy error: " + e.message); });
   const child = g.caddy; // 身份校验用（复审 P2-7）
-  child.on("exit", () => {
+  // 用 close 而不是 exit：spawn 失败（二进制缺失 ENOENT）只触发 error+close，
+  // 不触发 exit——挂在 exit 上会让「二进制缺失」静默死、永不重拉（精益审计 B1）
+  child.on("close", () => {
     // 只删「还属于自己」的 pid 文件：两代共用同一个文件，
     // 旧代的 exit 若无条件删，会把新一代刚写的 pid 抹掉（复审三轮：代际隔离用例不稳定）
     try { if (readPid("caddy") === child.pid) rmSync(join(RUN_DIR, "caddy.pid"), { force: true }); } catch { /* absent */ }
@@ -1641,8 +1632,10 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
 
   g.tunnel.on("error", (e) => { pushEvent("down", "cloudflared 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message); });
   const child = g.tunnel; // 身份校验用：stop→start 竞态下旧进程的 exit 不该排重拉（复审 P2-7）
-  child.on("exit", () => {
-    if (out >= 0) { try { closeSync(out); } catch { /* closed */ } }
+  // 用 close 而不是 exit（同 caddy）：spawn 失败也走同一条收尾/重拉路径；
+  // log fd 的收尾也随迁——否则二进制缺失时 fd 永不 close（精益审计 B1）
+  child.on("close", () => {
+    if (out >= 0) { try { closeSync(out); } catch { /* closed */ } out = -1; }
     // 同上：pid 文件是共用的，只删自己那份
     try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉不通知
@@ -1706,6 +1699,8 @@ function ensureIncidentWatchdog(ctx: AnyCtx): void {
     incident = r.state;
     failStreak = 0; // 事件关闭：退避重置
     gateFailStreak = 0;
+    // 事件已关闭：巡检使命完成，停掉定时器（空闲不空转；下次故障由 openIncident 重建）
+    if (incidentTimer) { clearInterval(incidentTimer); timers.delete(incidentTimer); incidentTimer = null; }
     // 期间地址换过（抖动时每次重拉都是新地址）→ 补推一条，保证主人手里的链接是最新的
     if (currentUrl && currentUrl !== lastAnnouncedUrl) {
       lastAnnouncedUrl = currentUrl;
@@ -1722,8 +1717,8 @@ function ensureIncidentWatchdog(ctx: AnyCtx): void {
 // 抖动场景（起来就死）永远走不到这里 → 不会刷「已恢复」卡片。
 function armStabilityTimer(ctx: AnyCtx, g: GenState): void {
   const child = g.tunnel;
-  const pid = child?.pid ?? 0;
-  if (!pid || !child) return;
+  if (!child?.pid) return;
+  const pid = child.pid;
   const t = setTimeout(() => {
     timers.delete(t);
     stabilityTimer = null;
@@ -1792,7 +1787,10 @@ function renderCaddyfile(): string {
 	admin off
 	auto_https off
 	log {
-		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))}
+		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))} {
+			roll_size 1MiB
+			roll_keep 2
+		}
 		level WARN
 	}
 }

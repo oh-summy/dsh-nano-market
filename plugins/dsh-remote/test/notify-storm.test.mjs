@@ -206,7 +206,7 @@ test("代际隔离：上一代的 disposer 不得杀掉新一代的子进程与�
 
 test("手动 stop 再 start：后来的故障必须还能再推一条（P0-2 回归）", () => {
   // 复审 P0-2：stopTunnel 清了巡检器却没清句柄 → 事件永不关闭 →
-  // incident.notified 一直是 true → 之后的故障一条都不推，主人彻底听不到消息
+  // 事件永不关闭 → 「已恢复」后的节流状态一直保持 → 之后的故障一条都不推，主人彻底听不到消息
   const home = mkdtempSync(join(tmpdir(), "dsh-remote-restart-"));
   try {
     const out = JSON.parse(runHarness(home, "stopstart"));

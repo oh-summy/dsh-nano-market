@@ -121,7 +121,7 @@ test("respawnDelayMs：指数退避并封顶 60s", () => {
 
 test("故障事件：同一次事件只推一条「已断开」", () => {
   const t0 = 1_000_000;
-  const first = incidentOnFailure({ open: false, notified: false, recovered: false, lastFailureAt: 0 }, t0);
+  const first = incidentOnFailure(newIncidentState(), t0);
   assert.equal(first.notify, true, "第一次失败必须推");
   assert.equal(first.state.open, true);
   const second = incidentOnFailure(first.state, t0 + 5_000);
@@ -169,7 +169,7 @@ test("故障事件：连续健康够久才关闭，关闭后闸门复位", () =>
   const closed = incidentOnHealthy(s, t0 + 11 * 60_000);
   assert.equal(closed.closed, true);
   assert.equal(closed.state.open, false);
-  assert.equal(closed.state.notified, false);
+  assert.equal(closed.state.open, false);
   // 关闭后新的失败又要能推
   const after = incidentOnFailure(closed.state, t0 + 11 * 60_000 + 1_000);
   assert.equal(after.notify, true, "新事件应能再推一条");

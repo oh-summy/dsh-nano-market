@@ -19,8 +19,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const API_ORIGIN = "http://127.0.0.1:9091";
-export const DSH_PORT = 3080; // 硬约束：插件 Caddy 上游写死 127.0.0.1:3080，不得改端口
+const API_ORIGIN = "http://127.0.0.1:9091";
+const DSH_PORT = 3080; // 硬约束：插件 Caddy 上游写死 127.0.0.1:3080，不得改端口
 const GATE_PORT = 4080;  // stop 终验对象：caddy 门
 const LOGIN_PORT = 9091; // stop 终验对象：登录页/管理 API（随 DSH 进程消失）
 
@@ -140,7 +140,7 @@ export function extractLocalEntry(logText) {
 
 // 候选排序：mtime 新的日志文件优先（其中最后一条 token 对应当前这次启动）
 // memo：mtime 未变直接复用上次读到的内容——日志 append-only 只增不减，轮询不能每次全量读。
-function localEntryCandidates(deps, st, memo = new Map()) {
+function localEntryCandidates(deps, st, memo) {
   const files = [
     path.join(st.dshLogDir, "dsh-web.cli.out.log"),
     path.join(st.dshLogDir, "dsh-web.launchd.out.log"),
