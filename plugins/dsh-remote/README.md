@@ -112,7 +112,7 @@ Two channels (pick on the plugin page; credentials live in DSH's credential seam
 
 > The page's `测试通知` button sends a real card so you can verify delivery before relying on it.
 
-### 通知节奏（v0.5.2 起，不再刷屏）
+### 通知节奏（v0.6.0 起，不再刷屏）
 
 四类消息，一眼分清「remote 挂了」还是「DSH 停了」：
 
