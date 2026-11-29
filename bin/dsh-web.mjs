@@ -13,25 +13,26 @@
 
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
 import nodeNet from "node:net";
+import nodeHttp from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const API_ORIGIN = "http://127.0.0.1:9091";
-export const DSH_PORT = 3080; // 硬约束：插件 Caddy 上游写死 127.0.0.1:3080，不得改端口
+const API_ORIGIN = "http://127.0.0.1:9091";
+const DSH_PORT = 3080; // 硬约束：插件 Caddy 上游写死 127.0.0.1:3080，不得改端口
 const GATE_PORT = 4080;  // stop 终验对象：caddy 门
 const LOGIN_PORT = 9091; // stop 终验对象：登录页/管理 API（随 DSH 进程消失）
 
 // ---------- 命令速查表（每条命令执行完都追加；help 只打印它） ----------
 
 export const COMMANDS = [
-  { cmd: "dsh-web", desc: "启动：后台拉起 DSH（终端可关）+ 开隧道，打印访问地址与密码（幂等）" },
+  { cmd: "dsh-web", desc: "启动：后台拉起 DSH（终端可关）+ 开隧道，打印本机/公网入口与密码，自动打开浏览器（幂等）" },
   { cmd: "dsh-web help", desc: "只看这张命令速查表" },
   { cmd: "dsh-web stop", desc: "停隧道（本机 API）+ 停 DSH（launchd 在管时卸载 agent，防止 KeepAlive 复活）" },
   { cmd: "dsh-web restart", desc: "重启：stop → start" },
-  { cmd: "dsh-web status", desc: "DSH 进程 / 插件装载 / 隧道 / 通知通道 / 开机自启 agent" },
-  { cmd: "dsh-web url", desc: "当前公网入口 URL" },
+  { cmd: "dsh-web status", desc: "DSH 进程 / 插件装载 / 隧道 / 本机入口 / 通知通道 / 开机自启 agent" },
+  { cmd: "dsh-web url", desc: "当前公网入口 URL（附本机入口）" },
   { cmd: "dsh-web password", desc: "访问密码明文（仅本机打印）" },
   { cmd: "dsh-web logs [caddy|cloudflared|access|dsh]", desc: "尾部日志（默认 cloudflared）" },
 ];
@@ -58,6 +59,29 @@ export function createDeps(overrides = {}) {
     spawn: overrides.spawn ?? nodeSpawn, // spawn 原语可注入：单测据此验证 detached 契约
     spawnSync: overrides.spawnSync ?? nodeSpawnSync,
     kill: overrides.kill ?? ((pid, sig) => process.kill(pid, sig)),
+    // 本机入口探测：GET 一次。真机实测（2026-11-29）：当前实例 token → 303（有效），
+    // 旧/伪造 token → 401（无效）。所以只认 2xx/3xx——401 恰好用来排除历史旧 token。
+    probeUrl: overrides.probeUrl ?? ((url) => new Promise((resolve) => {
+      const u = new URL(url);
+      const req = nodeHttp.request({
+        hostname: u.hostname.replace(/^\[|\]$/g, ""), // IPv6 字面量：http.request 要裸 ::1，不能带方括号
+        port: u.port || 80,
+        path: u.pathname + u.search,
+        method: "GET",
+        agent: false,
+      }, (res) => {
+        res.resume();
+        const code = res.statusCode || 0;
+        resolve(code >= 200 && code < 400);
+      });
+      const total = setTimeout(() => req.destroy(), 1500); // 总时限（inactivity timeout 不够：慢滴流会挂住）
+      req.on("close", () => clearTimeout(total));
+      req.on("error", () => resolve(false));
+      req.end();
+    })),
+    statMTimeMs: overrides.statMTimeMs ?? ((p) => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } }),
+    localEntryWaitMs: overrides.localEntryWaitMs ?? 8_000, // 等 token 行出现的预算（DSH 打印 token 早于监听 3080）
+    openBrowser: overrides.openBrowser !== undefined ? overrides.openBrowser : true, // start 时自动打开本机入口
     netProbe: overrides.netProbe ?? ((port) => new Promise((resolve) => {
       const s = nodeNet.connect({ port, host: "127.0.0.1" });
       s.once("connect", () => { s.destroy(); resolve(true); });
@@ -101,6 +125,80 @@ function defaultSpawnDsh(deps, { dshBin, logDir }) {
     if (outFd >= 0) deps.closeSync(outFd); // 子进程已继承 fd，父进程即时关闭无碍
     if (errFd >= 0) deps.closeSync(errFd);
   }
+}
+
+// ---------- 本机入口（DSH 带 token 的免登录直连地址） ----------
+// DSH web 启动时把入口打在 stdout：`dsh web: http://127.0.0.1:3080/?token=...`。
+// CLI 拉起时 stdout 落在 dsh-web.cli.out.log；launchd 管理时落在 dsh-web.launchd.out.log。
+// token 每次启动都换 → 必须取**最新**的一条，并探测它真的有响应（历史旧 token 一律不采纳）。
+export function extractLocalEntry(logText) {
+  const re = new RegExp("http://(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):" + DSH_PORT + "/\\?token=[A-Za-z0-9_-]+", "g");
+  let last = null;
+  for (const m of String(logText || "").matchAll(re)) last = m[0];
+  return last;
+}
+
+// 候选排序：mtime 新的日志文件优先（其中最后一条 token 对应当前这次启动）
+// memo：mtime 未变直接复用上次读到的内容——日志 append-only 只增不减，轮询不能每次全量读。
+function localEntryCandidates(deps, st, memo) {
+  const files = [
+    path.join(st.dshLogDir, "dsh-web.cli.out.log"),
+    path.join(st.dshLogDir, "dsh-web.launchd.out.log"),
+  ];
+  return files
+    .map((f) => {
+      const mtime = deps.statMTimeMs(f);
+      let text = "";
+      if (deps.existsSync(f)) {
+        const hit = memo.get(f);
+        if (hit && hit.mtime === mtime) text = hit.text;
+        else {
+          try { text = String(deps.readFileSync(f, "utf8")); } catch { text = ""; } // 读的间隙被删：按空处理
+          memo.set(f, { mtime, text });
+        }
+      }
+      return { file: f, mtime, text };
+    })
+    .sort((a, b) => b.mtime - a.mtime)
+    .map((f) => extractLocalEntry(f.text))
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
+}
+
+// 解析 + 探测 + （可选）打开浏览器。
+// 轮询把「没拿到候选」与「候选探测失败」都算未就绪：DSH 打印 token 行早于监听 3080，
+// 日志里已有的旧 token 会探测失败（401），必须等本实例的 token 行出现并探测通过。
+// 读文件按 mtime 记忆化：日志 append-only 可达几十 MB，mtime 未变不重读（轮询不烧 CPU/内存）。
+export async function resolveLocalEntry(deps, st, { open = deps.openBrowser, waitMs } = {}) {
+  const deadline = waitMs ?? deps.localEntryWaitMs;
+  const t0 = deps.now();
+  const memo = new Map(); // path -> { mtime, text }
+  const candidates = () => localEntryCandidates(deps, st, memo);
+  for (;;) {
+    for (const url of candidates()) {
+      if (await deps.probeUrl(url)) {
+        if (open) {
+          const cmd = browserOpener(process.platform);
+          try {
+            const child = deps.spawn(cmd, [url], { detached: true, stdio: "ignore" });
+            // ENOENT（Linux 无 xdg-open 等）是异步 error 事件：必须有人接，
+            // 否则 uncaughtException 把整条 start 半途崩掉（复审 P1-2）
+            child.on?.("error", () => {});
+            child.unref?.();
+          } catch { /* 无 GUI 环境等：不打断 start，本机入口照样打印 */ }
+          return { url, opened: true };
+        }
+        return { url, opened: false };
+      }
+    }
+    if (deps.now() - t0 >= deadline) return null;
+    await deps.sleep(500);
+  }
+}
+
+// 打开浏览器的命令：macOS 用 open，Linux/BSD 用 xdg-open。
+// 抽成纯函数：测试不该把平台差异写死（CI 在 ubuntu 上跑，本地是 darwin）。
+export function browserOpener(platform) {
+  return platform === "darwin" ? "open" : "xdg-open";
 }
 
 // ---------- 路径（DSH_HOME 优先，缺省 ~/.dsh） ----------
@@ -442,6 +540,17 @@ async function cmdStart(deps, st, opts = {}) {
   } else {
     out("✅ DSH 已在运行（幂等：不重复拉起第二个实例）");
   }
+  // 本机入口：token 行随 DSH 启动落在日志里，就绪即可解析 + 探测 + 打开浏览器。
+  // 提前到隧道等待之前——用户在等公网地址的几十秒里就能直接用上 DSH。
+  let localEntry = null;
+  try { localEntry = await resolveLocalEntry(deps, st); } catch { /* 探测失败不算 start 失败 */ }
+  if (localEntry) {
+    out(localEntry.opened
+      ? "🌐 本机入口：" + localEntry.url + "（已在浏览器打开）"
+      : "🌐 本机入口：" + localEntry.url);
+  } else {
+    out("ℹ 本机入口：未能从启动日志确认（不阻断；稍后可用 dsh-web url 查看）");
+  }
   // apiState=null（state 接口挂起）时跳过 toggle：隧道状态未知，贸然 toggle 可能把已开的隧道关掉；
   // URL 阶段会轮询 state / url 文件兜底，缝恢复后自然拿到 URL
   const readUrlFile = () => {
@@ -523,6 +632,17 @@ async function cmdStop(deps, st, opts = {}) {
     }
   } else {
     out("ℹ 插件 API 不可达（DSH 未运行或未装载）——停 DSH 后按 pid 文件兜底回收子进程");
+  }
+  // 「DSH 本体已停止」通知（用户要求与 remote 故障消息区分）：趁插件还活着（9091 管理面
+  // 常驻）请它自己发——CLI 不实现飞书协议；发送成功插件才去重，失败由 disposer 补发。
+  // 口径（复审 P2-5）：remote 本来就没在跑时不发——「远程访问已关闭」无从谈起。
+  if (st.state === "ready" && st.apiState?.running) {
+    try {
+      const r = await apiCall(deps, "/rc-api/shutdown-notify", { method: "POST", timeoutMs: 8000 });
+      out(r && r.ok ? "📨 已通知：DSH 本体已停止（飞书）" : "ℹ 插件侧发送失败：" + (r && r.error || "未知原因"));
+    } catch (e) {
+      out("ℹ 停止通知未送达（" + e.message + "）——不影响停机");
+    }
   }
   const job = launchdDshJob(deps);
   if (job.exists) {
@@ -645,7 +765,15 @@ async function cmdStatus(deps, st) {
     lines.push(st.apiState.running
       ? "✅ 隧道运行中：" + st.apiState.url
       : "✗ 隧道未开启 → dsh-web start（或在插件页点启动）");
+    // 故障面（2026-11-28 事故复审）：隧道挂着但坏着时，不能只显示「运行中」
+    if (st.apiState.lastError) lines.push("⚠ 最近故障：" + st.apiState.lastError);
+    if (st.apiState.notifyError) lines.push("⚠ 通知投递失败：" + st.apiState.notifyError);
+    if (st.apiState.upstreamReady === false) lines.push("⚠ DSH 上游未就绪（127.0.0.1:3080 无响应）——远端访问会被挡住");
     if (st.apiState.machineLine) lines.push("🖥 机器：" + st.apiState.machineLine);
+    try {
+      const local = await resolveLocalEntry(deps, st, { open: false, waitMs: 1500 });
+      if (local && local.url) lines.push("🌐 本机入口：" + local.url + "（免密码，仅本机）");
+    } catch { /* 只读辅助，不阻断 status */ }
     lines.push("📨 通知通道：" + (st.apiState.channel || "off"));
   } else {
     lines.push("ℹ 插件 API（127.0.0.1:9091）不可达——DSH 未运行或插件未装载");
@@ -664,6 +792,10 @@ async function cmdStatus(deps, st) {
 }
 
 async function cmdUrl(deps, st) {
+  try {
+    const local = await resolveLocalEntry(deps, st, { open: false, waitMs: 1500 });
+    if (local) deps.out("🌐 本机入口：" + local.url);
+  } catch { /* 只读辅助，不阻断 */ }
   if (st.state === "dsh-down") {
     deps.err("✗ DSH 没在跑，拿不到 URL\n  下一步：跑 dsh-web 后台拉起，稍后再看 dsh-web url");
     deps.out(renderCheatsheet());
