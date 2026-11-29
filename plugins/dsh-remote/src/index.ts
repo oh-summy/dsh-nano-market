@@ -268,8 +268,9 @@ interface GenState {
   caddy: ChildProcess | null;
   tunnel: ChildProcess | null;
   server: http.Server | null;
+  watchdog: ChildProcess | null;
 }
-let gen: GenState = { dead: false, caddy: null, tunnel: null, server: null };
+let gen: GenState = { dead: false, caddy: null, tunnel: null, server: null, watchdog: null };
 let urlTimer: NodeJS.Timeout | null = null;
 let stopping = false; // 命令式停止中：子进程 exit 回调不得当作崩溃重拉
 let fiberAlive: (() => boolean) | null = null; // 当前 fiber 的生命旗标（spawn 系函数经它判定是否续命）
@@ -1490,6 +1491,44 @@ async function reapOrphans(ctx: AnyCtx): Promise<void> {
   if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
 
+// ---------- 宿主看门狗 ----------
+// 需求（2026-11-29）：DSH 崩溃（SIGKILL/断电等 disposer 不跑的场景）时，插件的
+// 隧道/密码门进程必须跟着死，不许孤儿占端口。插件进程与宿主同生共死，自己救不了自己——
+// 唯一解法是生一个独立看门狗：轮询宿主 pid（1s 一次），宿主没了就按 pid 文件杀掉
+// caddy/cloudflared（pid 文件随 respawn 更新，看门狗杀到的永远是当前实例），然后自尽。
+// 成本：一个 /bin/sh（~1MB，纯 sleep 轮询）；正常停止/条目重载时被显式杀掉，不残留。
+// 局限（均已接受，写明不靠默契）：
+//   ① 宿主 pid 被系统复用（1-2s 窗口内恰好分给别的进程）→ 看门狗漏判——概率极低；
+//   ② 按 pid 文件盲杀、不校验进程名——宿主死时子进程必活（死过的已被 exit 回调删文件），
+//      唯一险态是死 pid 在 1-2s 内被复用，macOS 递增分配下概率趋近零。
+function spawnHostWatchdog(ctx: AnyCtx, g: GenState): void {
+  killWatchdog(g); // 同代重复启动（toggle start 时旧子进程已死）：先收旧看门狗，防泄漏（复审 P1-1）
+  const script = [
+    `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
+    `kill "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+    `kill "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+    `sleep 1`,
+    `kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+    `kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+    `rm -f ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} ${JSON.stringify(join(RUN_DIR, "watchdog.pid"))} ${JSON.stringify(join(RUN_DIR, "url"))}`,
+  ].join("\n");
+  try {
+    g.watchdog = spawn("/bin/sh", ["-c", script], { detached: true, stdio: "ignore" });
+    g.watchdog.on?.("error", () => {}); // ENOENT 等：看门狗缺位只是失去兜底，不该崩宿主
+    g.watchdog.unref?.();
+    writeFileSync(join(RUN_DIR, "watchdog.pid"), String(g.watchdog.pid));
+    say(ctx, "info", `[dsh-remote] 宿主看门狗已就位（pid ${g.watchdog.pid}）`);
+  } catch { /* 看门狗失败不阻断启动 */ }
+}
+
+function killWatchdog(g: GenState): void {
+  if (g.watchdog?.pid) {
+    try { process.kill(g.watchdog.pid, "SIGKILL"); } catch { /* gone */ }
+  }
+  try { rmSync(join(RUN_DIR, "watchdog.pid"), { force: true }); } catch { /* absent */ }
+  g.watchdog = null;
+}
+
 function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   const alive = () => fiberAlive?.() ?? false;
   const caddyfile = join(RUN_DIR, "Caddyfile");
@@ -1507,7 +1546,7 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
     env: { ...process.env, RC_UPSTREAM: UPSTREAM, RC_LOG_DIR: RUN_DIR },
     stdio: ["ignore", "ignore", "ignore"],
   });
-  writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid));
+  try { writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid)); } catch { /* 写失败只丢兜底能力（复审 P2-1） */ }
   g.caddy.on("error", (e) => { pushEvent("down", "caddy 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] caddy error: " + e.message); });
   const child = g.caddy; // 身份校验用（复审 P2-7）
   child.on("exit", () => {
@@ -1546,14 +1585,15 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
   let bootAnnounce = opts.boot === true; // DSH 本体启动带起的第一次推送：标题用「DSH 已启动」（蓝色），与手动开启区分
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   const logFile = join(RUN_DIR, "cloudflared.log");
-  writeFileSync(logFile, ""); // fresh log：URL grep 只看本次
-  const out = openSync(logFile, "a");
+  try { writeFileSync(logFile, ""); } catch { /* fresh log 失败不阻断启动（复审 P2-1） */ }
+  let out = -1;
+  try { out = openSync(logFile, "a"); } catch { out = -1; }
   // 上一轮的地址随进程一起失效了：先删掉，别让页面/CLI 继续显示死链
   try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
   g.tunnel = spawn(findBinary(cfg, "cloudflared"),
     ["tunnel", "--url", TUNNEL_ENTRY, "--no-autoupdate", "--protocol", "http2"],
-    { stdio: ["ignore", out, out] });
-  writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+    { stdio: ["ignore", out >= 0 ? out : "ignore", out >= 0 ? out : "ignore"] });
+  try { writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid)); } catch { /* 写失败只丢兜底能力 */ }
   say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${g.tunnel.pid})`);
 
   const startedAt = Date.now();
@@ -1602,7 +1642,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
   g.tunnel.on("error", (e) => { pushEvent("down", "cloudflared 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message); });
   const child = g.tunnel; // 身份校验用：stop→start 竞态下旧进程的 exit 不该排重拉（复审 P2-7）
   child.on("exit", () => {
-    closeSync(out);
+    if (out >= 0) { try { closeSync(out); } catch { /* closed */ } }
     // 同上：pid 文件是共用的，只删自己那份
     try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉不通知
@@ -1720,6 +1760,7 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
   if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
   spawnCaddy(ctx, gen);
   spawnCloudflared(ctx, gen);
+  spawnHostWatchdog(ctx, gen);
 }
 
 function stopTunnel(ctx: AnyCtx): void {
@@ -1732,6 +1773,7 @@ function stopTunnel(ctx: AnyCtx): void {
   // 巡检器也在 timers 里，被一起清掉了 → 句柄必须置空，
   // 否则 ensureIncidentWatchdog 看到「非空」就不再重建 → 事件永不关闭 → 之后故障全静默（复审 P0-2）
   if (incidentTimer) { clearInterval(incidentTimer); incidentTimer = null; }
+  killWatchdog(gen); // 正常停止：看门狗先走，不留进程
   killChild(gen.caddy);
   killChild(gen.tunnel);
   gen.caddy = null; gen.tunnel = null; currentUrl = "";
@@ -1842,7 +1884,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
   ctx.effect(() => {
     materializeCli(ctx); // dsh-web 命令物化（软链；幂等；disposer 不删——见上方设计决策）
     // 本代私有状态：disposer 只收自己这一代，绝不碰新一代（复审 B-P0-1）
-    const myGen: GenState = { dead: false, caddy: null, tunnel: null, server: null };
+    const myGen: GenState = { dead: false, caddy: null, tunnel: null, server: null, watchdog: null };
     const isAlive = () => !myGen.dead;
     const prevGen = gen;
     gen = myGen; // 新一代接管模块级引用
@@ -1851,6 +1893,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
     // 否则两代并存：端口冲突 + 互相误杀 + 9091 listener 泄漏（复审 B-P0-1/P0-2）
     if (prevGen && !prevGen.dead) {
       prevGen.dead = true;
+      killWatchdog(prevGen);
       killChild(prevGen.caddy);
       killChild(prevGen.tunnel);
       try { prevGen.server?.close(); } catch { /* closed */ }
@@ -1884,6 +1927,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
       spawnCaddy(ctx, myGen);
       spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
+      spawnHostWatchdog(ctx, myGen); // 宿主崩溃时由看门狗收掉隧道/密码门（不占进程）
       cfg = { ...cfg, enabled: true } as Config; // autoStart 拉起后同步状态（审查 #48：cfg 与实际一致）
       saveSettings();
     };
@@ -1910,6 +1954,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       for (const t of timers) clearTimeout(t);
       timers.clear();
       // SIGTERM → SIGKILL 兜底：宿主退出后不留占端口的孤儿（事故 2026-11-28）
+      killWatchdog(myGen); // 优雅退出不需要看门狗了（它只服务「宿主暴毙」场景）
       killChild(myGen.caddy);
       killChild(myGen.tunnel);
       try { myGen.server?.close(); } catch { /* closed */ }

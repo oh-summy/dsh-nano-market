@@ -143,6 +143,13 @@ echo "2026-11-28T15:12:52Z INF | Your quick Tunnel has been created! Visit it at
 echo "2026-11-28T15:12:52Z INF |  ${FAKE_TUNNEL_URL}  |" >&2
 exec sleep 600
 `,
+  // crash：隧道起来后把 pids 写盘，然后 SIGKILL 自己——宿主暴毙，看门狗应收掉两个子进程。
+  // （本 harness 进程自行 process.kill(process.pid, "SIGKILL")；集成测试读 crash-pids.json 断言收尾）
+  crash: `#!/bin/sh
+echo "2026-11-28T15:12:52Z INF | Your quick Tunnel has been created! Visit it at: |" >&2
+echo "2026-11-28T15:12:52Z INF |  ${FAKE_TUNNEL_URL}  |" >&2
+exec sleep 600
+`,
   // watchdog：交替「失败 / 成功活 4s 再死」——造出 故障→健康→故障 的序列。
   // 事件巡检器（incident watchdog）必须在跑，否则事件永不关闭 →
   // 第二次故障会被当成「同一事件里的又一次失败」而静默（复审 P0-2 的本质）。
@@ -315,6 +322,25 @@ if (MODE === "shutdown" || MODE === "shutdown-disposer") {
   }
   try { fakeFeishu.close(); } catch { /* ignore */ }
   process.exit(0);
+}
+
+// crash 模式：等隧道起来 → 写 pids 文件 → SIGKILL 自己（宿主暴毙，无 disposer）
+if (MODE === "crash") {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const t0 = Date.now();
+  let caddyPid = "", cfPid = "", watchdogPid = "";
+  while (Date.now() - t0 < 10000) {
+    try { caddyPid = readFileSync(join(RUN_DIR, "caddy.pid"), "utf8").trim(); } catch { caddyPid = ""; }
+    try { cfPid = readFileSync(join(RUN_DIR, "cloudflared.pid"), "utf8").trim(); } catch { cfPid = ""; }
+    try { watchdogPid = readFileSync(join(RUN_DIR, "watchdog.pid"), "utf8").trim(); } catch { watchdogPid = ""; }
+    if (caddyPid && cfPid && watchdogPid) break;
+    await sleep(200);
+  }
+  writeFileSync(join(RUN_DIR, "crash-pids.json"), JSON.stringify({
+    host: process.pid, caddy: caddyPid, cloudflared: cfPid, watchdog: watchdogPid,
+    caddyScript: join(BIN_DIR, "caddy"), cloudflaredScript: join(BIN_DIR, "cloudflared"),
+  }));
+  process.kill(process.pid, "SIGKILL");
 }
 
 // auth 模式：验 /rc-auth 的上游探活（上游在 → 200；上游挂 → 503，不跳登录页）

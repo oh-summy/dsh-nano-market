@@ -242,6 +242,14 @@ function runHarness(home, mode = "tunnel", extra = {}) {
 // 收尾：万一 harness 被超时 SIGKILL，它的假二进制可能留下来（占着测试端口，
 // 让下一个用例起不来）。这里按「命令行里含本次临时 HOME」精确回收，不碰别人的进程。
 function killLeftovers(home) {
+  // crash 场景的假二进制是 `exec sleep 600`——命令行不含 home，按 argv 过滤收不到；
+  // crash-pids.json 里记着它们的 pid，按文件兜底收（复审 P2-4）
+  try {
+    const crashPids = JSON.parse(readFileSync(join(home, ".remote-control", "run-plugin", "crash-pids.json"), "utf8"));
+    for (const pid of [crashPids.caddy, crashPids.cloudflared, crashPids.watchdog]) {
+      if (pid) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* gone */ } }
+    }
+  } catch { /* 没有 crash 场景 */ }
   try {
     const ps = spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" }).stdout || "";
     for (const line of ps.split("\n")) {
@@ -258,6 +266,37 @@ function readEvents(home) {
   assert.ok(existsSync(eventsPath), "应写出事件日志");
   return JSON.parse(readFileSync(eventsPath, "utf8"));
 }
+
+test("宿主暴毙：SIGKILL DSH 后，看门狗 5s 内收掉隧道/密码门并自尽（不占进程）", () => {
+  // 需求（2026-11-29）：DSH 崩溃时插件（caddy/cloudflared）必须跟着死。
+  // 宿主被 SIGKILL → disposer 不跑 → 唯一解法是独立看门狗（sh，~1MB）按 pid 文件收尾。
+  const home = mkdtempSync(join(tmpdir(), "dsh-remote-crash-"));
+  try {
+    // 先把 harness 子进程跑起来（crash 模式自己会 SIGKILL 自己）
+    const res = spawnSync(process.execPath, [HARNESS], {
+      encoding: "utf8",
+      timeout: 40_000,
+      env: { ...process.env, HOME: home, STORM_HOME: home, STORM_MODE: "crash", STORM_MAX_MS: "30000" },
+    });
+    // SIGKILL 退出：spawnSync.status 为 null、signal SIGKILL —— 不是断言失败
+    const pidsFile = join(home, ".remote-control", "run-plugin", "crash-pids.json");
+    assert.ok(existsSync(pidsFile), "crash 前应写出 pids 文件");
+    const pids = JSON.parse(readFileSync(pidsFile, "utf8"));
+    assert.ok(pids.caddy && pids.cloudflared && pids.watchdog, "三进程都应在跑：" + JSON.stringify(pids));
+    const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
+    assert.equal(alive(pids.host), false, "宿主应已被 SIGKILL");
+    // 看门狗 5s 内收掉两个子进程并自尽
+    const t0 = Date.now();
+    const remaining = () => [pids.caddy, pids.cloudflared, pids.watchdog].filter((pid) => alive(pid));
+    while (Date.now() - t0 < 5000 && remaining().length > 0) {
+      spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 300)"]); // ~300ms 粒度等待
+    }
+    assert.equal(remaining().length, 0, "宿主暴毙后 5s 内 caddy/cloudflared/看门狗应全部退出，仍存活：" + JSON.stringify(remaining()));
+  } finally {
+    killLeftovers(home);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("DSH 停止：CLI 路径（shutdown-notify → disposer）恰好一条灰卡，无链接无密码", () => {
   const home = mkdtempSync(join(tmpdir(), "dsh-remote-shutdown-"));

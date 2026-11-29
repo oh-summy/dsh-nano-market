@@ -123,7 +123,8 @@ Credentials never land in configuration files — they go through DSH's credenti
   （上一条是「已恢复」，不能让你以为一切正常）。
 - 「DSH 本体已停止」由 `dsh-web stop` 在杀 DSH 之前请插件发出（可达性最高：本机直连、先于停机）；
   非 CLI 停止（Ctrl-C / launchctl bootout）由插件退出钩子兜底尽力发——仅在 remote 当时在跑时才发；
-  SIGKILL / 断电等来不及跑退出钩子的场景没有兜底。
+  SIGKILL / 断电等来不及跑退出钩子的场景：灰卡**通知**没有兜底，
+  但 caddy/cloudflared 进程会被**宿主看门狗**自动回收（见下节）。
 - remote 从未开启时（或插件重载）不发灰卡——没有「关闭」可言，也不发假消息。
 
 - 重拉采用指数退避：5s → 10s → 20s → 40s → 60s（封顶），网络不通时不会每 5 秒烧一次隧道请求。
@@ -148,6 +149,17 @@ Credentials never land in configuration files — they go through DSH's credenti
 - **「DSH 上游未就绪（127.0.0.1:3080 无响应）」** —— DSH 的 web 还没起来。
   已经通过密码门登录的远端请求会收到明确的 503 提示，而不是被弹回登录页反复要求输密码；
   未登录的请求仍会先看到登录页（那是正常的门禁行为）。
+
+## 宿主看门狗（DSH 崩溃时不留孤儿）
+
+remote 的 caddy/cloudflared 是 DSH 宿主进程的子进程——宿主被 SIGKILL/断电时插件的退出钩子
+根本不跑，它们会变孤儿继续占着 4080 和隧道。为此 remote 在启动隧道时顺带生一个**一次性
+`/bin/sh` 看门狗**（约 1.2MB 内存，每秒轮询宿主 pid）：宿主一死，按 pid 文件收掉
+caddy/cloudflared（TERM → 1s → KILL）、清掉 pid/url 文件、自己退出。
+
+- 正常停止 / 条目重载 / 优雅退出时由插件显式杀掉看门狗——**不留任何进程**；
+- 它不是 launchd 服务、不是常驻 agent：只在 remote 运行期存在，机器重启后自然消失；
+- remote 自己挂了（隧道/密码门退出而 DSH 活着）→ 与看门狗无关，走自动重启（指数退避）。
 
 ## 网络与代理（与 Clash 解耦）
 

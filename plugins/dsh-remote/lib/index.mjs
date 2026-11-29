@@ -211,7 +211,8 @@ let gen = {
 	dead: false,
 	caddy: null,
 	tunnel: null,
-	server: null
+	server: null,
+	watchdog: null
 };
 let urlTimer = null;
 let stopping = false;
@@ -1452,6 +1453,37 @@ async function reapOrphans(ctx) {
 	if (!await waitPortFree(GATE_PORT)) throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关在跑：先 dsh-web stop）— fail loud，不抢端口`);
 	if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
+function spawnHostWatchdog(ctx, g) {
+	killWatchdog(g);
+	const script = [
+		`while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
+		`kill "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`kill "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`sleep 1`,
+		`kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`rm -f ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} ${JSON.stringify(join(RUN_DIR, "watchdog.pid"))} ${JSON.stringify(join(RUN_DIR, "url"))}`
+	].join("\n");
+	try {
+		g.watchdog = spawn("/bin/sh", ["-c", script], {
+			detached: true,
+			stdio: "ignore"
+		});
+		g.watchdog.on?.("error", () => {});
+		g.watchdog.unref?.();
+		writeFileSync(join(RUN_DIR, "watchdog.pid"), String(g.watchdog.pid));
+		say(ctx, "info", `[dsh-remote] 宿主看门狗已就位（pid ${g.watchdog.pid}）`);
+	} catch {}
+}
+function killWatchdog(g) {
+	if (g.watchdog?.pid) try {
+		process.kill(g.watchdog.pid, "SIGKILL");
+	} catch {}
+	try {
+		rmSync(join(RUN_DIR, "watchdog.pid"), { force: true });
+	} catch {}
+	g.watchdog = null;
+}
 function spawnCaddy(ctx, g) {
 	const alive = () => fiberAlive?.() ?? false;
 	const caddyfile = join(RUN_DIR, "Caddyfile");
@@ -1480,7 +1512,9 @@ function spawnCaddy(ctx, g) {
 			"ignore"
 		]
 	});
-	writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid));
+	try {
+		writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid));
+	} catch {}
 	g.caddy.on("error", (e) => {
 		pushEvent("down", "caddy 启动失败：" + e.message);
 		say(ctx, "error", "[dsh-remote] caddy error: " + e.message);
@@ -1530,8 +1564,15 @@ function spawnCloudflared(ctx, g, opts = {}) {
 		urlTimer = null;
 	}
 	const logFile = join(RUN_DIR, "cloudflared.log");
-	writeFileSync(logFile, "");
-	const out = openSync(logFile, "a");
+	try {
+		writeFileSync(logFile, "");
+	} catch {}
+	let out = -1;
+	try {
+		out = openSync(logFile, "a");
+	} catch {
+		out = -1;
+	}
 	try {
 		rmSync(join(RUN_DIR, "url"), { force: true });
 	} catch {}
@@ -1544,10 +1585,12 @@ function spawnCloudflared(ctx, g, opts = {}) {
 		"http2"
 	], { stdio: [
 		"ignore",
-		out,
-		out
+		out >= 0 ? out : "ignore",
+		out >= 0 ? out : "ignore"
 	] });
-	writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+	try {
+		writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+	} catch {}
 	say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${g.tunnel.pid})`);
 	const startedAt = Date.now();
 	cloudflaredStartedAt = startedAt;
@@ -1589,7 +1632,9 @@ function spawnCloudflared(ctx, g, opts = {}) {
 	});
 	const child = g.tunnel;
 	child.on("exit", () => {
-		closeSync(out);
+		if (out >= 0) try {
+			closeSync(out);
+		} catch {}
 		try {
 			if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true });
 		} catch {}
@@ -1702,6 +1747,7 @@ async function startTunnel(ctx) {
 	if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
 	spawnCaddy(ctx, gen);
 	spawnCloudflared(ctx, gen);
+	spawnHostWatchdog(ctx, gen);
 }
 function stopTunnel(ctx) {
 	if (!gen.tunnel && !gen.caddy) {
@@ -1724,6 +1770,7 @@ function stopTunnel(ctx) {
 		clearInterval(incidentTimer);
 		incidentTimer = null;
 	}
+	killWatchdog(gen);
 	killChild(gen.caddy);
 	killChild(gen.tunnel);
 	gen.caddy = null;
@@ -1836,7 +1883,8 @@ function apply(ctx, config = {}) {
 			dead: false,
 			caddy: null,
 			tunnel: null,
-			server: null
+			server: null,
+			watchdog: null
 		};
 		const isAlive = () => !myGen.dead;
 		const prevGen = gen;
@@ -1844,6 +1892,7 @@ function apply(ctx, config = {}) {
 		fiberAlive = isAlive;
 		if (prevGen && !prevGen.dead) {
 			prevGen.dead = true;
+			killWatchdog(prevGen);
 			killChild(prevGen.caddy);
 			killChild(prevGen.tunnel);
 			try {
@@ -1879,6 +1928,7 @@ function apply(ctx, config = {}) {
 			stopping = false;
 			spawnCaddy(ctx, myGen);
 			spawnCloudflared(ctx, myGen, { boot: true });
+			spawnHostWatchdog(ctx, myGen);
 			cfg = {
 				...cfg,
 				enabled: true
@@ -1906,6 +1956,7 @@ function apply(ctx, config = {}) {
 			}
 			for (const t of timers) clearTimeout(t);
 			timers.clear();
+			killWatchdog(myGen);
 			killChild(myGen.caddy);
 			killChild(myGen.tunnel);
 			try {
