@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { COMMANDS, createDeps, detectState, extractLocalEntry, readPatchEntry, renderCheatsheet, runCommand } from "../bin/dsh-web.mjs";
+import { COMMANDS, browserOpener, createDeps, detectState, extractLocalEntry, readPatchEntry, renderCheatsheet, runCommand } from "../bin/dsh-web.mjs";
 
 const HOME = "/h";
 const PATCH_FILE = join(HOME, ".dsh", "profiles", "web", "cordis.patch.yml");
@@ -873,8 +873,9 @@ test("start：日志里有活 token → 打印本机入口 + 自动开浏览器�
   const text = w.outLines.join("\n");
   assert.ok(text.includes("🌐 本机入口：" + LOCAL_URL), "输出含本机入口：" + text);
   assert.ok(text.includes("已在浏览器打开"));
-  const openCall = w.log.spawn.find((c) => c.cmd === "open");
-  assert.ok(openCall, "应调用 open 打开浏览器");
+  const opener = browserOpener(process.platform);
+  const openCall = w.log.spawn.find((c) => c.cmd === opener);
+  assert.ok(openCall, "应调用 " + opener + " 打开浏览器（实际 spawn：" + JSON.stringify(w.log.spawn.map((c) => c.cmd)) + "）");
   assert.deepEqual(openCall.args, [LOCAL_URL]);
   assert.ok(openCall.errorHandlers >= 1, "open 的 child 必须挂 error 监听（ENOENT 异步事件无人接 = uncaughtException，复审 P1-2）");
 });
@@ -936,7 +937,7 @@ test("start：token 探测失败（旧 token 已失效）→ 不开浏览器、�
   const text = w.outLines.join("\n");
   assert.ok(!text.includes("staleAAA"), "绝不打印探测失败的 token：" + text);
   assert.ok(text.includes("未能从启动日志确认"));
-  assert.ok(!w.log.spawn.some((c) => c.cmd === "open"), "不得打开浏览器");
+  assert.ok(!w.log.spawn.some((c) => c.cmd === browserOpener(process.platform)), "不得打开浏览器");
 });
 
 test("start：launchd 日志 mtime 更新 → 优先采用 launchd 的 token（当前实例由 launchd 管理）", async () => {
@@ -977,7 +978,7 @@ test("start：openBrowser 关闭（无 GUI 环境）→ 打印本机入口但不
   const text = w.outLines.join("\n");
   assert.ok(text.includes("🌐 本机入口：" + LOCAL_URL));
   assert.ok(!text.includes("已在浏览器打开"));
-  assert.ok(!w.log.spawn.some((c) => c.cmd === "open"));
+  assert.ok(!w.log.spawn.some((c) => c.cmd === browserOpener(process.platform)));
 });
 
 test("dsh-web url：同时打印本机入口与公网入口", async () => {

@@ -177,7 +177,7 @@ export async function resolveLocalEntry(deps, st, { open = deps.openBrowser, wai
     for (const url of candidates()) {
       if (await deps.probeUrl(url)) {
         if (open) {
-          const cmd = process.platform === "darwin" ? "open" : "xdg-open";
+          const cmd = browserOpener(process.platform);
           try {
             const child = deps.spawn(cmd, [url], { detached: true, stdio: "ignore" });
             // ENOENT（Linux 无 xdg-open 等）是异步 error 事件：必须有人接，
@@ -193,6 +193,12 @@ export async function resolveLocalEntry(deps, st, { open = deps.openBrowser, wai
     if (deps.now() - t0 >= deadline) return null;
     await deps.sleep(500);
   }
+}
+
+// 打开浏览器的命令：macOS 用 open，Linux/BSD 用 xdg-open。
+// 抽成纯函数：测试不该把平台差异写死（CI 在 ubuntu 上跑，本地是 darwin）。
+export function browserOpener(platform) {
+  return platform === "darwin" ? "open" : "xdg-open";
 }
 
 // ---------- 路径（DSH_HOME 优先，缺省 ~/.dsh） ----------

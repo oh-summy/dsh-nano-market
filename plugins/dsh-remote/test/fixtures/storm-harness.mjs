@@ -480,10 +480,12 @@ if (MODE === "stopstart") {
     }
     return false;
   };
-  await waitUntil(() => sent >= 1, 10_000); // 等第一次「已断开」
+  // 预算放宽到 25s：投递本身带 0/2s/8s/20s 重试，机器负载高时首投可能失败重试，
+  // 窗口太紧会假红（复审抓到的 CI 红就是这类脆弱）
+  await waitUntil(() => sent >= 1, 25_000); // 等第一次「已断开」
   await toggle(); // stop：清掉隧道与事件状态
   await sleep(800);
   await toggle(); // start：再来一次失败
-  await waitUntil(() => sent >= 2, 12_000); // 应当又推了一条
+  await waitUntil(() => sent >= 2, 25_000); // 应当又推了一条
   finish();
 }

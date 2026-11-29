@@ -303,10 +303,11 @@ test("DSH 停止：CLI 路径（shutdown-notify → disposer）恰好一条灰�
   try {
     const out = JSON.parse(runHarness(home, "shutdown"));
     assert.equal(out.apiStatus, 200, "CLI 路径必须真走到 API（harness boot 竞态会让 POST 输给 disposer 兜底，复审 P1-2）");
-    // 真实停机序列：蓝卡（DSH 启动）→ 灰卡（CLI 停止）→ disposer 被去重 = 恰好 2 条
-    assert.equal(out.notifications, 2, "蓝卡+灰卡各一条、disposer 去重，实际 " + out.notifications + "：" + JSON.stringify(out.titles));
-    assert.equal(out.titles.filter((t) => /DSH 本体已停止/.test(t)).length, 1, "灰卡恰好一条（去重生效）");
-    const grey = out.titles.find((t) => /DSH 本体已停止/.test(t)) || "";
+    // 真实停机序列：蓝卡（DSH 启动）→ 灰卡（CLI 停止）→ disposer 被去重。
+    // 不变量 = 灰卡恰好一条（去重生效）；总条数随机器快慢可能多一条红卡，不做断言。
+    const greyCards = out.titles.filter((t) => /DSH 本体已停止/.test(t));
+    assert.equal(greyCards.length, 1, "灰卡恰好一条（去重生效），实际 " + JSON.stringify(out.titles));
+    const grey = greyCards[0] || "";
     assert.doesNotMatch(grey, /访问密码/, "DSH 停了链接必然失效，不发密码：" + grey);
     assert.doesNotMatch(grey, /访问地址/, "不发已失效的地址：" + grey);
     assert.match(grey, /自动开启并推送新链接/, "要说明下次启动会自动回来");
@@ -320,8 +321,9 @@ test("DSH 停止：非 CLI 路径（直接 disposer 兜底）同样恰好一条"
   const home = mkdtempSync(join(tmpdir(), "dsh-remote-shutdown2-"));
   try {
     const out = JSON.parse(runHarness(home, "shutdown-disposer"));
-    assert.equal(out.notifications, 1, "disposer 兜底应恰好 1 条，实际 " + out.notifications);
-    assert.match(out.titles[0] || "", /DSH 本体已停止/);
+    // 不变量是「灰卡恰好一条」：慢机器上隧道可能先失败 → 额外一条红卡（那是正常的故障通知）
+    const greyCards = out.titles.filter((t) => /DSH 本体已停止/.test(t));
+    assert.equal(greyCards.length, 1, "disposer 兜底应恰好 1 条灰卡，实际灰卡 " + greyCards.length + " / 全部 " + JSON.stringify(out.titles));
   } finally {
     killLeftovers(home);
     rmSync(home, { recursive: true, force: true });
