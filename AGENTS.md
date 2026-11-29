@@ -90,7 +90,7 @@ CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm c
 
 ## 6. 环境与账号
 
-- 本地 gh 有两个账号：默认账号与 **oh-summy（summy.wu81@gmail.com）**；**操作本仓库前必须 `gh auth switch --user oh-summy`**（写操作=红线 6），完事切回默认账号；只读操作可随手做。本仓库的 git 记录只允许出现 oh-summy（summy.wu81@gmail.com）的身份。
+- **操作本仓库前必须 `gh auth switch --user oh-summy`**（summy.wu81@gmail.com —— 本仓库的 git 记录只允许出现这个身份）；只读操作可随手做，写操作=红线 6。
 - agent 入口：`claude.md` 是一个 3 行**实体指针文件**（不是软链——Windows core.symlinks=false 检出时软链会退化成
   内容为裸路径的文本，被 agent 误读；实体指针文件全平台一致）。指针只写「规范在 AGENTS.md，本文件不得承载规范内容」；
   **唯一事实来源永远是 AGENTS.md**，只改它。
