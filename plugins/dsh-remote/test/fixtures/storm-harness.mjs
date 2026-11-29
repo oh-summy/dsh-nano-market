@@ -122,6 +122,12 @@ sleep 2
 exit 1
 `,
   gate: "#!/bin/sh\nexec sleep 600\n",
+  // booted-ok：DSH 启动后隧道一次成功且常驻（验「DSH 已启动」蓝色卡片）
+  "booted-ok": `#!/bin/sh
+echo "2026-11-28T15:12:52Z INF | Your quick Tunnel has been created! Visit it at: |" >&2
+echo "2026-11-28T15:12:52Z INF |  ${FAKE_TUNNEL_URL}  |" >&2
+exec sleep 600
+`,
   reload: "#!/bin/sh\nexec sleep 600\n",
   // nourl：进程活着但永远不打印地址（cloudflared 挂住的形态）→ 45s 超时路径
   nourl: "#!/bin/sh\nexec sleep 600\n",
@@ -166,6 +172,7 @@ writeFileSync(join(BIN_DIR, "caddy"), caddyScript[MODE] || caddyScript.default);
 chmodSync(join(BIN_DIR, "caddy"), 0o755);
 
 // ---- 运行时设置：与真机一致（autoStart=true 才会自动拉隧道） ----
+// shutdown* 模式例外：autoStart=false（只验宿主级消息，不掺隧道事件）
 writeFileSync(join(RUN_DIR, "settings.json"), JSON.stringify({
   enabled: true, autoStart: true, autoRestart: true,
   notifyChannel: "dm", notifyAppId: "cli_test", notifyOpenId: "ou_test",
@@ -273,6 +280,42 @@ const poll = setInterval(() => {
   if (countRetries() >= MIN_EVENTS) finish();
 }, 250);
 const hardStop = setTimeout(finish, MAX_MS);
+
+// shutdown 模式：验「DSH 本体已停止」消息矩阵（灰色、无链接无密码、CLI/disposer 去重）
+if (MODE === "shutdown" || MODE === "shutdown-disposer") {
+  manual = true;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  if (MODE === "shutdown") {
+    // CLI 路径（完整还原真实停机序列）：remote 在跑（蓝卡已发）→ POST shutdown-notify（灰卡）
+    // → disposer 必须被去重（否则会再发一条灰卡）。去重逻辑在这里被真实行使（复审 P1-2）。
+    await sleep(1200); // 等管理面 listen（否则 POST 输给 boot 竞态）
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000) {
+      try { if (readFileSync(join(RUN_DIR, "url"), "utf8").includes("trycloudflare")) break; } catch { /* 未捕获 */ }
+      await sleep(300);
+    }
+    await sleep(1500); // 等蓝卡落进假飞书
+    const r = await harnessFetch(`http://127.0.0.1:${TEST_LOGIN_PORT}/rc-api/shutdown-notify`, { method: "POST" }).catch((e) => ({ status: -1, msg: String(e.message) }));
+    await sleep(1200); // 等直连请求落进假飞书
+    try { if (disposer) disposer(); } catch { /* ignore */ }
+    await sleep(1200);
+    console.log(JSON.stringify({ notifications: sent, titles, apiStatus: r.status }));
+  } else {
+    // 非 CLI 路径（Ctrl-C / launchctl bootout）：remote 在跑时直接 disposer 兜底 —— 恰好 1 条灰卡。
+    // remote 从未在跑时不发（口径：重载/没开过没有「关闭」可言，复审 P1-1/P2-5），
+    // 所以这里先等 caddy 起来（在 URL 轮询首次捕获之前 disposer，蓝卡不会出现）。
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) {
+      try { if (readFileSync(join(RUN_DIR, "caddy.pid"), "utf8").trim()) break; } catch { /* 未起 */ }
+      await sleep(200);
+    }
+    try { if (disposer) disposer(); } catch { /* ignore */ }
+    await sleep(1500);
+    console.log(JSON.stringify({ notifications: sent, titles }));
+  }
+  try { fakeFeishu.close(); } catch { /* ignore */ }
+  process.exit(0);
+}
 
 // auth 模式：验 /rc-auth 的上游探活（上游在 → 200；上游挂 → 503，不跳登录页）
 if (MODE === "auth") {

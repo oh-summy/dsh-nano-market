@@ -627,6 +627,17 @@ async function cmdStop(deps, st, opts = {}) {
   } else {
     out("ℹ 插件 API 不可达（DSH 未运行或未装载）——停 DSH 后按 pid 文件兜底回收子进程");
   }
+  // 「DSH 本体已停止」通知（用户要求与 remote 故障消息区分）：趁插件还活着（9091 管理面
+  // 常驻）请它自己发——CLI 不实现飞书协议；发送成功插件才去重，失败由 disposer 补发。
+  // 口径（复审 P2-5）：remote 本来就没在跑时不发——「远程访问已关闭」无从谈起。
+  if (st.state === "ready" && st.apiState?.running) {
+    try {
+      const r = await apiCall(deps, "/rc-api/shutdown-notify", { method: "POST", timeoutMs: 8000 });
+      out(r && r.ok ? "📨 已通知：DSH 本体已停止（飞书）" : "ℹ 插件侧发送失败：" + (r && r.error || "未知原因"));
+    } catch (e) {
+      out("ℹ 停止通知未送达（" + e.message + "）——不影响停机");
+    }
+  }
   const job = launchdDshJob(deps);
   if (job.exists) {
     // 实测事故（2026-11-21）：直接 kill 会被 KeepAlive 立即复活并抢占 3080，导致「已停止」是假的、

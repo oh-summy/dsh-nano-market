@@ -258,3 +258,48 @@ function readEvents(home) {
   assert.ok(existsSync(eventsPath), "应写出事件日志");
   return JSON.parse(readFileSync(eventsPath, "utf8"));
 }
+
+test("DSH 停止：CLI 路径（shutdown-notify → disposer）恰好一条灰卡，无链接无密码", () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-remote-shutdown-"));
+  try {
+    const out = JSON.parse(runHarness(home, "shutdown"));
+    assert.equal(out.apiStatus, 200, "CLI 路径必须真走到 API（harness boot 竞态会让 POST 输给 disposer 兜底，复审 P1-2）");
+    // 真实停机序列：蓝卡（DSH 启动）→ 灰卡（CLI 停止）→ disposer 被去重 = 恰好 2 条
+    assert.equal(out.notifications, 2, "蓝卡+灰卡各一条、disposer 去重，实际 " + out.notifications + "：" + JSON.stringify(out.titles));
+    assert.equal(out.titles.filter((t) => /DSH 本体已停止/.test(t)).length, 1, "灰卡恰好一条（去重生效）");
+    const grey = out.titles.find((t) => /DSH 本体已停止/.test(t)) || "";
+    assert.doesNotMatch(grey, /访问密码/, "DSH 停了链接必然失效，不发密码：" + grey);
+    assert.doesNotMatch(grey, /访问地址/, "不发已失效的地址：" + grey);
+    assert.match(grey, /自动开启并推送新链接/, "要说明下次启动会自动回来");
+  } finally {
+    killLeftovers(home);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("DSH 停止：非 CLI 路径（直接 disposer 兜底）同样恰好一条", () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-remote-shutdown2-"));
+  try {
+    const out = JSON.parse(runHarness(home, "shutdown-disposer"));
+    assert.equal(out.notifications, 1, "disposer 兜底应恰好 1 条，实际 " + out.notifications);
+    assert.match(out.titles[0] || "", /DSH 本体已停止/);
+  } finally {
+    killLeftovers(home);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("DSH 启动：跟随宿主启动的首次推送是「DSH 已启动」（蓝色宿主级标题，带链接密码）", () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-remote-bootok-"));
+  try {
+    const out = JSON.parse(runHarness(home, "booted-ok", { STORM_EXPECT: "DSH 已启动" }));
+    assert.ok(out.notifications >= 1, "应推送：" + JSON.stringify(out.titles));
+    const card = out.titles.find((t) => /DSH 已启动/.test(t));
+    assert.ok(card, "标题应是宿主级「DSH 已启动 · 远程访问已开启」：" + JSON.stringify(out.titles));
+    assert.match(card, /访问地址/, "带地址");
+    assert.match(card, /访问密码/, "带密码");
+  } finally {
+    killLeftovers(home);
+    rmSync(home, { recursive: true, force: true });
+  }
+});

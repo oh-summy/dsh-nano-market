@@ -79,7 +79,7 @@ function makeWorld(opts = {}) {
       if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
       return { status: 1, stdout: "" };
     },
-    kill: (pid, sig) => log.kills.push({ pid, sig }),
+    kill: (pid, sig) => log.kills.push({ pid, sig, afterFetch: log.fetch.length }),
     // 本机入口相关：测试里全部注入（probeUrl 默认失败 = 不开浏览器；mtime 从 files 里取 "mtime:<path>"）
     probeUrl: opts.probeUrl ?? (async () => false),
     statMTimeMs: opts.statMTimeMs ?? ((p) => files.get("mtime:" + p) ?? 0),
@@ -354,6 +354,7 @@ test("stop：3080 属主是 DSH（node 入口形态）→ 先停隧道再 SIGTER
     fetch: async (url) => {
       if (url.endsWith("/rc-api/state")) return jsonResponse(STATE());
       if (url.endsWith("/rc-api/toggle")) { toggles++; return jsonResponse({ ok: true, enabled: false }); }
+      if (url.endsWith("/rc-api/shutdown-notify")) return jsonResponse({ ok: true });
       throw new Error("unexpected " + url);
     },
     spawnSync: (cmd, a) => {
@@ -368,7 +369,16 @@ test("stop：3080 属主是 DSH（node 入口形态）→ 先停隧道再 SIGTER
   const code = await runCommand(["stop"], w.deps);
   assert.equal(code, 0);
   assert.equal(toggles, 1, "先经 API 停隧道");
-  assert.deepEqual(w.log.kills, [{ pid: 42, sig: "SIGTERM" }]);
+  assert.deepEqual(w.log.kills.map((k) => ({ pid: k.pid, sig: k.sig })), [{ pid: 42, sig: "SIGTERM" }]);
+  // 「DSH 本体已停止」通知：必须在终止 DSH 之前请还活着的插件发（顺序 = 可达性）。
+  // fetch 日志顺序：state → toggle → shutdown-notify；DSH 的 SIGTERM 由 deps.kill 记录，
+  // 在 stop 流程里位于 shutdown-notify 之后（cmdStop 先通知再 bootout/kill）。
+  const notifyAt = w.log.fetch.findIndex((f) => f.url.endsWith("/rc-api/shutdown-notify"));
+  const toggleAt = w.log.fetch.findIndex((f) => f.url.endsWith("/rc-api/toggle"));
+  assert.ok(toggleAt >= 0 && notifyAt > toggleAt, "先停隧道，再发停止通知（" + JSON.stringify(w.log.fetch.map((f) => f.url)) + "）");
+  assert.ok(w.log.kills.length > 0, "本路径应 SIGTERM 终止 DSH");
+  // 顺序 = 可达性：SIGTERM 杀掉 DSH（插件随之消失）之后就没法发消息了（复审 P1-3）
+  assert.ok(w.log.kills[0].afterFetch > notifyAt, "SIGTERM 必须在 shutdown-notify 之后");
 });
 
 test("P1-1 回归：DSH 无监听但兜底回收的 caddy 打不死 → 不报成功", async () => {
@@ -390,7 +400,7 @@ test("P1-1 回归：DSH 无监听但兜底回收的 caddy 打不死 → 不报�
   const code = await runCommand(["stop"], w.deps);
   assert.equal(code, 1);
   assert.ok(w.errLines.join("\n").includes("未清理干净"));
-  assert.deepEqual(w.log.kills, [{ pid: 77, sig: "SIGTERM" }]);
+  assert.deepEqual(w.log.kills.map((k) => ({ pid: k.pid, sig: k.sig })), [{ pid: 77, sig: "SIGTERM" }]);
 });
 
 test("P1-1 回归：终验时 4080 仍有监听 → 报未清理干净，退出非零", async () => {
@@ -501,7 +511,7 @@ test("P0-2 回归：SIGKILL 升级前 PID 复用 → 不升级，不误杀", asy
   });
   const code = await runCommand(["stop"], w.deps);
   assert.equal(code, 1);
-  assert.deepEqual(w.log.kills, [{ pid: 42, sig: "SIGTERM" }], "只 SIGTERM，不升级 SIGKILL");
+  assert.deepEqual(w.log.kills.map((k) => ({ pid: k.pid, sig: k.sig })), [{ pid: 42, sig: "SIGTERM" }], "只 SIGTERM，不升级 SIGKILL");
   assert.ok(w.errLines.join("\n").includes("易主"));
 });
 
@@ -523,7 +533,7 @@ test("P1-1 回归：SIGKILL 后仍未退出 → 不报告成功，退出非零",
   const code = await runCommand(["stop"], w.deps);
   assert.equal(code, 1);
   assert.ok(w.errLines.join("\n").includes("仍未退出"));
-  assert.deepEqual(w.log.kills, [{ pid: 42, sig: "SIGTERM" }, { pid: 42, sig: "SIGKILL" }]);
+  assert.deepEqual(w.log.kills.map((k) => ({ pid: k.pid, sig: k.sig })), [{ pid: 42, sig: "SIGTERM" }, { pid: 42, sig: "SIGKILL" }]);
 });
 
 test("stop：DSH 本来就没在跑且端口干净 → 成功", async () => {

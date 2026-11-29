@@ -20,6 +20,7 @@ const URL_TIMEOUT_MS = 45e3;
 const RESPAWN_DELAY_MS = 5e3;
 const RESPAWN_MAX_DELAY_MS = 6e4;
 const DOWN_NOTIFY_INTERVAL_MS = 6e5;
+const SHUTDOWN_NOTIFY_TIMEOUT_MS = 3500;
 const URL_POLL_MS = 2e3;
 const STABILITY_MS = 3e4;
 const INCIDENT_CLOSE_MS = 6e5;
@@ -226,6 +227,7 @@ let cloudflaredStartedAt = 0;
 let lastFailReason = "";
 let lastNotifyError = "";
 let incident = newIncidentState();
+let shutdownNotified = false;
 let incidentTimer = null;
 let upstreamReady = true;
 let upstreamCheckedAt = 0;
@@ -444,7 +446,7 @@ function cardFor(title, color, lines, note) {
 		elements
 	};
 }
-async function sendWebhook(card) {
+async function sendWebhook(card, timeoutMs = FETCH_TIMEOUT_MS) {
 	const hook = await getSecret(WEBHOOK_REF);
 	if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
 	const r = await directRequest(hook, {
@@ -452,14 +454,15 @@ async function sendWebhook(card) {
 		body: JSON.stringify({
 			msg_type: "interactive",
 			card
-		})
+		}),
+		timeoutMs
 	});
 	if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
 }
 let tenantToken = "";
 let tenantTokenAt = 0;
 const TENANT_TOKEN_TTL_MS = 54e5;
-async function getTenantToken() {
+async function getTenantToken(timeoutMs = FETCH_TIMEOUT_MS) {
 	if (tenantToken && Date.now() - tenantTokenAt < TENANT_TOKEN_TTL_MS) return tenantToken;
 	const appId = cfg.notifyAppId || "";
 	const appSecret = await getSecret(APP_SECRET_REF);
@@ -467,22 +470,22 @@ async function getTenantToken() {
 	const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
 		app_id: appId,
 		app_secret: appSecret
-	});
+	}, {}, timeoutMs);
 	if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
 	tenantToken = tokenJson.tenant_access_token;
 	tenantTokenAt = Date.now();
 	return tenantToken;
 }
-async function sendApp(card) {
+async function sendApp(card, timeoutMs = FETCH_TIMEOUT_MS) {
 	const receiveId = cfg.notifyChatId || cfg.notifyOpenId;
 	if (!receiveId) throw new Error("接收者未配置：点「拉取群列表」选群，或填私聊 open_id / union_id");
 	const receiveIdType = cfg.notifyChatId ? "chat_id" : String(receiveId).startsWith("on_") ? "union_id" : "open_id";
-	const token = await getTenantToken();
+	const token = await getTenantToken(timeoutMs);
 	const sendJson = await postJson(`${FEISHU_BASE}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`, {
 		receive_id: receiveId,
 		msg_type: "interactive",
 		content: JSON.stringify(card)
-	}, { Authorization: "Bearer " + token });
+	}, { Authorization: "Bearer " + token }, timeoutMs);
 	if (sendJson.code !== 0) {
 		const msg = String(sendJson.msg || "unknown");
 		const permanent = sendJson.code === 99991672 || sendJson.code === 99991661 || /scope|权限|not found|invalid receive_id/i.test(msg);
@@ -532,14 +535,15 @@ function directRequest(urlStr, opts) {
 		req.end();
 	});
 }
-async function postJson(url, payload, headers = {}) {
+async function postJson(url, payload, headers = {}, timeoutMs = FETCH_TIMEOUT_MS) {
 	const r = await directRequest(url, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
 			...headers
 		},
-		body: JSON.stringify(payload)
+		body: JSON.stringify(payload),
+		timeoutMs
 	});
 	try {
 		return JSON.parse(r.text || "{}");
@@ -590,7 +594,7 @@ async function sendNotifyWithRetry(ctx, event, url, extra) {
 	say(ctx, "warn", `[dsh-remote] 通知投递失败（已尝试 ${NOTIFY_RETRY_DELAYS_MS.length} 次）：${event}`);
 	return false;
 }
-async function sendNotify(ctx, event, url, extra, quiet = false) {
+async function sendNotify(ctx, event, url, extra, quiet = false, timeoutMs = FETCH_TIMEOUT_MS) {
 	const channel = cfg.notifyChannel || "off";
 	if (channel === "off") return {
 		ok: false,
@@ -603,7 +607,9 @@ async function sendNotify(ctx, event, url, extra, quiet = false) {
 		recovered: ["远程访问已恢复", "green"],
 		test: ["测试通知", "grey"],
 		enabled: ["通知已开启", "green"],
-		password: ["访问密码已重置", "orange"]
+		password: ["访问密码已重置", "orange"],
+		dshStarted: ["DSH 已启动 · 远程访问已开启", "blue"],
+		dshStopped: ["DSH 本体已停止 · 远程访问已关闭", "grey"]
 	}[event] ?? ["远程访问", "grey"];
 	const title = baseTitle + " · " + machineLine(cfg.alias);
 	const tier = notifyText();
@@ -623,7 +629,8 @@ async function sendNotify(ctx, event, url, extra, quiet = false) {
 		else lines = [`${what}进程已退出，自动重启已关闭——远程访问当前不可用。`];
 		if (extra?.reason) lines.push("**原因**", extra.reason);
 		if (extra?.streak) lines.push(willRecover ? `已连续失败 ${extra.streak} 次，重试间隔会自动拉长（最长 60s）。` : `已连续失败 ${extra.streak} 次。`);
-	} else lines = url ? [
+	} else if (event === "dshStopped") lines = ["DSH 本体已停止，远程访问随之关闭，隧道链接已失效。", "无需操作：下次 DSH 启动后，远程访问将自动开启并推送新链接。"];
+	else lines = url ? [
 		"**访问地址**",
 		url,
 		"---",
@@ -638,12 +645,12 @@ async function sendNotify(ctx, event, url, extra, quiet = false) {
 	try {
 		if (channel === "group") {
 			const hook = await getSecret(WEBHOOK_REF);
-			if (cfg.notifyChatId) await sendApp(card);
-			else if (hook) await sendWebhook(card);
+			if (cfg.notifyChatId) await sendApp(card, timeoutMs);
+			else if (hook) await sendWebhook(card, timeoutMs);
 			else throw new Error("群聊未配置：点「拉取群列表」选群（走应用），或填群机器人 webhook 地址");
 		} else {
 			if (!cfg.notifyOpenId) throw new Error("私聊需要 open_id（开放平台消息日志里可查）");
-			await sendApp(card);
+			await sendApp(card, timeoutMs);
 		}
 		pushEvent(event, "通知已发送");
 		lastNotifyError = "";
@@ -967,6 +974,22 @@ function startLoginServer(ctx) {
 					sendNotifyWithRetry(ctx, "password", currentUrl || null);
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				if (req.method === "POST" && path === "/rc-api/shutdown-notify") {
+					if (!isLocal) {
+						res.writeHead(403, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "仅本机 CLI 可调用" }));
+						return;
+					}
+					pushEvent("dsh-stopped", "DSH 本体即将停止（CLI 发起）");
+					const r = await sendNotify(ctx, "dshStopped", null);
+					if (r.ok) shutdownNotified = true;
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({
+						ok: r.ok,
+						error: r.error
+					}));
 					return;
 				}
 				if (req.method === "POST" && path === "/rc-api/notify-secret") {
@@ -1499,8 +1522,9 @@ function spawnCaddy(ctx, g) {
 		timers.add(t);
 	});
 }
-function spawnCloudflared(ctx, g) {
+function spawnCloudflared(ctx, g, opts = {}) {
 	const alive = () => fiberAlive?.() ?? false;
+	let bootAnnounce = opts.boot === true;
 	if (urlTimer) {
 		clearInterval(urlTimer);
 		urlTimer = null;
@@ -1536,6 +1560,7 @@ function spawnCloudflared(ctx, g) {
 		const found = extractTunnelUrl(text);
 		if (found) {
 			const captured = applyCapturedUrl(found, lastAnnouncedUrl);
+			if (announced) bootAnnounce = false;
 			announced = captured.currentUrl;
 			currentUrl = captured.currentUrl;
 			writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
@@ -1544,7 +1569,7 @@ function spawnCloudflared(ctx, g) {
 				if (!stabilityTimer) armStabilityTimer(ctx, g);
 			} else if (captured.announce) {
 				lastAnnouncedUrl = captured.currentUrl;
-				const event = captured.changed ? "changed" : "started";
+				const event = bootAnnounce && !captured.changed ? "dshStarted" : captured.changed ? "changed" : "started";
 				say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
 				pushEvent(event, captured.currentUrl);
 				sendNotifyWithRetry(ctx, event, captured.currentUrl);
@@ -1853,7 +1878,7 @@ function apply(ctx, config = {}) {
 			if (!isAlive()) return;
 			stopping = false;
 			spawnCaddy(ctx, myGen);
-			spawnCloudflared(ctx, myGen);
+			spawnCloudflared(ctx, myGen, { boot: true });
 			cfg = {
 				...cfg,
 				enabled: true
@@ -1867,6 +1892,9 @@ function apply(ctx, config = {}) {
 		return () => {
 			myGen.dead = true;
 			if (fiberAlive === isAlive) fiberAlive = null;
+			const wasRunning = !!(myGen.tunnel?.pid || myGen.caddy?.pid);
+			if (!shutdownNotified && wasRunning) sendNotify(ctx, "dshStopped", null, void 0, false, SHUTDOWN_NOTIFY_TIMEOUT_MS).catch(() => {});
+			shutdownNotified = false;
 			if (urlTimer) {
 				clearInterval(urlTimer);
 				urlTimer = null;

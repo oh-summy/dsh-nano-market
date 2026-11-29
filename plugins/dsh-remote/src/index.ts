@@ -27,6 +27,8 @@ const RESPAWN_DELAY_MS = 5_000;
 const RESPAWN_MAX_DELAY_MS = 60_000;
 // 同一次持续故障的 down 通知闸门：最多 10 分钟一条（原来每 5 秒一条 → 飞书刷屏）
 const DOWN_NOTIFY_INTERVAL_MS = 10 * 60_000;
+// 停机通知的专用短时限：退出路径上不做长等待（复审 P2-3）
+const SHUTDOWN_NOTIFY_TIMEOUT_MS = 3_500;
 // 隧道地址轮询间隔
 const URL_POLL_MS = 2_000;
 // 稳定窗口：隧道连续存活这么久才算「已恢复」（抖动场景永远走不到 → 不会刷「已恢复」）
@@ -285,6 +287,7 @@ let lastNotifyError = ""; // 最近一次飞书投递失败原因——「为什
 // 事件内「已断开」「已恢复」各只推一条 —— 抖动风暴（隧道起来就死）不会成对刷屏。
 // 事故 2026-11-28 的旧实现把闸门绑在「上次通知时间」上，恢复时清零 → 抖动时闸门等于没有。
 let incident = newIncidentState();
+let shutdownNotified = false; // 「DSH 本体已停止」已发过：CLI 停机路径经 /rc-api/shutdown-notify 发，disposer 去重
 let incidentTimer: NodeJS.Timeout | null = null; // 事件收尾巡检定时器
 let upstreamReady = true; // DSH 上游 3080 是否可达（/rc-auth 探测）
 let upstreamCheckedAt = 0; // 上次探测时间戳
@@ -498,12 +501,13 @@ function cardFor(title: string, color: string, lines: string[], note: string) {
   return { header: { title: { tag: "plain_text", content: title }, template: color }, elements };
 }
 
-async function sendWebhook(card: any): Promise<void> {
+async function sendWebhook(card: any, timeoutMs = FETCH_TIMEOUT_MS): Promise<void> {
   const hook = await getSecret(WEBHOOK_REF);
   if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
   const r = await directRequest(hook, {
     method: "POST",
     body: JSON.stringify({ msg_type: "interactive", card }),
+    timeoutMs,
   });
   if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
 }
@@ -513,7 +517,7 @@ let tenantToken = "";
 let tenantTokenAt = 0;
 const TENANT_TOKEN_TTL_MS = 90 * 60_000;
 
-async function getTenantToken(): Promise<string> {
+async function getTenantToken(timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
   if (tenantToken && Date.now() - tenantTokenAt < TENANT_TOKEN_TTL_MS) return tenantToken;
   const appId = cfg.notifyAppId || "";
   const appSecret = await getSecret(APP_SECRET_REF);
@@ -521,24 +525,25 @@ async function getTenantToken(): Promise<string> {
   const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
     app_id: appId,
     app_secret: appSecret,
-  }) as any;
+  }, {}, timeoutMs) as any;
   if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
   tenantToken = tokenJson.tenant_access_token as string;
   tenantTokenAt = Date.now();
   return tenantToken;
 }
 
-async function sendApp(card: any): Promise<void> {
+async function sendApp(card: any, timeoutMs = FETCH_TIMEOUT_MS): Promise<void> {
   // 群通知（chat_id）优先——页面「拉取群列表」自动选；私聊按前缀识别 on_=union_id / ou_=open_id
   //（union_id 跨同开发商应用通用：从别的应用查到的身份也能直接用，绕开本应用无通讯录权限的限制）
   const receiveId = cfg.notifyChatId || cfg.notifyOpenId;
   if (!receiveId) throw new Error("接收者未配置：点「拉取群列表」选群，或填私聊 open_id / union_id");
   const receiveIdType = cfg.notifyChatId ? "chat_id" : String(receiveId).startsWith("on_") ? "union_id" : "open_id";
-  const token = await getTenantToken();
+  const token = await getTenantToken(timeoutMs);
   const sendJson = await postJson(
     `${FEISHU_BASE}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`,
     { receive_id: receiveId, msg_type: "interactive", content: JSON.stringify(card) },
     { Authorization: "Bearer " + token },
+    timeoutMs,
   ) as any;
   if (sendJson.code !== 0) {
     // 权限/参数类错误是「永久」的：重试 4 次只会拖 30 秒，收不到消息还是收不到（复审 B-P1-2）
@@ -600,11 +605,12 @@ function directRequest(urlStr: string, opts: { method?: string; headers?: Record
 }
 
 // POST JSON 并解析响应（飞书 API 的统一形态）；解析失败按错误处理，绝不静默
-async function postJson(url: string, payload: unknown, headers: Record<string, string> = {}): Promise<Record<string, unknown>> {
+async function postJson(url: string, payload: unknown, headers: Record<string, string> = {}, timeoutMs = FETCH_TIMEOUT_MS): Promise<Record<string, unknown>> {
   const r = await directRequest(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(payload),
+    timeoutMs,
   });
   try { return JSON.parse(r.text || "{}") as Record<string, unknown>; }
   catch { throw new Error("响应不是合法 JSON（HTTP " + r.status + "）：" + r.text.slice(0, 80)); }
@@ -667,13 +673,16 @@ export interface NotifyExtra {
   autoRestart?: boolean; // 是否会自动重拉
 }
 
-async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?: NotifyExtra, quiet = false): Promise<{ ok: boolean; error?: string; permanent?: boolean }> {
+async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?: NotifyExtra, quiet = false, timeoutMs = FETCH_TIMEOUT_MS): Promise<{ ok: boolean; error?: string; permanent?: boolean }> {
   const channel = cfg.notifyChannel || "off";
   if (channel === "off") return { ok: false, error: "通知未开启" };
   const meta: Record<string, [string, string]> = {
     started: ["远程访问已开启", "green"], changed: ["访问地址已变化", "blue"],
     down: ["远程访问已断开", "red"], recovered: ["远程访问已恢复", "green"], test: ["测试通知", "grey"],
     enabled: ["通知已开启", "green"], password: ["访问密码已重置", "orange"],
+    // 宿主级事件（与 remote 自身故障区分：内容/格式/颜色都不同）：
+    dshStarted: ["DSH 已启动 · 远程访问已开启", "blue"],
+    dshStopped: ["DSH 本体已停止 · 远程访问已关闭", "grey"],
   };
   const [baseTitle, color] = meta[event] ?? ["远程访问", "grey"];
   // 机器身份进标题（负责人 2026-11-23 定版）：推送标题即带 别名 · 主机名 · IP 前两段。
@@ -704,6 +713,13 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?
         ? `已连续失败 ${extra.streak} 次，重试间隔会自动拉长（最长 60s）。`
         : `已连续失败 ${extra.streak} 次。`);
     }
+  } else if (event === "dshStopped") {
+    // 宿主级消息与 remote 故障（红色卡片）刻意不同：无原因、无地址、无密码——
+    // DSH 停了链接必然失效，发链接密码只会误导；说明「下次启动会自动回来」。
+    lines = [
+      "DSH 本体已停止，远程访问随之关闭，隧道链接已失效。",
+      "无需操作：下次 DSH 启动后，远程访问将自动开启并推送新链接。",
+    ];
   } else {
     lines = url ? ["**访问地址**", url, "---", "**访问密码**", tier] : ["（隧道未运行，暂无访问地址）", "**访问密码**", tier];
   }
@@ -712,12 +728,12 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?
     if (channel === "group") {
       // 群聊两种发法：优先应用身份（拉过群列表），否则群机器人 webhook
       const hook = await getSecret(WEBHOOK_REF);
-      if (cfg.notifyChatId) await sendApp(card);
-      else if (hook) await sendWebhook(card);
+      if (cfg.notifyChatId) await sendApp(card, timeoutMs);
+      else if (hook) await sendWebhook(card, timeoutMs);
       else throw new Error("群聊未配置：点「拉取群列表」选群（走应用），或填群机器人 webhook 地址");
     } else {
       if (!cfg.notifyOpenId) throw new Error("私聊需要 open_id（开放平台消息日志里可查）");
-      await sendApp(card);
+      await sendApp(card, timeoutMs);
     }
     pushEvent(event, "通知已发送");
     lastNotifyError = "";
@@ -1028,6 +1044,19 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           void sendNotifyWithRetry(ctx, "password", currentUrl || null);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === "POST" && path === "/rc-api/shutdown-notify") {
+          if (!isLocal) { res.writeHead(403, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "仅本机 CLI 可调用" })); return; }
+          // CLI（dsh-web stop）在 bootout DSH **之前**调用：此刻插件还活着、隧道刚停，
+          // 由活着的插件发「DSH 本体已停止」（灰色宿主级卡片，无链接无密码）——100% 可达。
+          // CLI 停机路径之外（Ctrl-C / launchctl / 崩溃）由 disposer 兜底发，本标记去重。
+          pushEvent("dsh-stopped", "DSH 本体即将停止（CLI 发起）");
+          const r = await sendNotify(ctx, "dshStopped", null);
+          // 发送成功才去重；失败（凭据缺失/网络断）留给 disposer 补发（复审 P2-2）
+          if (r.ok) shutdownNotified = true;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: r.ok, error: r.error }));
           return;
         }
         if (req.method === "POST" && path === "/rc-api/notify-secret") {
@@ -1512,8 +1541,9 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   });
 }
 
-function spawnCloudflared(ctx: AnyCtx, g: GenState): void {
+function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {}): void {
   const alive = () => fiberAlive?.() ?? false;
+  let bootAnnounce = opts.boot === true; // DSH 本体启动带起的第一次推送：标题用「DSH 已启动」（蓝色），与手动开启区分
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   const logFile = join(RUN_DIR, "cloudflared.log");
   writeFileSync(logFile, ""); // fresh log：URL grep 只看本次
@@ -1540,6 +1570,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState): void {
     const found = extractTunnelUrl(text);
     if (found) {
       const captured = applyCapturedUrl(found, lastAnnouncedUrl);
+      if (announced) bootAnnounce = false; // 首次捕获已消费：之后地址变化走 changed
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
       writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
@@ -1550,7 +1581,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState): void {
         if (!stabilityTimer) armStabilityTimer(ctx, g);
       } else if (captured.announce) {
         lastAnnouncedUrl = captured.currentUrl;
-        const event = captured.changed ? "changed" : "started";
+        const event = bootAnnounce && !captured.changed ? "dshStarted" : (captured.changed ? "changed" : "started");
         say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
         pushEvent(event, captured.currentUrl);
         void sendNotifyWithRetry(ctx, event, captured.currentUrl);
@@ -1852,7 +1883,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       if (!isAlive()) return;
       stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
       spawnCaddy(ctx, myGen);
-      spawnCloudflared(ctx, myGen);
+      spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
       cfg = { ...cfg, enabled: true } as Config; // autoStart 拉起后同步状态（审查 #48：cfg 与实际一致）
       saveSettings();
     };
@@ -1864,6 +1895,16 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
     return () => { // disposer —— 只收本代
       myGen.dead = true;
       if (fiberAlive === isAlive) fiberAlive = null; // 只清自己的旗标，别把新一代的置空
+      // DSH 停止的兜底通知：CLI 停机已发过（shutdownNotified）则跳过；
+      // Ctrl-C / launchctl bootout 走到这里。**只在 remote 真的在跑时发**——
+      // 插件重载（patchReload）/条目停用也会跑 disposer，但 DSH 本体活着，发灰卡是假消息（复审 P1-1）；
+      // remote 从未开启时也无所谓「关闭」（复审 P2-5）。
+      const wasRunning = !!(myGen.tunnel?.pid || myGen.caddy?.pid);
+      if (!shutdownNotified && wasRunning) {
+        // 尽力发一条：直连短时限（复审 P2-3，不在退出路径挂满 10s）；发不出就算了，不抛错。
+        void sendNotify(ctx, "dshStopped", null, undefined, false, SHUTDOWN_NOTIFY_TIMEOUT_MS).catch(() => {});
+      }
+      shutdownNotified = false; // 新一代（HMR / 重启）重新武装
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
       if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
       for (const t of timers) clearTimeout(t);
