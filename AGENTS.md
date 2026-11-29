@@ -39,7 +39,7 @@
 ## 2. 分支与推送纪律（main 已启用分支保护）
 
 - main 禁止直推 / force push / 删除（admin 同样受限）；一切改动 = feature 分支 → PR → 合并（0 评审，自助）。
-- **未经允许不推送、不开 PR、不删远端分支**（红线 6）；**任何时候禁止 agent 自行合并 PR——合并只由负责人操作**（2026-10-25 负责人明令）。合并后的 feature 分支才谈得上删除（先要许可）。
+- **未经允许不推送、不开 PR、不删远端分支**（红线 6）；**任何时候禁止 agent 自行合并 PR——合并只由负责人操作**（2026-10-25 负责人明令；**2026-11-29 再次强调：agent 只负责推分支 + 开 PR + 把 CI 跑绿，合并一律由负责人点**）。合并后的 feature 分支才谈得上删除（先要许可）。
 - **推送后必验（agent 义务，2026-10-23 起）**：每次 push / 开 PR 后，立即自查并向负责人报告：
   ① rebase 是否真完成（半途 rebase 遗留是事故来源——2026-10-23 PR #4 README 冲突即此因）；
   ② PR 可合并性（mergeable / 冲突）与 check 状态；③ 远端分支 tip 是否已更新。没验完不算推完，不等人来查。
@@ -90,7 +90,7 @@ CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm c
 
 ## 6. 环境与账号
 
-- 本地 gh 双账号：默认 OneSami；操作 oh-summy 仓库先 gh auth switch --user oh-summy，完事切回（只读操作可随手做，写操作=红线 6）。
+- 本地 gh 有两个账号：默认账号与 **oh-summy（summy.wu81@gmail.com）**；**操作本仓库前必须 `gh auth switch --user oh-summy`**（写操作=红线 6），完事切回默认账号；只读操作可随手做。本仓库的 git 记录只允许出现 oh-summy（summy.wu81@gmail.com）的身份。
 - agent 入口：`claude.md` 是一个 3 行**实体指针文件**（不是软链——Windows core.symlinks=false 检出时软链会退化成
   内容为裸路径的文本，被 agent 误读；实体指针文件全平台一致）。指针只写「规范在 AGENTS.md，本文件不得承载规范内容」；
   **唯一事实来源永远是 AGENTS.md**，只改它。
