@@ -13,16 +13,16 @@
       "icon": "https://oh-summy.github.io/dsh-nano-market/icons/dsh-remote.svg",
       "versions": [
         {
-          "version": "0.5.1",
+          "version": "0.6.0",
           "engines": {
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#cf5643796f7d7de293a64856f59d5ab671ff6eb4"
+            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#959a05e6ba0870f9415d4afdce776df224c68ea8"
           }
         }
       ],
-      "defaultVersion": "0.5.1"
+      "defaultVersion": "0.6.0"
     },
     {
       "name": "@oh-summy/nano-market",
