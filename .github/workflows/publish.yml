@@ -2,8 +2,12 @@ name: publish
 on:
   push:
     branches: [main]
-  # PRs get the full check (test + build + strict validate) without deploying;
-  # nothing is required, so a red check never blocks the merge (no false block).
+  # PRs get the full check (test + build + strict validate) without deploying.
+  # 门禁是**真闸门**（2026-11-29 实测）：main 的 required status check = 'build'，
+  # 红状态下合并 API 直接拒绝（HTTP 405 "Required status check \"build\" is failing"），
+  # enforce_admins=true 连 admin 也不豁免；strict=true 要求分支与 main 同步，
+  # 杜绝「拿旧的绿 check 合并、合并后 main 变红」。
+  # deploy 只在 main 推送后跑，且依赖 build 成功 —— 宁可不发布，也不发布坏的索引。
   pull_request: {}
 permissions:
   contents: read
