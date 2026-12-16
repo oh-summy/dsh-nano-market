@@ -148,6 +148,171 @@ function findBinary(config, name) {
 	for (const p of candidates) if (p && existsSync(p)) return p;
 	return name;
 }
+const CF_RELEASE_BASE = "https://github.com/cloudflare/cloudflared/releases/latest/download";
+const DEPS_BIN_DIR = join(homedir(), ".remote-control", "bin");
+const DEPS_SIZE_LIMIT = 314572800;
+function cloudflaredAsset(platform, arch) {
+	const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+	if (!a) return null;
+	if (platform === "darwin") return {
+		url: `${CF_RELEASE_BASE}/cloudflared-darwin-${a}.tgz`,
+		extract: "tgz"
+	};
+	if (platform === "linux") return {
+		url: `${CF_RELEASE_BASE}/cloudflared-linux-${a}`,
+		extract: "raw"
+	};
+	return null;
+}
+function caddyDownloadUrl(platform, arch) {
+	const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+	if (!a) return null;
+	if (platform === "darwin" || platform === "linux") return `https://caddyserver.com/api/download?os=${platform}&arch=${a}`;
+	return null;
+}
+function binaryMissing(name, config) {
+	const p = findBinary(config, name);
+	if (p !== name && existsSync(p)) return false;
+	const w = spawnSync("which", [name], {
+		encoding: "utf8",
+		timeout: 5e3
+	});
+	return !(w.status === 0 && (w.stdout || "").trim());
+}
+function downloadBuffer(urlStr, timeoutMs = 3e5, redirects = 0) {
+	return new Promise((resolve, reject) => {
+		if (redirects > 5) {
+			reject(/* @__PURE__ */ new Error("重定向过多：" + urlStr.slice(0, 80)));
+			return;
+		}
+		let u;
+		try {
+			u = new URL(urlStr);
+		} catch {
+			reject(/* @__PURE__ */ new Error("非法下载地址：" + urlStr.slice(0, 80)));
+			return;
+		}
+		const req = (u.protocol === "https:" ? https : http).get({
+			hostname: u.hostname.replace(/^\[|\]$/g, ""),
+			port: u.port || (u.protocol === "https:" ? 443 : 80),
+			path: u.pathname + u.search,
+			headers: { "User-Agent": "dsh-remote-deps" },
+			agent: false
+		}, (res) => {
+			const status = res.statusCode || 0;
+			if (status >= 300 && status < 400 && res.headers.location) {
+				res.resume();
+				downloadBuffer(new URL(res.headers.location, u).toString(), timeoutMs, redirects + 1).then(resolve, reject);
+				return;
+			}
+			if (status !== 200) {
+				res.resume();
+				reject(/* @__PURE__ */ new Error("下载失败 HTTP " + status + "：" + urlStr.slice(0, 90)));
+				return;
+			}
+			const chunks = [];
+			let size = 0;
+			const timer = setTimeout(() => req.destroy(/* @__PURE__ */ new Error("下载超时（" + Math.round(timeoutMs / 1e3) + "s）")), timeoutMs);
+			res.on("data", (c) => {
+				chunks.push(c);
+				size += c.length;
+				if (size > DEPS_SIZE_LIMIT) req.destroy(/* @__PURE__ */ new Error("下载体积异常（>300MB）"));
+			});
+			res.on("end", () => {
+				clearTimeout(timer);
+				resolve(Buffer.concat(chunks));
+			});
+			res.on("error", (e) => {
+				clearTimeout(timer);
+				reject(e);
+			});
+		});
+		req.on("error", (e) => reject(e));
+	});
+}
+let depsInstallState = {
+	running: false,
+	targets: [],
+	startedAt: 0,
+	log: [],
+	error: ""
+};
+async function installOneBinary(name) {
+	const plat = process.platform;
+	const asset = name === "cloudflared" ? cloudflaredAsset(plat, process.arch) : caddyDownloadUrl(plat, process.arch);
+	if (!asset) throw new Error("不支持的平台：" + plat + "/" + process.arch);
+	const url = typeof asset === "string" ? asset : asset.url;
+	const extract = typeof asset === "string" ? "raw" : asset.extract;
+	depsInstallState.log.push(`[${name}] 下载 ${url.slice(0, 110)} …`);
+	const buf = await downloadBuffer(url);
+	depsInstallState.log.push(`[${name}] 下载完成（${Math.round(buf.length / 1024 / 1024)}MB）`);
+	mkdirSync(DEPS_BIN_DIR, { recursive: true });
+	const dest = join(DEPS_BIN_DIR, name);
+	const tmp = dest + ".download";
+	if (extract === "tgz") {
+		const tgz = tmp + ".tgz";
+		const stage = tmp + ".stage";
+		try {
+			writeFileSync(tgz, buf);
+			mkdirSync(stage, { recursive: true });
+			const r = spawnSync("tar", [
+				"-xzf",
+				tgz,
+				"-C",
+				stage
+			], {
+				encoding: "utf8",
+				timeout: 6e4
+			});
+			if (r.status !== 0) throw new Error("解压失败（tar）：" + (r.stderr || r.stdout || "").slice(0, 120));
+			const extracted = join(stage, name);
+			if (!existsSync(extracted)) throw new Error("压缩包内未找到 " + name);
+			renameSync(extracted, tmp);
+		} finally {
+			try {
+				rmSync(tgz, { force: true });
+			} catch {}
+			try {
+				rmSync(stage, {
+					recursive: true,
+					force: true
+				});
+			} catch {}
+		}
+	} else writeFileSync(tmp, buf);
+	chmodSync(tmp, 493);
+	const v = spawnSync(tmp, ["--version"], {
+		encoding: "utf8",
+		timeout: 15e3
+	});
+	if (v.status !== 0) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		throw new Error(name + " 安装后自检失败（--version 异常）：" + (v.stderr || v.stdout || "").slice(0, 120));
+	}
+	renameSync(tmp, dest);
+	depsInstallState.log.push(`[${name}] 安装完成：` + String(v.stdout || "").trim().slice(0, 60));
+}
+async function runDepsInstall(ctx, targets) {
+	depsInstallState = {
+		running: true,
+		targets: [...targets],
+		startedAt: Date.now(),
+		log: [],
+		error: ""
+	};
+	(async () => {
+		try {
+			for (const t of targets) await installOneBinary(t);
+			pushEvent("init", "组件安装完成：" + targets.join("、") + "（用时 " + Math.round((Date.now() - depsInstallState.startedAt) / 1e3) + "s）");
+		} catch (e) {
+			depsInstallState.error = e.message;
+			pushEvent("down", "组件安装失败：" + depsInstallState.error);
+		}
+		depsInstallState.running = false;
+	})();
+}
 function hex(bytes) {
 	return crypto.randomBytes(bytes).toString("hex");
 }
@@ -972,6 +1137,12 @@ function startLoginServer(ctx) {
 						cfCertExists: existsSync(cfCertPath()),
 						cfLoginPending: !!(cfLoginChild?.pid && pidAlive(cfLoginChild.pid)),
 						cfLoginUrl,
+						depsInstall: {
+							running: depsInstallState.running,
+							targets: depsInstallState.targets,
+							error: depsInstallState.error,
+							log: depsInstallState.log.slice(-10)
+						},
 						passwordMask: password.slice(0, 4) + "••••••••",
 						autoStart: cfg.autoStart === true,
 						autoRestart: cfg.autoRestart !== false,
@@ -1197,6 +1368,21 @@ function startLoginServer(ctx) {
 					}
 					pushEvent("config", "设置已保存（立即生效）");
 					if ((fields.notifyChannel && fields.notifyChannel !== "off" || fields.notifyChatId || fields.notifyOpenId) && (cfg.notifyChannel || "off") !== "off" && currentUrl) sendNotifyWithRetry(ctx, "enabled", currentUrl);
+					const newMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+					const prevMode = (prevCfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+					if (fields.tunnelMode !== void 0 && newMode !== prevMode && gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) {
+						stopping = true;
+						killChild(gen.tunnel);
+						gen.tunnel = null;
+						currentUrl = "";
+						try {
+							rmSync(join(RUN_DIR, "url"), { force: true });
+						} catch {}
+						if (newMode === "named") spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
+						else spawnCloudflared(ctx, gen);
+						stopping = false;
+						pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：旧模式隧道已停，按新模式重新拉起`);
+					}
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ ok: true }));
 					return;
@@ -1340,6 +1526,39 @@ function startLoginServer(ctx) {
 						ok: true,
 						pending: !loginUrl,
 						loginUrl: loginUrl || null
+					}));
+					return;
+				}
+				if (req.method === "POST" && path === "/rc-api/deps-install") {
+					if (depsInstallState.running) {
+						res.writeHead(409, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "组件安装进行中，请等待完成" }));
+						return;
+					}
+					let targets = [];
+					try {
+						const parsed = JSON.parse(await readBody(req) || "{}");
+						if (Array.isArray(parsed.targets)) for (const t of parsed.targets) {
+							const n = String(t);
+							if (n === "cloudflared" || n === "caddy") targets.push(n);
+						}
+					} catch {}
+					if (targets.length === 0) {
+						for (const n of ["cloudflared", "caddy"]) if (binaryMissing(n, cfg)) targets.push(n);
+					}
+					if (targets.length === 0) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({
+							ok: true,
+							detail: "组件齐备，无需安装"
+						}));
+						return;
+					}
+					runDepsInstall(ctx, targets);
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({
+						ok: true,
+						detail: "开始安装：" + targets.join("、") + "（数分钟，进度见环境检查）"
 					}));
 					return;
 				}
@@ -2139,6 +2358,8 @@ function armStabilityTimer(ctx, g) {
 async function startTunnel(ctx) {
 	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return;
 	stopping = false;
+	const missing = ["cloudflared", "caddy"].filter((n) => binaryMissing(n, cfg));
+	if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
 	await reapOrphans(ctx);
 	if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
 	spawnCaddy(ctx, gen);
@@ -2396,4 +2617,4 @@ function apply(ctx, config = {}) {
 		};
 	});
 }
-export { Config, apply, applyCapturedUrl, cfCertPath, describeTunnelFailure, ensureNamedTunnelReady, extractLoginUrl, extractTunnelUrl, findOwnedPids, formatMachineLine, incidentOnFailure, incidentOnHealthy, incidentOnRecovery, inject, isTunnelLabel, isValidHostname, logHasRegisteredConnection, maskIp, materializeCli, namedConfigFile, namedTunnelArgs, newIncidentState, parseTunnelList, renderNamedConfig, respawnDelayMs, sanitizeTunnelName, signSession, verifySession };
+export { Config, apply, applyCapturedUrl, binaryMissing, caddyDownloadUrl, cfCertPath, cloudflaredAsset, describeTunnelFailure, ensureNamedTunnelReady, extractLoginUrl, extractTunnelUrl, findOwnedPids, formatMachineLine, incidentOnFailure, incidentOnHealthy, incidentOnRecovery, inject, isTunnelLabel, isValidHostname, logHasRegisteredConnection, maskIp, materializeCli, namedConfigFile, namedTunnelArgs, newIncidentState, parseTunnelList, renderNamedConfig, respawnDelayMs, sanitizeTunnelName, signSession, verifySession };

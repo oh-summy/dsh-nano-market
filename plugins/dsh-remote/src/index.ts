@@ -184,6 +184,138 @@ function findBinary(config: Config, name: "cloudflared" | "caddy"): string {
   return name;
 }
 
+// ---------- 首次配置装齐组件（负责人 2026-12-16 要求：必要的组件/库/包首次配置时一起装好，别人也能装能用） ----------
+// cloudflared / caddy 官方静态二进制直下到插件探测目录（~/.remote-control/bin，findBinary 第一优先），
+// 不依赖 brew、不需要 root；下载二进制安全 + 跟随重定向（GitHub release 会 302）。
+const CF_RELEASE_BASE = "https://github.com/cloudflare/cloudflared/releases/latest/download";
+const DEPS_BIN_DIR = join(homedir(), ".remote-control", "bin");
+const DEPS_SIZE_LIMIT = 300 * 1024 * 1024;
+
+// 平台 → cloudflared 官方资产（darwin 发 tgz 包，linux 发裸二进制；名字以官方 release 页为准）
+export function cloudflaredAsset(platform: string, arch: string): { url: string; extract: "tgz" | "raw" } | null {
+  const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+  if (!a) return null;
+  if (platform === "darwin") return { url: `${CF_RELEASE_BASE}/cloudflared-darwin-${a}.tgz`, extract: "tgz" };
+  if (platform === "linux") return { url: `${CF_RELEASE_BASE}/cloudflared-linux-${a}`, extract: "raw" };
+  return null;
+}
+
+// 平台 → caddy 官方下载 API（返回裸二进制，os/arch 直接参数化）
+export function caddyDownloadUrl(platform: string, arch: string): string | null {
+  const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+  if (!a) return null;
+  if (platform === "darwin" || platform === "linux") return `https://caddyserver.com/api/download?os=${platform}&arch=${a}`;
+  return null;
+}
+
+// 组件缺失判定（与 envcheck 同语义：findBinary 找不到再 which 兜底）
+export function binaryMissing(name: "cloudflared" | "caddy", config: Config): boolean {
+  const p = findBinary(config, name);
+  if (p !== name && existsSync(p)) return false;
+  const w = spawnSync("which", [name], { encoding: "utf8", timeout: 5000 });
+  return !(w.status === 0 && (w.stdout || "").trim());
+}
+
+// 二进制安全下载（Buffer 聚合；直连 agent:false，与通知/自检同一套网络策略）
+function downloadBuffer(urlStr: string, timeoutMs = 300_000, redirects = 0): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) { reject(new Error("重定向过多：" + urlStr.slice(0, 80))); return; }
+    let u: URL;
+    try { u = new URL(urlStr); } catch { reject(new Error("非法下载地址：" + urlStr.slice(0, 80))); return; }
+    const mod = u.protocol === "https:" ? https : http;
+    const req = mod.get({
+      hostname: u.hostname.replace(/^\[|\]$/g, ""),
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: u.pathname + u.search,
+      headers: { "User-Agent": "dsh-remote-deps" },
+      agent: false,
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        downloadBuffer(new URL(res.headers.location, u).toString(), timeoutMs, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (status !== 200) { res.resume(); reject(new Error("下载失败 HTTP " + status + "：" + urlStr.slice(0, 90))); return; }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const timer = setTimeout(() => req.destroy(new Error("下载超时（" + Math.round(timeoutMs / 1000) + "s）")), timeoutMs);
+      res.on("data", (c: Buffer) => {
+        chunks.push(c); size += c.length;
+        if (size > DEPS_SIZE_LIMIT) req.destroy(new Error("下载体积异常（>300MB）"));
+      });
+      res.on("end", () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
+      res.on("error", (e: Error) => { clearTimeout(timer); reject(e); });
+    });
+    req.on("error", (e: Error) => reject(e));
+  });
+}
+
+interface DepsInstallState {
+  running: boolean;
+  targets: string[];
+  startedAt: number;
+  log: string[];
+  error: string;
+}
+let depsInstallState: DepsInstallState = { running: false, targets: [], startedAt: 0, log: [], error: "" };
+
+// 安装单个二进制：下载 → （tgz 解包）→ 0o755 落盘 → --version 自检（失败不留半残产物）
+async function installOneBinary(name: "cloudflared" | "caddy"): Promise<void> {
+  const plat = process.platform;
+  const asset = name === "cloudflared" ? cloudflaredAsset(plat, process.arch) : caddyDownloadUrl(plat, process.arch);
+  if (!asset) throw new Error("不支持的平台：" + plat + "/" + process.arch);
+  const url = typeof asset === "string" ? asset : asset.url;
+  const extract = typeof asset === "string" ? "raw" : asset.extract;
+  depsInstallState.log.push(`[${name}] 下载 ${url.slice(0, 110)} …`);
+  const buf = await downloadBuffer(url);
+  depsInstallState.log.push(`[${name}] 下载完成（${Math.round(buf.length / 1024 / 1024)}MB）`);
+  mkdirSync(DEPS_BIN_DIR, { recursive: true });
+  const dest = join(DEPS_BIN_DIR, name);
+  const tmp = dest + ".download";
+  if (extract === "tgz") {
+    const tgz = tmp + ".tgz";
+    const stage = tmp + ".stage";
+    try {
+      writeFileSync(tgz, buf);
+      mkdirSync(stage, { recursive: true });
+      const r = spawnSync("tar", ["-xzf", tgz, "-C", stage], { encoding: "utf8", timeout: 60_000 });
+      if (r.status !== 0) throw new Error("解压失败（tar）：" + ((r.stderr || r.stdout || "").slice(0, 120)));
+      const extracted = join(stage, name);
+      if (!existsSync(extracted)) throw new Error("压缩包内未找到 " + name);
+      renameSync(extracted, tmp);
+    } finally {
+      try { rmSync(tgz, { force: true }); } catch { /* absent */ }
+      try { rmSync(stage, { recursive: true, force: true }); } catch { /* absent */ }
+    }
+  } else {
+    writeFileSync(tmp, buf);
+  }
+  chmodSync(tmp, 0o755);
+  const v = spawnSync(tmp, ["--version"], { encoding: "utf8", timeout: 15_000 });
+  if (v.status !== 0) {
+    try { rmSync(tmp, { force: true }); } catch { /* absent */ }
+    throw new Error(name + " 安装后自检失败（--version 异常）：" + ((v.stderr || v.stdout || "").slice(0, 120)));
+  }
+  renameSync(tmp, dest); // POSIX rename 原子替换：旧版本进程不受影响，新启动即用新版
+  depsInstallState.log.push(`[${name}] 安装完成：` + String(v.stdout || "").trim().slice(0, 60));
+}
+
+// 后台安装（立即返回，进度经 /rc-api/state 轮询）：brew 不需要、root 不需要，装到插件自有目录
+async function runDepsInstall(ctx: AnyCtx, targets: Array<"cloudflared" | "caddy">): Promise<void> {
+  depsInstallState = { running: true, targets: [...targets], startedAt: Date.now(), log: [], error: "" };
+  void (async () => {
+    try {
+      for (const t of targets) await installOneBinary(t);
+      pushEvent("init", "组件安装完成：" + targets.join("、") + "（用时 " + Math.round((Date.now() - depsInstallState.startedAt) / 1000) + "s）");
+    } catch (e) {
+      depsInstallState.error = (e as Error).message;
+      pushEvent("down", "组件安装失败：" + depsInstallState.error);
+    }
+    depsInstallState.running = false;
+  })();
+}
+
 function hex(bytes: number): string {
   return crypto.randomBytes(bytes).toString("hex");
 }
@@ -1062,6 +1194,13 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             cfCertExists: existsSync(cfCertPath()),
             cfLoginPending: !!(cfLoginChild?.pid && pidAlive(cfLoginChild.pid)),
             cfLoginUrl,
+            // 组件安装进度（首次配置一键装齐）：立即返回 + 轮询查看
+            depsInstall: {
+              running: depsInstallState.running,
+              targets: depsInstallState.targets,
+              error: depsInstallState.error,
+              log: depsInstallState.log.slice(-10),
+            },
             passwordMask: password.slice(0, 4) + "••••••••",
             autoStart: cfg.autoStart === true,
             autoRestart: cfg.autoRestart !== false,
@@ -1267,6 +1406,23 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             fields.notifyChatId ||
             fields.notifyOpenId;
           if (becameReady && (cfg.notifyChannel || "off") !== "off" && currentUrl) void sendNotifyWithRetry(ctx, "enabled", currentUrl);
+          // 隧道模式切换 = 互斥切换（负责人 2026-12-16 硬要求：两种形态永不并存）：
+          // 远程在跑时立刻把旧模式的隧道子进程换成新模式；Caddy 门与 9091 管理面不动。
+          // 旧子进程的 close 由 g.tunnel !== child 代际守卫挡住——不按崩溃处理（不重拉、不通知）。
+          const newMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+          const prevMode = (prevCfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+          if (fields.tunnelMode !== undefined && newMode !== prevMode && gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) {
+            stopping = true; // 旧子进程 close 期间不得当作崩溃
+            killChild(gen.tunnel);
+            gen.tunnel = null;
+            currentUrl = ""; // 旧地址随旧模式作废
+            try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+            // named 预检失败只进横幅/事件（surface:false）——用户此刻就在管理页操作，循环推卡是噪音
+            if (newMode === "named") void spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
+            else spawnCloudflared(ctx, gen);
+            stopping = false; // 新子进程照常受重拉/通知管辖
+            pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：旧模式隧道已停，按新模式重新拉起`);
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -1368,6 +1524,33 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, pending: !loginUrl, loginUrl: loginUrl || null }));
+          return;
+        }
+        if (req.method === "POST" && path === "/rc-api/deps-install") {
+          // 首次配置装齐组件（负责人 2026-12-16 要求）：缺失的 cloudflared/caddy 官方静态二进制
+          // 直下到插件探测目录（无需 brew/root）。安装需数分钟 → 立即返回，进度经 state 轮询。
+          if (depsInstallState.running) { res.writeHead(409, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "组件安装进行中，请等待完成" })); return; }
+          let targets: Array<"cloudflared" | "caddy"> = [];
+          try {
+            const parsed = JSON.parse((await readBody(req)) || "{}") as { targets?: unknown };
+            if (Array.isArray(parsed.targets)) {
+              for (const t of parsed.targets) {
+                const n = String(t);
+                if (n === "cloudflared" || n === "caddy") targets.push(n);
+              }
+            }
+          } catch { /* 无 body 或坏 JSON → 自动探测缺失项 */ }
+          if (targets.length === 0) {
+            for (const n of ["cloudflared", "caddy"] as const) if (binaryMissing(n, cfg)) targets.push(n);
+          }
+          if (targets.length === 0) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, detail: "组件齐备，无需安装" }));
+            return;
+          }
+          void runDepsInstall(ctx, targets);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, detail: "开始安装：" + targets.join("、") + "（数分钟，进度见环境检查）" }));
           return;
         }
       }
@@ -2102,6 +2285,9 @@ function armStabilityTimer(ctx: AnyCtx, g: GenState): void {
 async function startTunnel(ctx: AnyCtx): Promise<void> {
   if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 已在跑（双击防抖）
   stopping = false;
+  // 组件缺失 = 明确报错引导安装（负责人 2026-12-16 要求：首次配置时一起装好），而不是 spawn ENOENT 的天书
+  const missing = (["cloudflared", "caddy"] as const).filter((n) => binaryMissing(n, cfg));
+  if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
   await reapOrphans(ctx);
   // await 期间宿主可能已经关停：这时再 spawn 出来的子进程没人持有句柄 → 永远不会被回收，
   // 还会占着 4080（复审 B-P0-3）

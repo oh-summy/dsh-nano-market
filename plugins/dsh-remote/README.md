@@ -138,10 +138,11 @@ Browser ──HTTPS──▶ Cloudflare edge
 
 行为约定（与临时隧道逐项对齐）：
 
+- **两种模式互斥，永不并存**（负责人 2026-12-16 硬要求）：管理页切换模式的瞬间，在跑的隧道子进程立即按新模式重启——固定模式下临时隧道进程**不存在**，反之亦然；启动前孤儿回收也会把两种自有形状的残留进程都清掉。飞书推送永远只带**当前模式**的地址，不会出现「两张卡两个入口」。
 - 密码门、会话、飞书通知、宿主看门狗、退避重拉、故障事件状态机——**全部复用同一套实现**；固定模式下「地址已变化」永远不触发（地址本来就恒定）。
 - 预检失败（未授权 / 域名未填 / cloudflared 报错）**不是故障事件**：只出现在页面故障横幅与事件日志里，不推飞书、不循环重试——授权是主人主动的一次性动作，循环通知只会变成噪音。
 - 授权卡（「Cloudflare 需要授权」）**只发链接、不发密码**：授权动作本身不需要凭据，少一分暴露。
-- 临时隧道与固定隧道可随时互切（下次启动生效）；快速隧道链路的排障经验（TUN/代理劫持等）对固定隧道同样适用。
+- 临时隧道与固定隧道可随时互切（即时生效）；快速隧道链路的排障经验（TUN/代理劫持等）对固定隧道同样适用。
 
 ## Notification setup
 
@@ -219,7 +220,7 @@ caddy/cloudflared（TERM → 1s → KILL）、清掉 pid/url 文件、自己退�
 
 ## Requirements
 
-- macOS (x86_64 / arm64) or Linux (x86_64 / arm64); `cloudflared` + `caddy` must be installed beforehand — the plugin probes `~/.remote-control/bin/` then `PATH` at startup, and missing binaries are flagged by the management page's environment check.
+- macOS (x86_64 / arm64) or Linux (x86_64 / arm64). **组件不必预装**（v0.7.0 起，负责人 2026-12-16 要求「首次配置时一起装好」）：管理页环境检查发现缺 `cloudflared` / `caddy` 时，点「安装缺失组件」一键从**官方发布**直下到插件自有目录 `~/.remote-control/bin/`（无需 brew、无需 root，装完自动 `--version` 自检）；也可以手动 `brew install caddy cloudflared`，插件按 `~/.remote-control/bin/` → `PATH` 顺序探测。下载失败（网络受限）会明确报错并留事件线索，手动装好后环境检查同样转绿。
 - DSH web profile (engines.dsh: `>=0.2.1-rc.4 || >=0.2.2-0`). Windows is not officially supported — PRs welcome with real test evidence.
 
 ## Security notes
