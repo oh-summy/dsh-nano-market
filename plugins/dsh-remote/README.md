@@ -1,6 +1,11 @@
 # @oh-summy/dsh-remote
 
-Secure remote access to **DeepSeek Harness (DSH)** from anywhere — **Cloudflare quick tunnel → password gate → DSH web profile**, with **Feishu (Lark) notifications** pushed to your phone whenever the entry URL or service state changes.
+Secure remote access to **DeepSeek Harness (DSH)** from anywhere — **Cloudflare tunnel → password gate → DSH web profile**, with **Feishu (Lark) notifications** pushed to your phone whenever the entry URL or service state changes.
+
+两种隧道模式（v0.7.0 起，管理页「隧道模式」切换）：
+
+- **临时隧道（默认）**：免 Cloudflare 账号零配置，地址随重启变化，新地址经飞书自动送达；
+- **固定域名**：你自己域名（需已托管在 Cloudflare）的恒定地址，重启/重拉后链接不变，需一次性 Cloudflare 授权（见下文「固定域名」）。
 
 ## Quick Start
 
@@ -107,19 +112,36 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 ## How it works
 
 ```
-Browser ──HTTPS──▶ Cloudflare edge (Quick Tunnel: https://<random>.trycloudflare.com)
-                        │  outbound-only connection, no inbound ports opened
-                        ▼
-                 cloudflared ──▶ password gate (signed session cookie)
-                        │  http://127.0.0.1:3080
-                        ▼
-                 DSH web profile (loopback only, zero modification)
+Browser ──HTTPS──▶ Cloudflare edge
+                     │  quick: https://<random>.trycloudflare.com（默认，免账号，地址会变）
+                     │  named: https://<你的固定域名>（恒定地址，需一次性授权）
+                     │  outbound-only connection, no inbound ports opened
+                     ▼
+              cloudflared ──▶ password gate (signed session cookie)
+                     │  http://127.0.0.1:3080
+                     ▼
+              DSH web profile (loopback only, zero modification)
 ```
 
 - **No inbound ports** — the machine only makes outbound connections through the tunnel.
 - **Password gate in front of DSH** — login page + signed session cookie (7 days), per-IP lockout after 5 failed attempts. DSH itself stays untouched.
 - **Feishu notifications are a necessity, not a nice-to-have** — Quick Tunnel assigns a new random URL on every start; without a push channel you lose the entry. Every start / URL change / failure / recovery pushes a card message.
 - **Survives DSH upgrades** — the chain only talks HTTP to 127.0.0.1:3080; no DSH internal APIs.
+
+## 固定域名（Cloudflare 命名隧道，v0.7.0 起）
+
+想把入口从「每次重启都换的 trycloudflare 地址」换成恒定地址，在管理页三步完成，**做成通用配置——任何有 Cloudflare 托管域名的人都能用**：
+
+1. **切换模式**：管理页「隧道模式」选「固定域名」，填入接入域名（如 `pc.example.com`，需已托管在你的 Cloudflare 账号），隧道名默认 `dsh-remote`（可改）。
+2. **发起授权**（仅首次）：点「发起授权」，插件拉起 `cloudflared tunnel login` 并**把授权链接推到飞书 + 显示在管理页**——在任意设备的浏览器打开、选择域名所在 zone 授权即可（远端场景主人就在手机上）。授权凭据（`~/.cloudflared/cert.pem`）落地后监视器自动收尾。
+3. **启动**：点「启动远程访问」。插件自动完成剩下的全部：同名隧道不存在就**创建**、把域名 **CNAME 绑定**到隧道（已存在则幂等跳过）、写插件自有 config（`~/.remote-control/run-plugin/cloudflared-named.yml`，**绝不碰** `~/.cloudflared/config.yml`——那里可能挂着你别的隧道）、拉起 `cloudflared tunnel run`。隧道注册成功后，飞书推送「远程访问已开启」卡片：**固定地址 + 访问密码**，形态与临时隧道完全一致。
+
+行为约定（与临时隧道逐项对齐）：
+
+- 密码门、会话、飞书通知、宿主看门狗、退避重拉、故障事件状态机——**全部复用同一套实现**；固定模式下「地址已变化」永远不触发（地址本来就恒定）。
+- 预检失败（未授权 / 域名未填 / cloudflared 报错）**不是故障事件**：只出现在页面故障横幅与事件日志里，不推飞书、不循环重试——授权是主人主动的一次性动作，循环通知只会变成噪音。
+- 授权卡（「Cloudflare 需要授权」）**只发链接、不发密码**：授权动作本身不需要凭据，少一分暴露。
+- 临时隧道与固定隧道可随时互切（下次启动生效）；快速隧道链路的排障经验（TUN/代理劫持等）对固定隧道同样适用。
 
 ## Notification setup
 

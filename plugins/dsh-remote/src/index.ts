@@ -66,6 +66,9 @@ export interface Config {
   autoStart?: boolean;
   cloudflaredPath?: string;
   caddyPath?: string;
+  tunnelMode?: "quick" | "named";
+  tunnelHostname?: string;
+  tunnelName?: string;
   autoRestart?: boolean;
   notifyChannel?: "off" | "group" | "dm";
   notifyAppId?: string;
@@ -95,6 +98,11 @@ export const Config = z.object({
   notifyChatId: z.string().default("").describe("群通知 chat_id（页面「拉取群列表」自动填）"),
   notifyChatName: z.string().default("").describe("群通知显示名（随 chat_id 保存）"),
   autoRestart: z.boolean().default(true).describe("隧道进程意外退出时自动重拉（默认开）"),
+  // 固定域名（Cloudflare 命名隧道）：地址恒定，需要一次 `cloudflared tunnel login` 授权 + 已托管在
+  // Cloudflare 的自有域名。quick 模式零配置零账号的行为完全不变（默认）。
+  tunnelMode: z.enum(["quick", "named"]).default("quick").describe("隧道模式：quick=临时隧道（免账号，地址随重启变化）；named=固定域名（自有域名恒定地址，需 Cloudflare 授权）"),
+  tunnelHostname: z.string().default("").describe("固定隧道的接入域名（如 pc.example.com，需已托管在 Cloudflare；quick 模式留空）"),
+  tunnelName: z.string().default("dsh-remote").describe("Cloudflare 命名隧道的隧道名（named 模式用，同名隧道不存在时自动创建）"),
   sessionDays: z.number().int().min(1).max(30).default(7).describe("远程会话有效天数（1-30，不可永久）"),
   alias: z.string().max(64).default("").describe("机器别名：飞书推送卡片与登录页显示的简称（留空只显示主机名 · IP）"),
 });
@@ -233,6 +241,10 @@ let currentUrl = "";
 let lastAnnouncedUrl = ""; // 已推送过的 URL（跨 spawn 去重，不随 spawn 重置）
 let sessionSecret = ""; // 本插件会话 HMAC 密钥：签发/校验 rc_session 的带过期令牌（审查 #47）
 let toggleBusy = false; // 启停串行化（审查 #48）：并发 toggle 立即 409，不叠 spawn
+// named 模式授权流：`cloudflared tunnel login` 的子进程句柄与已捕获的授权链接。
+// 登录子进程只在「发起授权」时拉起（远端用户拿到链接去任意设备授权），cert.pem 落地后自动收掉。
+let cfLoginChild: ChildProcess | null = null;
+let cfLoginUrl = "";
 // ---------- 会话令牌：HMAC(exp) 签名 + 服务端过期校验（审查 #47） ----------
 // 旧设计：rc_session = 静态 32-hex（服务端永久有效）。新设计：v1.<expB64url>.<hmac>，
 // 服务端校验签名与 exp > now；泄露的令牌在 exp 后自动失效。重置密码轮换 sessionSecret → 旧令牌全部失效。
@@ -346,6 +358,73 @@ export function extractTunnelUrl(logText: string): string {
   return "";
 }
 
+// ---------- 固定域名（Cloudflare 命名隧道）----------
+// quick 模式的全部行为保持不变；named 模式复用同一套密码门/通知/看门狗，
+// 只有「隧道进程怎么拉、地址从哪来」两处不同（评审要求：做成通用配置，别人也能用）。
+
+// cloudflared 的授权凭据（tunnel login 产出）与插件自有 config 的固定路径
+export function cfCertPath(): string {
+  return join(homedir(), ".cloudflared", "cert.pem");
+}
+export function namedConfigFile(): string {
+  return join(RUN_DIR, "cloudflared-named.yml");
+}
+
+// 接入域名（named 模式）：合法 DNS 主机名，至少两个 label，拒绝路径/端口/协议前缀
+export function isValidHostname(input: string): boolean {
+  const s = String(input || "").trim().toLowerCase();
+  if (!s || s.length > 253) return false;
+  const labels = s.split(".");
+  if (labels.length < 2) return false;
+  return labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+}
+
+// 隧道名（named 模式）：只留 cloudflared 允许的字符，防注入进 spawn argv / config 文件
+export function sanitizeTunnelName(input: string): string {
+  return String(input || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+}
+
+// `cloudflared tunnel list --output json` 的 stdout → [{id,name}]；
+// 版本升级提示等 WRN 走 stderr，stdout 应为纯 JSON——但绝不因坏输出抛错（配置失败不许打断主链路）
+export function parseTunnelList(stdout: string): Array<{ id: string; name: string }> {
+  try {
+    const j = JSON.parse(String(stdout || "[]"));
+    if (!Array.isArray(j)) return [];
+    return j
+      .filter((x: any) => x && typeof x.id === "string" && typeof x.name === "string")
+      .map((x: any) => ({ id: x.id, name: x.name }));
+  } catch {
+    return [];
+  }
+}
+
+// `cloudflared tunnel login` 的 stdout → 授权链接（远端用户要在任意设备的浏览器打开它）
+export function extractLoginUrl(logText: string): string {
+  const m = /https:\/\/dash\.cloudflare\.com\/argotunnel\?[^\s"']+/i.exec(String(logText || ""));
+  return m ? m[0] : "";
+}
+
+// named 模式的「地址已就绪」判据：日志出现 Registered tunnel connection（quick 模式看 trycloudflare 域名）
+export function logHasRegisteredConnection(logText: string): boolean {
+  return /Registered tunnel connection/i.test(String(logText || ""));
+}
+
+// 插件自有 config 文件内容：绝不写 ~/.cloudflared/config.yml（那是用户手动配隧道的地盘，可能挂着别的隧道）
+export function renderNamedConfig(tunnelId: string, credentialsFile: string, tunnelHostname: string): string {
+  return `tunnel: ${tunnelId}
+credentials-file: ${credentialsFile}
+ingress:
+  - hostname: ${tunnelHostname}
+    service: http://127.0.0.1:${GATE_PORT}
+  - service: http_status:404
+`;
+}
+
+// named 模式的 spawn argv：与 quick 同样的 no-autoupdate/http2 语义；argv 形状同时是孤儿识别的依据
+export function namedTunnelArgs(configPath: string, tunnelName: string): string[] {
+  return ["tunnel", "--config", configPath, "--no-autoupdate", "--protocol", "http2", "run", tunnelName];
+}
+
 // 失败原因翻译（可诊断）：cloudflared 的报错行 → 一句人话 + 原始尾巴。
 // 尾巴保留是有意的：fake-ip（198.18.0.x）这类代理劫持线索就在里面。
 // 绝不抛异常：诊断代码一旦抛错就会打断「重拉 + 通知」这条主链路（事故复审 P0-1）。
@@ -436,6 +515,8 @@ export function incidentOnHealthy(s: IncidentState, now: number, closeMs = INCID
 export interface OwnedPidOptions {
   caddyConfigPath: string; // 本插件 Caddyfile 的绝对路径（精确相等）
   tunnelEntry: string; // 本插件的 tunnel 目标（精确相等）
+  tunnelConfigPath?: string; // named 模式：插件自有 config 的绝对路径（精确相等）
+  tunnelName?: string; // named 模式：隧道名（精确相等）
 }
 
 export function findOwnedPids(psOutput: string, opts: OwnedPidOptions): number[] {
@@ -454,9 +535,15 @@ export function findOwnedPids(psOutput: string, opts: OwnedPidOptions): number[]
       continue;
     }
     if (bin === "cloudflared") {
-      // 只认我们自己 spawn 的**完整形状**：tunnel --url <入口> --no-autoupdate --protocol http2
-      // （只是「包含 --url 相同」会把用户自己手起的同款 quick tunnel 也杀掉——复审 B-P2-11）
       const args = argv.slice(1);
+      // 只认我们自己 spawn 的**完整形状**，绝不用子串匹配（复审 B-P2-11）：
+      //   quick：tunnel --url <入口> --no-autoupdate --protocol http2
+      //   named：tunnel --config <插件自有 config> --no-autoupdate --protocol http2 run <隧道名>
+      // （用户自己手起的同款 tunnel login / run 进程不会被误杀）
+      if (opts.tunnelConfigPath && opts.tunnelName) {
+        const expectNamed = namedTunnelArgs(opts.tunnelConfigPath, opts.tunnelName);
+        if (args.length === expectNamed.length && args.every((a, i) => a === expectNamed[i])) { found.push(pid); continue; }
+      }
       const expect = ["tunnel", "--url", opts.tunnelEntry, "--no-autoupdate", "--protocol", "http2"];
       if (args.length !== expect.length) continue;
       if (!args.every((a, i) => a === expect[i])) continue;
@@ -672,6 +759,8 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?
     started: ["远程访问已开启", "green"], changed: ["访问地址已变化", "blue"],
     down: ["远程访问已断开", "red"], recovered: ["远程访问已恢复", "green"], test: ["测试通知", "grey"],
     enabled: ["通知已开启", "green"], password: ["访问密码已重置", "orange"],
+    // 固定隧道的授权卡：只发链接、不发密码——授权动作本身不需要凭据，少一分暴露
+    cflogin: ["Cloudflare 需要授权", "orange"],
     // 宿主级事件（与 remote 自身故障区分：内容/格式/颜色都不同）：
     dshStarted: ["DSH 已启动 · 远程访问已开启", "blue"],
     dshStopped: ["DSH 本体已停止 · 远程访问已关闭", "grey"],
@@ -712,6 +801,15 @@ async function sendNotify(ctx: AnyCtx, event: string, url: string | null, extra?
       "DSH 本体已停止，远程访问随之关闭，隧道链接已失效。",
       "无需操作：下次 DSH 启动后，远程访问将自动开启并推送新链接。",
     ];
+  } else if (event === "cflogin") {
+    // 授权卡（固定隧道）：链接可从任意设备打开（尤其远端场景——主人此刻就在手机上）。
+    // 只发链接不发密码；密码门还没授权成功，发了也进不去。
+    lines = [
+      "固定隧道需要 Cloudflare 授权：在**任意设备**打开下面的链接，选择域名所在 zone 并授权。",
+      url || "",
+      "---",
+      "授权完成后回到管理页点「启动远程访问」，地址和密码会随后送达。",
+    ].filter(Boolean);
   } else {
     lines = url ? ["**访问地址**", url, "---", "**访问密码**", tier] : ["（隧道未运行，暂无访问地址）", "**访问密码**", tier];
   }
@@ -958,6 +1056,12 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           res.end(JSON.stringify({
             running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
             url: currentUrl,
+            // 固定隧道（named）状态面：模式/域名/授权凭据/授权流程进行中
+            tunnelMode: (cfg.tunnelMode || "quick") === "named" ? "named" : "quick",
+            tunnelHostname: cfg.tunnelHostname || "",
+            cfCertExists: existsSync(cfCertPath()),
+            cfLoginPending: !!(cfLoginChild?.pid && pidAlive(cfLoginChild.pid)),
+            cfLoginUrl,
             passwordMask: password.slice(0, 4) + "••••••••",
             autoStart: cfg.autoStart === true,
             autoRestart: cfg.autoRestart !== false,
@@ -1128,6 +1232,21 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           if (json.notifyChatName !== undefined) fields.notifyChatName = String(json.notifyChatName);
           if (json.autoRestart !== undefined) fields.autoRestart = !!json.autoRestart;
           if (json.autoStart !== undefined) fields.autoStart = !!json.autoStart;
+          if (json.tunnelMode !== undefined) {
+            const m = String(json.tunnelMode);
+            if (!["quick", "named"].includes(m)) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "隧道模式取值非法" })); return; }
+            fields.tunnelMode = m;
+          }
+          if (json.tunnelHostname !== undefined) {
+            const h = String(json.tunnelHostname).trim().toLowerCase();
+            if (h && !isValidHostname(h)) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "域名格式非法（应为如 pc.example.com 的 DNS 主机名）" })); return; }
+            fields.tunnelHostname = h;
+          }
+          if (json.tunnelName !== undefined) {
+            const n = sanitizeTunnelName(String(json.tunnelName).trim());
+            if (String(json.tunnelName).trim() && !n) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "隧道名只能含字母/数字/-/_" })); return; }
+            fields.tunnelName = n || "dsh-remote";
+          }
           if (json.alias !== undefined) {
             const rawAlias = typeof json.alias === "string" ? json.alias : "";
             fields.alias = Array.from(rawAlias.replace(/[\u0000-\u001f\u007f]/g, "").trim()).slice(0, 64).join("");
@@ -1169,7 +1288,9 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             out[name] = { found, path: p, version };
           }
           out.dshSecret = !!dshSessionSecret;
-          out.cfAccount = true; // quick tunnel 免账号：无需任何 Cloudflare 配置（固定域名才需要账号，暂不支持）
+          // quick 免账号；named 需要授权凭据（cert.pem，cloudflared tunnel login 产出）
+          out.cfCert = existsSync(cfCertPath());
+          out.tunnelMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
           // 隧道链路自检：运行中时从公网侧把当前链接拉一遍，登录页可达 = 全链路通
           if (currentUrl) {
             try {
@@ -1188,6 +1309,65 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           const r = await sendNotify(ctx, "test", currentUrl || null);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(r && r.ok ? { ok: true, detail: "测试消息已发送，请看飞书" } : { ok: false, error: r && r.error }));
+          return;
+        }
+        if (req.method === "POST" && path === "/rc-api/cf-login") {
+          // 固定隧道的授权入口：拉起 `cloudflared tunnel login`，捕获授权链接返回。
+          // 链接在**任意设备**打开都行（远端场景：主人此刻就在手机上），cert.pem 落地后监视器自动收尾。
+          if (existsSync(cfCertPath())) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, alreadyAuthorized: true }));
+            return;
+          }
+          if (cfLoginChild?.pid && pidAlive(cfLoginChild.pid)) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, pending: true, loginUrl: cfLoginUrl || null }));
+            return;
+          }
+          const bin = findBinary(cfg, "cloudflared");
+          const loginLog = join(RUN_DIR, "cloudflared-login.log");
+          try { writeFileSync(loginLog, ""); } catch { /* 清空失败则落追加 */ }
+          let lout = -1;
+          try { lout = openSync(loginLog, "a"); } catch { lout = -1; }
+          cfLoginUrl = "";
+          cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: ["ignore", lout >= 0 ? lout : "ignore", lout >= 0 ? lout : "ignore"] });
+          try { writeFileSync(join(RUN_DIR, "cf-login.pid"), String(cfLoginChild.pid)); } catch { /* 兜底能力丢失 */ }
+          say(ctx, "info", `[dsh-remote] cloudflared tunnel login spawning (pid ${cfLoginChild.pid})`);
+          const child = cfLoginChild;
+          child.on("close", () => { if (lout >= 0) { try { closeSync(lout); } catch { /* closed */ } lout = -1; } });
+          // 长驻等待授权（人在浏览器里操作）：unref 不吊住宿主事件循环
+          child.unref?.();
+          // 授权完成监视器：cert.pem 落地 → 收掉 login 进程 + 事件留痕。
+          // 2s 轮询只在「发起授权后」存在，授权完成即清——不是常驻定时器
+          const certWatch = setInterval(() => {
+            if (!child.pid || !pidAlive(child.pid)) {
+              clearInterval(certWatch);
+              if (cfLoginChild === child) cfLoginChild = null;
+              try { rmSync(join(RUN_DIR, "cf-login.pid"), { force: true }); } catch { /* absent */ }
+              return; // login 进程退出但没拿到 cert：等主人下次发起（事件里已有线索）
+            }
+            if (!existsSync(cfCertPath())) return;
+            clearInterval(certWatch);
+            if (cfLoginChild === child) { killChild(child); cfLoginChild = null; }
+            try { rmSync(join(RUN_DIR, "cf-login.pid"), { force: true }); } catch { /* absent */ }
+            pushEvent("init", "Cloudflare 授权完成（cert.pem 已写入），可以启动固定隧道");
+            say(ctx, "info", "[dsh-remote] cloudflared cert obtained — fixed tunnel can start now");
+          }, 2_000);
+          // 最多等 8s 抓链接（cloudflared 通常 1-2s 内打印）；没抓到返回 pending，页面从 state 轮询拿
+          let loginUrl = "";
+          for (let i = 0; i < 8 && child.pid && pidAlive(child.pid); i++) {
+            await new Promise((r) => setTimeout(r, 1000));
+            loginUrl = extractLoginUrl(existsSync(loginLog) ? readFileSync(loginLog, "utf8") : "");
+            if (loginUrl) break;
+          }
+          cfLoginUrl = loginUrl;
+          if (loginUrl) {
+            pushEvent("init", "Cloudflare 授权已发起（链接已捕获，等待浏览器侧完成）");
+            // 授权卡推飞书（只发链接，不发密码）：远端管理页弹窗可能被拦，留一条自救通道
+            void sendNotifyWithRetry(ctx, "cflogin", loginUrl);
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, pending: !loginUrl, loginUrl: loginUrl || null }));
           return;
         }
       }
@@ -1428,6 +1608,9 @@ function saveSettings(): boolean {
     enabled: cfg.enabled === true,
     autoStart: cfg.autoStart === true,
     autoRestart: cfg.autoRestart !== false,
+    tunnelMode: (cfg.tunnelMode || "quick") === "named" ? "named" : "quick",
+    tunnelHostname: cfg.tunnelHostname || "",
+    tunnelName: sanitizeTunnelName(cfg.tunnelName || "") || "dsh-remote",
     notifyChannel: cfg.notifyChannel || "off",
     notifyAppId: cfg.notifyAppId || "",
     notifyOpenId: cfg.notifyOpenId || "",
@@ -1461,7 +1644,12 @@ async function reapOrphans(ctx: AnyCtx): Promise<void> {
   // 启动直接失败（「插件没生效」）。
   // 形状匹配（不是子串匹配）：子串匹配会连用户的 curl/grep 一起杀掉（复审 P0-2）。
   const psOut = spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" }).stdout || "";
-  const owned = findOwnedPids(psOut, { caddyConfigPath: join(RUN_DIR, "Caddyfile"), tunnelEntry: TUNNEL_ENTRY });
+  const owned = findOwnedPids(psOut, {
+    caddyConfigPath: join(RUN_DIR, "Caddyfile"),
+    tunnelEntry: TUNNEL_ENTRY,
+    tunnelConfigPath: namedConfigFile(),
+    tunnelName: sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote",
+  });
   for (const pid of owned) {
     if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // 自己刚起的那个
     try { process.kill(pid, "SIGTERM"); say(ctx, "info", `[dsh-remote] reaped orphan by argv (pid ${pid})`); } catch { /* gone */ }
@@ -1516,6 +1704,14 @@ function killWatchdog(g: GenState): void {
   }
   try { rmSync(join(RUN_DIR, "watchdog.pid"), { force: true }); } catch { /* absent */ }
   g.watchdog = null;
+}
+
+// cf-login 子进程收尾：停止/关停/条目重载都不得留下等授权的孤儿
+function killCfLogin(): void {
+  if (cfLoginChild?.pid) { try { killChild(cfLoginChild); } catch { /* gone */ } }
+  cfLoginChild = null;
+  cfLoginUrl = "";
+  try { rmSync(join(RUN_DIR, "cf-login.pid"), { force: true }); } catch { /* absent */ }
 }
 
 function spawnCaddy(ctx: AnyCtx, g: GenState): void {
@@ -1667,6 +1863,163 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
   });
 }
 
+// ---------- 固定域名隧道（named 模式） ----------
+// 与 quick 模式共用：Caddy 密码门、pid/url 文件约定、宿主看门狗、退避重拉、
+// 故障事件状态机、通知卡片形态（地址 + 密码）。只有两处不同：
+//   ① 拉起前有一段预检（授权凭据 → 隧道存在 → DNS 路由 → 插件自有 config）；
+//   ② 地址不需要从日志里抓——固定域名，等日志出现 Registered tunnel connection 即宣告。
+// 预检失败（未授权/域名未配置/cloudflared 报错）不是「进程崩溃」：只在页面与事件里呈现，
+// 不进 incident、不推飞书——授权是主人主动的一次性动作，循环通知只会变成噪音。
+
+interface NamedPreflight {
+  tunnelId: string;
+  configFile: string;
+}
+
+// 预检（同步 spawnSync 链，全部带超时）：任何一步失败都带一句人话向上抛
+export function ensureNamedTunnelReady(cfgNow: Config, bin: string): NamedPreflight {
+  const tunnelName = sanitizeTunnelName(cfgNow.tunnelName || "dsh-remote") || "dsh-remote";
+  if (!isValidHostname(cfgNow.tunnelHostname || "")) {
+    throw new Error("固定隧道未配置域名：先在管理页填写接入域名（如 pc.example.com）");
+  }
+  if (!existsSync(cfCertPath())) {
+    throw new Error("Cloudflare 未授权：先在管理页「发起授权」（cloudflared tunnel login），授权完成后启动");
+  }
+  const list = spawnSync(bin, ["tunnel", "list", "--output", "json"], { encoding: "utf8", timeout: 20_000 });
+  if (list.status !== 0 || !(list.stdout || "").trim()) {
+    throw new Error("cloudflared tunnel list 失败：" + ((list.stderr || list.stdout || "无输出").trim().slice(0, 160)));
+  }
+  let entry = parseTunnelList(list.stdout).find((t) => t.name === tunnelName);
+  if (!entry) {
+    // 同名隧道不存在 → 自动创建（通用配置：别人装好插件填域名即可，不必预建隧道）
+    const created = spawnSync(bin, ["tunnel", "create", tunnelName], { encoding: "utf8", timeout: 30_000 });
+    if (created.status !== 0) {
+      throw new Error("创建 Cloudflare 隧道失败：" + ((created.stderr || created.stdout || "无输出").trim().slice(0, 160)));
+    }
+    const again = spawnSync(bin, ["tunnel", "list", "--output", "json"], { encoding: "utf8", timeout: 20_000 });
+    entry = parseTunnelList(again.stdout || "").find((t) => t.name === tunnelName);
+    if (!entry) throw new Error("隧道已创建但列表中未找到：" + tunnelName);
+    pushEvent("init", "Cloudflare 隧道已创建：" + tunnelName);
+  }
+  // DNS 路由（幂等）：CNAME 已存在不算错——重复启动 / 之前配过的正常路径
+  const routed = spawnSync(bin, ["tunnel", "route", "dns", tunnelName, String(cfgNow.tunnelHostname).toLowerCase()], { encoding: "utf8", timeout: 30_000 });
+  if (routed.status !== 0 && !/already exists/i.test((routed.stderr || "") + (routed.stdout || ""))) {
+    throw new Error("绑定 DNS（route dns）失败：" + ((routed.stderr || routed.stdout || "无输出").trim().slice(0, 160)));
+  }
+  // 插件自有 config：绝不写 ~/.cloudflared/config.yml（可能挂着用户别的隧道）；原子写防半截文件
+  const configFile = namedConfigFile();
+  const body = renderNamedConfig(entry.id, join(homedir(), ".cloudflared", entry.id + ".json"), String(cfgNow.tunnelHostname).toLowerCase());
+  try {
+    const tmp = configFile + ".tmp";
+    writeFileSync(tmp, body);
+    renameSync(tmp, configFile);
+  } catch {
+    writeFileSync(configFile, body); // 兜底直写（与 Caddyfile 同策略）
+  }
+  return { tunnelId: entry.id, configFile };
+}
+
+async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean; throwOnError?: boolean; surface?: boolean } = {}): Promise<void> {
+  const alive = () => fiberAlive?.() ?? false;
+  let bootAnnounce = opts.boot === true;
+  const tunnelName = sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote";
+  const fixedUrl = "https://" + String(cfg.tunnelHostname || "").trim().toLowerCase();
+  if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+  const logFile = join(RUN_DIR, "cloudflared.log");
+  let out = -1;
+
+  // 预检失败：页面呈现（lastFailReason → 故障横幅）+ 事件留痕；不进 incident、不推飞书、不循环重试
+  let args: string[];
+  try {
+    const pre = ensureNamedTunnelReady(cfg, findBinary(cfg, "cloudflared"));
+    args = namedTunnelArgs(pre.configFile, tunnelName);
+  } catch (e) {
+    const reason = (e as Error).message;
+    lastFailReason = reason;
+    pushEvent("down", "固定隧道未能启动：" + reason);
+    say(ctx, "warn", "[dsh-remote] named tunnel preflight failed: " + reason);
+    if (opts.throwOnError) throw e;
+    if (opts.surface !== false) openIncident(ctx, reason, failStreak, "隧道", "no-url");
+    return;
+  }
+
+  try { writeFileSync(logFile, ""); } catch { /* fresh log 失败不阻断启动 */ }
+  try { out = openSync(logFile, "a"); } catch { out = -1; }
+  // 上一轮的地址随进程一起失效了：先删掉，别让页面/CLI 继续显示死链（语义与 quick 一致）
+  try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+  g.tunnel = spawn(findBinary(cfg, "cloudflared"), args,
+    { stdio: ["ignore", out >= 0 ? out : "ignore", out >= 0 ? out : "ignore"] });
+  try { writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid)); } catch { /* 写失败只丢兜底能力 */ }
+  say(ctx, "info", `[dsh-remote] cloudflared (named) spawning (pid ${g.tunnel.pid}, tunnel ${tunnelName})`);
+
+  const startedAt = Date.now();
+  cloudflaredStartedAt = startedAt;
+  let announced = "";
+  let urlTimeoutFired = false;
+  currentUrl = "";
+  urlTimer = setInterval(() => {
+    if (!child.pid || !pidAlive(child.pid)) return;
+    const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+    // 地址是固定的，判据换成「隧道已注册」：注册成功才对外宣告（半注册状态不发死链）
+    if (logHasRegisteredConnection(text)) {
+      const captured = applyCapturedUrl(fixedUrl, lastAnnouncedUrl);
+      if (announced) bootAnnounce = false;
+      announced = captured.currentUrl;
+      currentUrl = captured.currentUrl;
+      writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+      lastFailReason = "";
+      if (incident.open) {
+        if (!stabilityTimer) armStabilityTimer(ctx, g);
+      } else if (captured.announce) {
+        lastAnnouncedUrl = captured.currentUrl;
+        const event = bootAnnounce && !captured.changed ? "dshStarted" : (captured.changed ? "changed" : "started");
+        say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
+        pushEvent(event, captured.currentUrl);
+        void sendNotifyWithRetry(ctx, event, captured.currentUrl);
+      }
+    } else if (!announced && !urlTimeoutFired && Date.now() - startedAt > URL_TIMEOUT_MS) {
+      urlTimeoutFired = true;
+      const reason = describeTunnelFailure(text) || "45s 内隧道未完成注册（凭据无效 / 网络不通 / config 有误）";
+      lastFailReason = reason;
+      say(ctx, "warn", `[dsh-remote] named tunnel not registered within 45s — see ${logFile}`);
+      pushEvent("down", "45s 内未完成隧道注册：" + reason);
+      openIncident(ctx, reason, failStreak, "隧道", "no-url");
+    }
+  }, URL_POLL_MS);
+
+  g.tunnel.on("error", (e) => { pushEvent("down", "cloudflared 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message); });
+  const child = g.tunnel;
+  child.on("close", () => {
+    if (out >= 0) { try { closeSync(out); } catch { /* closed */ } out = -1; }
+    try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
+    if (stopping) return;
+    if (!alive()) return;
+    if (g.tunnel !== child) return;
+    if (g.dead) return;
+    currentUrl = "";
+    try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+    failStreak += 1;
+    if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
+    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    lastFailReason = reason;
+    if (cfg.autoRestart === false) {
+      if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
+      say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
+      openIncident(ctx, reason, failStreak, "隧道");
+      return;
+    }
+    const delay = respawnDelayMs(failStreak - 1);
+    pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
+    openIncident(ctx, reason, failStreak, "隧道");
+    const t = setTimeout(() => {
+      timers.delete(t);
+      if (alive() && cfg.autoRestart !== false && !g.dead) void spawnNamedCloudflared(ctx, g).catch(() => {});
+    }, delay);
+    timers.add(t);
+  });
+}
+
 // ---------- 故障事件（incident）----------
 // 一次事件 = 从第一次失败到连续健康 INCIDENT_CLOSE_MS。
 // 事件内「已断开」「已恢复」各只推一条 → 抖动风暴下最多两条消息（复审 P0-3）。
@@ -1754,11 +2107,18 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
   // 还会占着 4080（复审 B-P0-3）
   if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
   spawnCaddy(ctx, gen);
-  spawnCloudflared(ctx, gen);
-  spawnHostWatchdog(ctx, gen);
+  spawnHostWatchdog(ctx, gen); // 宿主崩溃时收掉隧道/密码门（先于隧道拉起：pid 文件是它运行时才读的）
+  // 模式分发：quick = 原样；named = 先预检（授权/域名/建隧道/DNS/config）再拉起，
+  // 预检失败向上抛——toggle 的 500 会把人话错误带回管理页
+  if ((cfg.tunnelMode || "quick") === "named") {
+    await spawnNamedCloudflared(ctx, gen, { throwOnError: true });
+  } else {
+    spawnCloudflared(ctx, gen);
+  }
 }
 
 function stopTunnel(ctx: AnyCtx): void {
+  killCfLogin(); // 等授权的 login 进程也一并收掉（隧道没在跑时点停止同样成立）
   if (!gen.tunnel && !gen.caddy) { currentUrl = ""; return; }
   stopping = true;
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
@@ -1924,8 +2284,14 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       if (!isAlive()) return;
       stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
       spawnCaddy(ctx, myGen);
-      spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
       spawnHostWatchdog(ctx, myGen); // 宿主崩溃时由看门狗收掉隧道/密码门（不占进程）
+      // 模式分发（与 startTunnel 同构）：named 预检失败只留事件与页面横幅——
+      // 授权是主人的一次性主动动作，开机循环推飞书只会变成噪音
+      if ((cfg.tunnelMode || "quick") === "named") {
+        await spawnNamedCloudflared(ctx, myGen, { boot: true, surface: false });
+      } else {
+        spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
+      }
       cfg = { ...cfg, enabled: true } as Config; // autoStart 拉起后同步状态（审查 #48：cfg 与实际一致）
       saveSettings();
     };
@@ -1953,6 +2319,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       timers.clear();
       // SIGTERM → SIGKILL 兜底：宿主退出后不留占端口的孤儿（事故 2026-11-28）
       killWatchdog(myGen); // 优雅退出不需要看门狗了（它只服务「宿主暴毙」场景）
+      killCfLogin(); // 等授权的 login 进程不留孤儿
       killChild(myGen.caddy);
       killChild(myGen.tunnel);
       try { myGen.server?.close(); } catch { /* closed */ }
