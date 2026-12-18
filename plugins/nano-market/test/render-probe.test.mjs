@@ -75,8 +75,14 @@ function makeCtx() {
     effect: () => {},
     locale: { bind: () => (k) => k, register: () => {} },
     remote: {
-      pluginManager: { listBundles: async () => {
+      // 宿主签名严格模拟（listBundlesCompat 的行为级验证）：
+      // "ok"          = DSH 0.3.0-rc.3+（声明 1 参 options，0 参调用被 gateway 拒绝）
+      // "legacy-host" = DSH 0.2.x（声明 0 参，多传 1 个实参被拒绝）
+      // "fail"        = 真实读取失败
+      pluginManager: { listBundles: async function () {
         if (listBundlesMode === "fail") throw new Error("listBundlesboom");
+        if (listBundlesMode === "legacy-host" && arguments.length !== 0) throw new Error("client api: pluginManager/listBundles expected 0 argument(s), got 1");
+        if (listBundlesMode !== "legacy-host" && arguments.length === 0) throw new Error("client api: pluginManager/listBundles expected 1 argument(s), got 0");
         return { ok: true, value: [
           { name: "@oh-summy/dsh-remote", installed: true, enabled: true, version: "0.3.0" },
           { name: "@oh-summy/connect-lark", installed: true, enabled: true, version: "0.3.0" },
@@ -171,6 +177,21 @@ test("渲染探针：实时数据到达后开关解锁、可更新行出现可�
   for (const b of updates) assert.equal(b.disabled, false, "marketFresh 后更新按钮解锁");
   assert.equal(lark.buttons.filter((b) => b.label === "update").length, 0, "已最新行不得有更新按钮");
   assert.equal(self.buttons.filter((b) => b.label === "update").length, 0, "未装入行不得有更新按钮");
+});
+
+test("渲染探针：0.2.x 旧宿主（0 参签名）经回退路径也能读到清单并解锁开关", async () => {
+  listBundlesMode = "legacy-host";
+  const tree1 = render();
+  collect(tree1);
+  for (const fn of runtime.effects) await fn();
+  await ticks();
+  runtime.effects.length = 0;
+  const tree2 = render();
+  const acc = collect(tree2);
+  const remote = acc.rows["@oh-summy/dsh-remote"];
+  assert.ok(remote, "旧宿主回退成功后插件行正常渲染");
+  for (const sw of remote.switches) assert.equal(sw.disabled, false, "旧宿主回退成功后开关解锁");
+  listBundlesMode = "ok";
 });
 
 test("渲染探针：清单读取失败 → 开关重新禁用（不按陈旧状态操作）", async () => {
