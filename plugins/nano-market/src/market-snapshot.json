@@ -7,22 +7,22 @@
         "zh": "dsh-remote 远程访问"
       },
       "description": {
-        "en": "Remote access to your local DSH via a Cloudflare quick tunnel with a password gate and Feishu notifications (group or DM).",
-        "zh": "通过 Cloudflare 临时隧道 + 密码门远程访问本机 DSH；链接变化自动推送到飞书（群聊/私聊），内置权限体检与环境自检。"
+        "en": "Secure remote access to local DSH via a Cloudflare quick tunnel or a fixed-domain named tunnel, behind a password gate; URL and state changes are pushed to Feishu (group/DM), with permission checks, env self-checks, and one-click component install.",
+        "zh": "通过 Cloudflare 临时隧道或固定域名隧道 + 密码门远程访问本机 DSH；地址与状态变化自动推送到飞书（群聊/私聊），内置权限体检、环境自检与缺失组件一键安装。"
       },
       "icon": "https://oh-summy.github.io/dsh-nano-market/icons/dsh-remote.svg",
       "versions": [
         {
-          "version": "0.6.0",
+          "version": "0.7.0",
           "engines": {
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#959a05e6ba0870f9415d4afdce776df224c68ea8"
+            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#164c87c741a533b7522624b7471b54d6cf0fb721"
           }
         }
       ],
-      "defaultVersion": "0.6.0"
+      "defaultVersion": "0.7.0"
     },
     {
       "name": "@oh-summy/nano-market",
@@ -37,16 +37,16 @@
       "icon": "https://oh-summy.github.io/dsh-nano-market/icons/nano-market.svg",
       "versions": [
         {
-          "version": "0.2.0",
+          "version": "0.2.1",
           "engines": {
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#2cb06f1cb440544585e9bee82ddb65b19f8c7eac"
+            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#5e1a2147d55aadad341a3d592d60f3d699f3df05"
           }
         }
       ],
-      "defaultVersion": "0.2.0"
+      "defaultVersion": "0.2.1"
     },
     {
       "name": "@oh-summy/connect-lark",
