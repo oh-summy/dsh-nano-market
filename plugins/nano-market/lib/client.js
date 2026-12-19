@@ -392,6 +392,19 @@ function writeBundlesCache(bundles) { writeCacheField(BUNDLES_CACHE_KEY, { bundl
 function clearEntriesCache() { clearCacheField(ENTRIES_CACHE_KEY); }
 // parseEntriesCache/parseBundlesCache/switchLockedOut 在 market-logic.js（构建时并入），测试直接覆盖纯函数。
 
+// pluginManager/listBundles 的签名跨宿主版本兼容（2026-12-18 负责人：要兼容 DSH 升级最新版）：
+// DSH 0.3.0-rc.3 起 gateway 客户端按声明参数个数硬校验——该方法声明 1 个可选参数 options，
+// 必须传 1 个实参（值可为 {}）；0.2.x 时代声明 0 参，多传会报 expected 0 argument(s), got 1。
+// 策略：先按新宿主传 {}，命中「参数个数」校验错误再回退旧式无参调用；其他错误原样抛出。
+async function listBundlesCompat(remote) {
+  try {
+    return await remote.pluginManager.listBundles({});
+  } catch (error) {
+    if (!/argument\(s\)/.test(String((error && error.message) || error))) throw error;
+    return await remote.pluginManager.listBundles();
+  }
+}
+
 function NanoMarketTab(props) {
   const t = props.t;
   const ctx = props.ctx;
@@ -429,7 +442,7 @@ function NanoMarketTab(props) {
     const gen = ++bundlesGen.current;
     setBundlesFresh(false); // 每轮开始先清：等待/失败期间不按旧状态操作（审查三轮 P1-1）
     try {
-      const answer = await ctx.remote.pluginManager.listBundles();
+      const answer = await listBundlesCompat(ctx.remote); // 签名兼容：新旧宿主都能读到清单
       if (gen !== bundlesGen.current || !mountedRef.current) return; // 过期响应/已卸载：不覆盖新状态
       if (!answer || answer.ok === false) throw new Error(answer?.error?.message || "listBundles failed");
       const byName = {};

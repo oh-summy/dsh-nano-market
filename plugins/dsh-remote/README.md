@@ -1,6 +1,11 @@
 # @oh-summy/dsh-remote
 
-Secure remote access to **DeepSeek Harness (DSH)** from anywhere — **Cloudflare quick tunnel → password gate → DSH web profile**, with **Feishu (Lark) notifications** pushed to your phone whenever the entry URL or service state changes.
+Secure remote access to **DeepSeek Harness (DSH)** from anywhere — **Cloudflare tunnel → password gate → DSH web profile**, with **Feishu (Lark) notifications** pushed to your phone whenever the entry URL or service state changes.
+
+两种隧道模式（v0.7.0 起，管理页「隧道模式」切换）：
+
+- **临时隧道（默认）**：免 Cloudflare 账号零配置，地址随重启变化，新地址经飞书自动送达；
+- **固定域名**：你自己域名（需已托管在 Cloudflare）的恒定地址，重启/重拉后链接不变，需一次性 Cloudflare 授权（见下文「固定域名」）。
 
 ## Quick Start
 
@@ -63,6 +68,19 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 
 > v0.3.0 起，管理页从 Plugins 页的独立页签迁到插件详情页；页签由 @oh-summy/nano-market 提供的「Nano Market」市场页承担。
 
+## 部署清单：新电脑 / 服务器（v0.7.0 实测路径）
+
+前提：一台机器 = 一个 DSH web profile + 一个 Cloudflare 托管域名下的子域名 + 一个**独占的隧道名**（同一 Cloudflare 账号下多台机器不得共用隧道名，如本机 `dsh-pc`、服务器 `sami`；域名可以同属一个 zone）。
+
+1. **装插件**：Discover 加源（`https://oh-summy.github.io/dsh-nano-market/index.json`）→ 安装 dsh-remote；或 `dsh plugin --profile web add …`。安装即装齐 `lib/` 与 `bin/`，无需本地构建。
+2. **首次配置**：Plugins → dsh-remote → 配置 → 管理面。环境缺 `cloudflared`/`caddy` 时会出现「安装缺失组件」按钮（官方发布直下 + `--version` 自检，无需 brew/root）。
+3. **选模式**：隧道模式选「固定域名」→ 填接入域名（如 `sami.30gmcyt.com`）与隧道名（如 `sami`）。
+4. **授权（每台机器一次性）**：点「发起授权」→ 授权链接经飞书推送并显示在管理面 → **任意设备**打开并选择该域名所在 zone（服务器无需浏览器）→ `cert.pem` 落地后插件自动收尾。
+5. **启动**：点「启动远程访问」→ 同名隧道不存在则自动创建、已存在则直接复用 → 幂等绑定 CNAME → 飞书推送「远程访问已开启」卡片（恒定地址 + 访问密码）。
+6. **日常**：`autoStart` 开着时每次 DSH 启动自动拉起并推卡；地址恒定不变；`autoRestart` 开着时隧道进程意外退出自动重拉。
+
+以上路径已于 2026-12-19 在 macOS 实机验证：固定地址启动即飞书推卡（dshStarted，含完整密码）；外网访问 `/` 302 → `/rc-login` 登录门 200；重启宿主地址不变；同名既有隧道被幂等复用（不重复创建、不重复绑 DNS）。
+
 ## dsh-web 命令（v0.4.0 起，随插件走）
 
 装好本插件且 entry 打开后，机器上就有 `dsh-web` 命令——插件装载时把包内 `bin/dsh-web.mjs` 以**软链**物化到 `~/.dsh/bin/dsh-web`，再软链 `~/.npm-global/bin/dsh-web`（该目录已在 PATH 内）。
@@ -107,19 +125,37 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 ## How it works
 
 ```
-Browser ──HTTPS──▶ Cloudflare edge (Quick Tunnel: https://<random>.trycloudflare.com)
-                        │  outbound-only connection, no inbound ports opened
-                        ▼
-                 cloudflared ──▶ password gate (signed session cookie)
-                        │  http://127.0.0.1:3080
-                        ▼
-                 DSH web profile (loopback only, zero modification)
+Browser ──HTTPS──▶ Cloudflare edge
+                     │  quick: https://<random>.trycloudflare.com（默认，免账号，地址会变）
+                     │  named: https://<你的固定域名>（恒定地址，需一次性授权）
+                     │  outbound-only connection, no inbound ports opened
+                     ▼
+              cloudflared ──▶ password gate (signed session cookie)
+                     │  http://127.0.0.1:3080
+                     ▼
+              DSH web profile (loopback only, zero modification)
 ```
 
 - **No inbound ports** — the machine only makes outbound connections through the tunnel.
 - **Password gate in front of DSH** — login page + signed session cookie (7 days), per-IP lockout after 5 failed attempts. DSH itself stays untouched.
 - **Feishu notifications are a necessity, not a nice-to-have** — Quick Tunnel assigns a new random URL on every start; without a push channel you lose the entry. Every start / URL change / failure / recovery pushes a card message.
 - **Survives DSH upgrades** — the chain only talks HTTP to 127.0.0.1:3080; no DSH internal APIs.
+
+## 固定域名（Cloudflare 命名隧道，v0.7.0 起）
+
+想把入口从「每次重启都换的 trycloudflare 地址」换成恒定地址，在管理页三步完成，**做成通用配置——任何有 Cloudflare 托管域名的人都能用**：
+
+1. **切换模式**：管理页「隧道模式」选「固定域名」，填入接入域名（如 `pc.example.com`，需已托管在你的 Cloudflare 账号），隧道名默认 `dsh-remote`（可改）。
+2. **发起授权**（仅首次）：点「发起授权」，插件拉起 `cloudflared tunnel login` 并**把授权链接推到飞书 + 显示在管理页**——在任意设备的浏览器打开、选择域名所在 zone 授权即可（远端场景主人就在手机上）。授权凭据（`~/.cloudflared/cert.pem`）落地后监视器自动收尾。
+3. **启动**：点「启动远程访问」。插件自动完成剩下的全部：同名隧道不存在就**创建**、把域名 **CNAME 绑定**到隧道（已存在则幂等跳过）、写插件自有 config（`~/.remote-control/run-plugin/cloudflared-named.yml`，**绝不碰** `~/.cloudflared/config.yml`——那里可能挂着你别的隧道）、拉起 `cloudflared tunnel run`。隧道注册成功后，飞书推送「远程访问已开启」卡片：**固定地址 + 访问密码**，形态与临时隧道完全一致。
+
+行为约定（与临时隧道逐项对齐）：
+
+- **两种模式互斥，永不并存**（负责人 2026-12-16 硬要求）：管理页切换模式的瞬间，在跑的隧道子进程立即按新模式重启——固定模式下临时隧道进程**不存在**，反之亦然；启动前孤儿回收也会把两种自有形状的残留进程都清掉。飞书推送永远只带**当前模式**的地址，不会出现「两张卡两个入口」。
+- 密码门、会话、飞书通知、宿主看门狗、退避重拉、故障事件状态机——**全部复用同一套实现**；固定模式下「地址已变化」永远不触发（地址本来就恒定）。
+- 预检失败（未授权 / 域名未填 / cloudflared 报错）**不是故障事件**：只出现在页面故障横幅与事件日志里，不推飞书、不循环重试——授权是主人主动的一次性动作，循环通知只会变成噪音。
+- 授权卡（「Cloudflare 需要授权」）**只发链接、不发密码**：授权动作本身不需要凭据，少一分暴露。
+- 临时隧道与固定隧道可随时互切（即时生效）；快速隧道链路的排障经验（TUN/代理劫持等）对固定隧道同样适用。
 
 ## Notification setup
 
@@ -197,7 +233,7 @@ caddy/cloudflared（TERM → 1s → KILL）、清掉 pid/url 文件、自己退�
 
 ## Requirements
 
-- macOS (x86_64 / arm64) or Linux (x86_64 / arm64); `cloudflared` + `caddy` must be installed beforehand — the plugin probes `~/.remote-control/bin/` then `PATH` at startup, and missing binaries are flagged by the management page's environment check.
+- macOS (x86_64 / arm64) or Linux (x86_64 / arm64). **组件不必预装**（v0.7.0 起，负责人 2026-12-16 要求「首次配置时一起装好」）：管理页环境检查发现缺 `cloudflared` / `caddy` 时，点「安装缺失组件」一键从**官方发布**直下到插件自有目录 `~/.remote-control/bin/`（无需 brew、无需 root，装完自动 `--version` 自检）；也可以手动 `brew install caddy cloudflared`，插件按 `~/.remote-control/bin/` → `PATH` 顺序探测。下载失败（网络受限）会明确报错并留事件线索，手动装好后环境检查同样转绿。
 - DSH web profile (engines.dsh: `>=0.2.1-rc.4 || >=0.2.2-0`). Windows is not officially supported — PRs welcome with real test evidence.
 
 ## Security notes
@@ -219,4 +255,3 @@ Layout: `src/index.ts` (host plugin), `client-src/client.js` (management page so
 ## License
 
 MIT — see [LICENSE](../LICENSE) at the repo root.
-
