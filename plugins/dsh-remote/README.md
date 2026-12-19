@@ -68,6 +68,19 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 
 > v0.3.0 起，管理页从 Plugins 页的独立页签迁到插件详情页；页签由 @oh-summy/nano-market 提供的「Nano Market」市场页承担。
 
+## 部署清单：新电脑 / 服务器（v0.7.0 实测路径）
+
+前提：一台机器 = 一个 DSH web profile + 一个 Cloudflare 托管域名下的子域名 + 一个**独占的隧道名**（同一 Cloudflare 账号下多台机器不得共用隧道名，如本机 `dsh-pc`、服务器 `sami`；域名可以同属一个 zone）。
+
+1. **装插件**：Discover 加源（`https://oh-summy.github.io/dsh-nano-market/index.json`）→ 安装 dsh-remote；或 `dsh plugin --profile web add …`。安装即装齐 `lib/` 与 `bin/`，无需本地构建。
+2. **首次配置**：Plugins → dsh-remote → 配置 → 管理面。环境缺 `cloudflared`/`caddy` 时会出现「安装缺失组件」按钮（官方发布直下 + `--version` 自检，无需 brew/root）。
+3. **选模式**：隧道模式选「固定域名」→ 填接入域名（如 `sami.30gmcyt.com`）与隧道名（如 `sami`）。
+4. **授权（每台机器一次性）**：点「发起授权」→ 授权链接经飞书推送并显示在管理面 → **任意设备**打开并选择该域名所在 zone（服务器无需浏览器）→ `cert.pem` 落地后插件自动收尾。
+5. **启动**：点「启动远程访问」→ 同名隧道不存在则自动创建、已存在则直接复用 → 幂等绑定 CNAME → 飞书推送「远程访问已开启」卡片（恒定地址 + 访问密码）。
+6. **日常**：`autoStart` 开着时每次 DSH 启动自动拉起并推卡；地址恒定不变；`autoRestart` 开着时隧道进程意外退出自动重拉。
+
+以上路径已于 2026-12-19 在 macOS 实机验证：固定地址启动即飞书推卡（dshStarted，含完整密码）；外网访问 `/` 302 → `/rc-login` 登录门 200；重启宿主地址不变；同名既有隧道被幂等复用（不重复创建、不重复绑 DNS）。
+
 ## dsh-web 命令（v0.4.0 起，随插件走）
 
 装好本插件且 entry 打开后，机器上就有 `dsh-web` 命令——插件装载时把包内 `bin/dsh-web.mjs` 以**软链**物化到 `~/.dsh/bin/dsh-web`，再软链 `~/.npm-global/bin/dsh-web`（该目录已在 PATH 内）。
@@ -242,4 +255,3 @@ Layout: `src/index.ts` (host plugin), `client-src/client.js` (management page so
 ## License
 
 MIT — see [LICENSE](../LICENSE) at the repo root.
-
