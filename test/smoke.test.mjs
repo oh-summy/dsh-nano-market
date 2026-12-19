@@ -33,6 +33,16 @@ test("client registers the Nano Market tab with the host-provided props", () => 
   assert.match(source, /oh-summy\.github\.io\/dsh-nano-market\/index\.json/);
 });
 
+test("listBundles goes through the cross-host signature compat helper (负责人 2026-12-18：兼容 DSH 升级最新版)", () => {
+  const source = readFileSync(join(pkgDir, "client-src/client.js"), "utf8");
+  // 新宿主（0.3.0-rc.3+ gateway 参数个数硬校验）必须传 1 个实参；旧宿主（0.2.x，0 参声明）靠回退。
+  assert.match(source, /async function listBundlesCompat\(remote\)/);
+  assert.match(source, /listBundles\(\{\}\)/);
+  assert.match(source, /argument\(s\)/);
+  // 调用点一律走兼容函数，不得再有裸调用
+  assert.doesNotMatch(source, /await ctx\.remote\.pluginManager\.listBundles\(\)/);
+});
+
 test("the tab paints from a bundled market snapshot, so the first paint needs no network", () => {
   const snapshot = JSON.parse(readFileSync(join(pkgDir, "src/market-snapshot.json"), "utf8"));
   assert.ok(Array.isArray(snapshot.entries));
