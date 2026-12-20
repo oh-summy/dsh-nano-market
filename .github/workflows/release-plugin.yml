@@ -1,0 +1,62 @@
+name: release-plugin
+# 插件发布门禁（负责人 2026-12-20：不能发版的就拒绝掉，有问题的就拦截，没问题的才真的发布）：
+# tag 推送（dsh-remote@v* 等）或手动触发 → 名称/版本一致性校验 → 插件 build+test → npm publish。
+# 任何一步红 = 整个 job 失败 = 不发布。发布物 = npm registry（@oh-summy scope）。
+on:
+  push:
+    tags: ["dsh-remote@v*", "nano-market@v*", "connect-lark@v*"]
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: "plugin directory name under plugins/ (initial bootstrap publishes)"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-plugin-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve plugin name
+        id: plugin
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.plugin }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME%%@*}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify manifest ↔ release consistency (refuse anything inconsistent)
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            node build/check-release-manifest.mjs "${{ steps.plugin.outputs.name }}"
+          else
+            node build/check-release-manifest.mjs "${{ steps.plugin.outputs.name }}" "${GITHUB_REF_NAME##*@v}"
+          fi
+      - name: Build + test the plugin (green or no publish)
+        env:
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          pkg="plugins/$PLUGIN"
+          if [ -f "$pkg/package-lock.json" ]; then npm --prefix "$pkg" ci; fi
+          npm --prefix "$pkg" run build
+          npm --prefix "$pkg" run test --if-present
+          test -d "$pkg/lib" || { echo "ERROR: no lib/ output"; exit 1; }
+      - name: Publish to npm (refused if any step above failed)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish "plugins/${{ steps.plugin.outputs.name }}" --access public --provenance
+      - name: Verify npm serves the released version
+        env:
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          expected=$(node -p "require('./plugins/' + process.argv[1] + '/package.json').version" "$PLUGIN")
+          for i in 1 2 3 4 5; do
+            sleep 6
+            published=$(npm view "@oh-summy/$PLUGIN" version 2>/dev/null || echo '')
+            if [ "$published" = "$expected" ]; then echo "npm serves @oh-summy/$PLUGIN@$published"; exit 0; fi
+          done
+          echo "registry did not serve $expected in time (got: $published)"; exit 1

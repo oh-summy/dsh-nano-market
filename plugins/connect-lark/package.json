@@ -2,7 +2,7 @@
   "name": "@oh-summy/connect-lark",
   "version": "0.3.0",
   "icon": "./icon.svg",
-  "private": true,
+  "private": false,
   "description": "Feishu/Lark long-connection bridge for DSH: forwards messages to local DSH agents with streaming rich cards, image support, and workspace-aware replies.",
   "license": "MIT",
   "type": "module",
@@ -62,5 +62,8 @@
     "icon.svg",
     "lib",
     "locale/*.json"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }
