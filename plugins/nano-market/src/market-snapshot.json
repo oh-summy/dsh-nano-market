@@ -18,7 +18,7 @@
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#164c87c741a533b7522624b7471b54d6cf0fb721"
+            "spec": "@oh-summy/dsh-remote@0.7.0"
           }
         }
       ],
@@ -42,7 +42,7 @@
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#5e1a2147d55aadad341a3d592d60f3d699f3df05"
+            "spec": "@oh-summy/nano-market@0.2.1"
           }
         }
       ],
@@ -66,7 +66,7 @@
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#773f1536d386d8d00e6347744868c50669747605"
+            "spec": "@oh-summy/connect-lark@0.3.0"
           }
         }
       ],

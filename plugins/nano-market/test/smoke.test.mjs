@@ -51,10 +51,10 @@ test("the tab paints from a bundled market snapshot, so the first paint needs no
     assert.ok(entry.name, "every entry needs its package name");
     assert.ok(entry.title, "every entry needs a title");
     assert.ok(entry.versions.length > 0, "every entry needs at least one version");
-    // 安装规格必须是钉死的 commit（git 源）或精确版本（npm 源），不能是浮动 tag
+    // 安装规格必须是钉死的 commit（git 源）或 registry 精确版本（npm 源 @scope/name@X.Y.Z），不能是浮动 tag
     const spec = entry.versions[0].install.spec;
     assert.ok(
-      /^git\+https:\/\/[^#]+#[0-9a-f]{40}(\&path:\/.+)?$/.test(spec) || /^@[^@]+\d/.test(spec),
+      /^git\+https:\/\/[^#]+#[0-9a-f]{40}(\&path:\/.+)?$/.test(spec) || /^@[^/]+\/[^@]+@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(spec),
       `unexpected install spec: ${spec}`,
     );
   }
