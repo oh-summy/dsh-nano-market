@@ -21,6 +21,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # 固定 Node 24（插件工具链契约）并生成 ~/.npmrc：
+      # registry-url 让 setup-node 写入 //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}，
+      # 否则 npm publish 报 ENEEDAUTH（env 里有 token 但 npm 不读环境变量本身）。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
       - name: Resolve plugin name
         id: plugin
         run: |

@@ -55,7 +55,7 @@
     "bin"
   ],
   "bin": {
-    "dsh-web": "./bin/dsh-web.mjs"
+    "dsh-web": "bin/dsh-web.mjs"
   },
   "publishConfig": {
     "access": "public"
