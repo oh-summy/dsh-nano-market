@@ -13,6 +13,9 @@ on:
         type: string
 permissions:
   contents: read
+  # npm --provenance 需要 GitHub OIDC：无 id-token: write 时 publish 报
+  # EUSAGE "Provenance generation in GitHub Actions requires write access to id-token"。
+  id-token: write
 concurrency:
   group: release-plugin-${{ github.ref }}
   cancel-in-progress: false
