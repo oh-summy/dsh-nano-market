@@ -116,11 +116,13 @@ function cliBinPath(): string {
 const DSH_BIN_DIR = join(homedir(), ".dsh", "bin");
 const CLI_LINK = join(DSH_BIN_DIR, "dsh-web"); // 第一级软链 → 插件已安装副本内的 bin
 const NPM_BIN = join(homedir(), ".npm-global", "bin", "dsh-web"); // 第二级软链（PATH 已含 ~/.npm-global/bin）
+// 退役独立网关（dsh-remote-control 时代）的命令所在目录：指向它的遗留软链在物化时定向升级（README「退役」节）
+const LEGACY_GATEWAY_BIN_DIR = join(homedir(), ".remote-control", "app", "bin");
 
 // 只创建、绝不覆盖：路径不存在才建软链；已存在且指向精确自有目标 → ok；
 // 悬空且目标含 ownStaleMarker（本插件旧安装残留：宿主被杀没跑 disposer 的合法悬空链）→ 接管重建；
 // 其余（外来软链/普通文件/目录）→ 告警并跳过，绝不动用户文件。
-function ensureLink(ctx: AnyCtx, linkPath: string, target: string, ownStaleMarker = ""): "created" | "ok" | "blocked" {
+function ensureLink(ctx: AnyCtx, linkPath: string, target: string, ownStaleMarker = "", legacyTakeoverMarker = ""): "created" | "ok" | "blocked" {
   let st = null;
   try { st = lstatSync(linkPath); } catch { /* absent */ }
   if (!st) { symlinkSync(target, linkPath); return "created"; }
@@ -132,6 +134,19 @@ function ensureLink(ctx: AnyCtx, linkPath: string, target: string, ownStaleMarke
       unlinkSync(linkPath);
       symlinkSync(target, linkPath);
       say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
+      return "created";
+    }
+  }
+  if (legacyTakeoverMarker && st.isSymbolicLink()) {
+    // 退役独立网关（~/.remote-control/app/bin，README「退役」节明文）的遗留指针是**存活软链**——
+    // 不满足 ownStaleMarker 的悬空条件，但它不是用户自建文件，而是旧安装形态的残留：
+    // 不升级就会永远抢占 PATH（2026-12-20 sami 服务器实测：dsh-web start 拉起旧 app 链与插件链打架）。
+    let legacy = "";
+    try { legacy = String(readlinkSync(linkPath)); } catch { legacy = ""; }
+    if (legacy.includes(legacyTakeoverMarker)) {
+      unlinkSync(linkPath);
+      symlinkSync(target, linkPath);
+      say(ctx, "info", "[dsh-remote] 升级退役网关的遗留命令链接 " + linkPath + "（原指向 " + legacy + "）——旧独立网关已退役");
       return "created";
     }
   }
@@ -154,7 +169,7 @@ export function materializeCli(ctx: AnyCtx): void {
     mkdirSync(DSH_BIN_DIR, { recursive: true });
     if (ensureLink(ctx, CLI_LINK, bin, "@oh-summy/dsh-remote") === "blocked") return; // 一级被外来占用 → 不再建二级，不报就绪
     try { mkdirSync(dirname(NPM_BIN), { recursive: true }); } catch { /* exists */ }
-    const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK);
+    const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK, "", LEGACY_GATEWAY_BIN_DIR);
     if (npmLink === "ok" || npmLink === "created") {
       say(ctx, "info", "[dsh-remote] 命令已就绪：dsh-web（dsh-web help 看全部命令）");
     }
