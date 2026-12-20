@@ -2,7 +2,7 @@
   "name": "@oh-summy/nano-market",
   "version": "0.2.1",
   "icon": "./icon.svg",
-  "private": true,
+  "private": false,
   "description": "Nano Market — the DSH plugin market page: browse every plugin registered in this market, toggle them on or off, and update them when a new version ships.",
   "license": "MIT",
   "type": "module",
@@ -53,5 +53,8 @@
     "icon.svg",
     "lib",
     "locale/*.json"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

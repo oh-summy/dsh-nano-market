@@ -27,31 +27,17 @@ Secure remote access to **DeepSeek Harness (DSH)** from anywhere — **Cloudflar
 
 ## Install
 
-From DSH's Discover tab (this market), or directly:
+From DSH's Discover tab (this market), or directly (npm registry 发行，无「批准构建」步骤):
 
 ```sh
-dsh plugin --profile web add @oh-summy/dsh-remote
+dsh plugin --profile web add @oh-summy/dsh-remote@0.7.0
 ```
 
-### 安装时 pnpm 会问一次「批准构建」（git 源的固有限制）
-
-本插件以 git 源分发（`github:oh-summy/dsh-nano-market#<commit>`，插件位于分支根）。
-pnpm 11 对 git 源包会执行一次构建（装 devDependencies 以便跑 `prepare`），**默认被阻止**——
-宿主会打印一行需要你加进 profile 的 `pnpm-workspace.yaml`：
-
-```yaml
-allowBuilds:
-  '@oh-summy/dsh-remote@https://codeload.github.com/oh-summy/dsh-nano-market/tar.gz/<commit>': true
-```
-
-照抄那一行再重跑一次安装即可。**每个新版本 commit 各需一行**（pnpm 按完整 spec 匹配，
-按包名通配对 git 源无效）。
-
-> 本插件的 `lib/` 已随发布镜像提交，安装其实**不需要**构建——但 pnpm 对 git 源强制要求
-> 批准这一次「被阻止的构建」，哪怕脚本并不存在。
-> 另外：pnpm 报错时会往 `pnpm-workspace.yaml` 追加一行 `...: set this to true or false`
-> （这不是合法 YAML，会让下次安装报「duplicated mapping key」）——**把那行删掉**，
-> 再按上面的方式加正确的 key。
+> **遗留 git 源路径（仍可用）**：`dsh plugin --profile web add github:oh-summy/dsh-nano-market#<commit>`。
+> git 源有 pnpm 的固有限制——每个新 commit 需在 profile 的 `pnpm-workspace.yaml` 加一行
+> `allowBuilds: { '@oh-summy/dsh-remote@https://codeload.github.com/.../<commit>': true }` 才能通过
+> 「批准构建」（pnpm 11 对 git 源包默认阻止构建脚本，哪怕本插件 lib/ 已提交、实际不需要构建）。
+> npm 安装没有这一步；新版本请一律走 npm 源。
 
 ## 机器身份（v0.5.0 起）
 

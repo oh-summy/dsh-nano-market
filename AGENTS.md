@@ -127,4 +127,11 @@ P2 见 /Users/rocky/project/dsh-nano-market-roadmap.md。
 1. 0.x 特区：semver 官方规则 0.x = 开发期，**breaking 可只升 y**；到达 1.0.0 后一切 breaking 必须升 x。
 2. **1.0.0 准入门槛（4 条全过）**：≥3 个真实可装条目且各走过一次更新 / P2 CLI 落地 / catalog schema 连续 4 周零 breaking / 负责人宣布契约冻结。
 3. 插件包版本（plugins/<name>/package.json）各自独立演进，与本表无强制联动；市场 tag（v*）只记市场自身里程碑。
-   **in-repo 插件的发布与收录**：`node build/publish-plugin.mjs <name>` 把 plugins/<name>/ 镜像到分支 `pkg/<name>`（插件位于分支根）并打 `<name>@vX.Y.Z` tag；catalog 条目 repo = 本仓库、**无 path**、ref = 该 tag、pinnedCommit = tag 解析值。原因：pnpm 用户 spec 无法表达「仓库+子目录」，分支根 = 普通 git spec 即可安装（Discover 实测）。源码事实源永远是 main 的 plugins/<name>/，pkg 分支只是镜像产物。
+   **in-repo 插件的发布与收录（npm 一等公民，2026-12-20 起）**：插件版本发布 = 推 `<name>@vX.Y.Z` tag →
+   `release-plugin.yml` 全检查（manifest↔tag 一致性 + 插件 build/test，见 `build/check-release-manifest.mjs`）→
+   **CI 自动 npm publish 到 @oh-summy scope**（任何一步红 = 拒绝发布，不存在「红着发出去」）；catalog 条目
+   `kind: "npm"`（registry 实时读 packument，全部合格版本自动收录，新版本随索引重建自动上架——**版本推进不再
+   需要 catalog PR**）。安装 = `dsh plugin --profile web add @oh-summy/<name>@<version>`（npm 安装没有 pnpm
+   allowBuilds 批准步骤）。首次发布可用 workflow_dispatch 引导（指定插件名，从 HEAD 发布当前版本）。**遗留兼容**：
+   `build/publish-plugin.mjs`（`pkg/<name>` 镜像 + git tag）与 git 源 catalog 行仍然可用（已发布的 0.7.0/0.2.1
+   即此形态）；新增插件默认走 npm。源码事实源永远是 main 的 plugins/<name>/，pkg 分支只是遗留镜像产物。
