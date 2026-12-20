@@ -48,7 +48,12 @@ jobs:
       - name: Publish to npm (refused if any step above failed)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish "plugins/${{ steps.plugin.outputs.name }}" --access public --provenance
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          # 必须先 cd 再无参发布：npm 会把带斜杠的位置参数解析成 github user/repo 简写
+          # （实测：npm publish plugins/dsh-remote → git ls-remote github.com/plugins/dsh-remote.git）
+          cd "plugins/$PLUGIN"
+          npm publish --access public --provenance
       - name: Verify npm serves the released version
         env:
           PLUGIN: ${{ steps.plugin.outputs.name }}
