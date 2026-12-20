@@ -16,6 +16,8 @@ permissions:
   # npm --provenance 需要 GitHub OIDC：无 id-token: write 时 publish 报
   # EUSAGE "Provenance generation in GitHub Actions requires write access to id-token"。
   id-token: write
+  # 发布成功后即时触发 publish.yml（索引重建+部署）：需要 actions:write 调 workflow dispatch。
+  actions: write
 concurrency:
   # 按插件名隔离：多插件同时发版互不取消（同 ref 组曾把排队中的第二个 run 顶掉，2026-12-20 实测）
   group: release-plugin-${{ inputs.plugin || github.ref_name }}
@@ -84,3 +86,12 @@ jobs:
             if [ "$published" = "$expected" ]; then echo "npm serves @oh-summy/$PLUGIN@$published"; exit 0; fi
           done
           echo "registry did not serve $expected in time (got: $published)"; exit 1
+      - name: Refresh the market index immediately (publish success → rebuild + deploy)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 发布成功 → 即时触发 publish.yml（重建+部署市场索引），不等 6h cron。
+          # 失败只影响上架速度（cron 兜底），因此 continue-on-error，不污染发布结果。
+          gh workflow run publish.yml --ref main && echo "index refresh triggered"
+        continue-on-error: true

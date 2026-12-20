@@ -131,7 +131,7 @@ P2 见 /Users/rocky/project/dsh-nano-market-roadmap.md。
    `release-plugin.yml` 全检查（manifest↔tag 一致性 + 插件 build/test，见 `build/check-release-manifest.mjs`）→
    **CI 自动 npm publish 到 @oh-summy scope**（任何一步红 = 拒绝发布，不存在「红着发出去」）；catalog 条目
    `kind: "npm"`（registry 实时读 packument，全部合格版本自动收录，新版本随索引重建自动上架——**版本推进不再
-   需要 catalog PR**）。安装 = `dsh plugin --profile web add @oh-summy/<name>@<version>`（npm 安装没有 pnpm
+   需要 catalog PR**；索引 = 每 6h 定时重建 + 发布成功后即时重建，双重通道）。安装 = `dsh plugin --profile web add @oh-summy/<name>@<version>`（npm 安装没有 pnpm
    allowBuilds 批准步骤）。首次发布可用 workflow_dispatch 引导（指定插件名，从 HEAD 发布当前版本）。**遗留兼容**：
    `build/publish-plugin.mjs`（`pkg/<name>` 镜像 + git tag）与 git 源 catalog 行仍然可用（已发布的 0.7.0/0.2.1
    即此形态）；新增插件默认走 npm。源码事实源永远是 main 的 plugins/<name>/，pkg 分支只是遗留镜像产物。
