@@ -2,6 +2,13 @@ name: publish
 on:
   push:
     branches: [main]
+  # 定时重建索引：npm 源条目的新版本随 packument 自动收录（发版零 catalog PR 的另一半），
+  # deploy 条件同步放行 schedule（只部署 main 生成的产物）。
+  schedule:
+    - cron: "17 */6 * * *"
+  # release-plugin 成功后的即时上架通道（release-plugin 末尾 gh workflow run 触发）：
+  # 发版成功 → 立即重建+部署索引，不等 6 小时 cron。
+  workflow_dispatch:
   # PRs get the full check (test + build + strict validate) without deploying.
   # 门禁是**真闸门**（2026-11-29 实测）：main 的 required status check = 'build'，
   # 红状态下合并 API 直接拒绝（HTTP 405 "Required status check \"build\" is failing"），
@@ -79,7 +86,7 @@ jobs:
   deploy:
     needs: build
     # deploy only on real main pushes, never on PR runs
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
     permissions:
       pages: write
       id-token: write

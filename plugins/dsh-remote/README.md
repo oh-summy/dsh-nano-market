@@ -76,6 +76,8 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 > 历史旧 token 一律不采纳；公网入口走 Cloudflare 隧道 + 密码门（见上文）。两者互不影响。
 
 > **软链生命周期（0.5.0 起，规范定版）**：软链只在**装载**时创建（已存在且目标一致则跳过；绝不覆盖用户自建文件）；**停用/卸载一律不删除**——普通 stop/disposer 无法安全区分「本插件创建的软链」与用户自建文件，而悬空软链天然失效（命令不存在），无副作用。卸载后软链**保留为悬空状态**（宿主 `dsh plugin remove` 与插件自身都不删除）；如需清理，手动删除 `~/.dsh/bin/dsh-web` 与 `~/.npm-global/bin/dsh-web` 即可。
+>
+> **例外（0.7.1 起）**：指向**已退役独立网关**（`~/.remote-control/app/bin/`，旧 dsh-remote-control 时代）的遗留软链是旧安装形态的残留而非用户文件——装载时会被**定向升级**为本插件 CLI（2026-12-20 sami 服务器实测：旧指针抢占 PATH，`dsh-web start` 拉起旧 app 链与插件链打架）。指向其他工具的软链照旧绝不触碰。
 
 | 命令 | 行为 |
 |---|---|

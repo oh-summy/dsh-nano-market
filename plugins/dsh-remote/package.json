@@ -1,6 +1,6 @@
 {
   "name": "@oh-summy/dsh-remote",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "icon": "./icon.svg",
   "private": false,
   "description": "Remote access to your local DSH via a Cloudflare tunnel (quick or fixed domain) with a password gate and Feishu notifications (group or DM).",

@@ -77,7 +77,8 @@ function cliBinPath() {
 const DSH_BIN_DIR = join(homedir(), ".dsh", "bin");
 const CLI_LINK = join(DSH_BIN_DIR, "dsh-web");
 const NPM_BIN = join(homedir(), ".npm-global", "bin", "dsh-web");
-function ensureLink(ctx, linkPath, target, ownStaleMarker = "") {
+const LEGACY_GATEWAY_BIN_DIR = join(homedir(), ".remote-control", "app", "bin");
+function ensureLink(ctx, linkPath, target, ownStaleMarker = "", legacyTakeoverMarker = "") {
 	let st = null;
 	try {
 		st = lstatSync(linkPath);
@@ -98,6 +99,20 @@ function ensureLink(ctx, linkPath, target, ownStaleMarker = "") {
 			unlinkSync(linkPath);
 			symlinkSync(target, linkPath);
 			say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
+			return "created";
+		}
+	}
+	if (legacyTakeoverMarker && st.isSymbolicLink()) {
+		let legacy = "";
+		try {
+			legacy = String(readlinkSync(linkPath));
+		} catch {
+			legacy = "";
+		}
+		if (legacy.includes(legacyTakeoverMarker)) {
+			unlinkSync(linkPath);
+			symlinkSync(target, linkPath);
+			say(ctx, "info", "[dsh-remote] 升级退役网关的遗留命令链接 " + linkPath + "（原指向 " + legacy + "）——旧独立网关已退役");
 			return "created";
 		}
 	}
@@ -123,7 +138,7 @@ function materializeCli(ctx) {
 		try {
 			mkdirSync(dirname(NPM_BIN), { recursive: true });
 		} catch {}
-		const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK);
+		const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK, "", LEGACY_GATEWAY_BIN_DIR);
 		if (npmLink === "ok" || npmLink === "created") say(ctx, "info", "[dsh-remote] 命令已就绪：dsh-web（dsh-web help 看全部命令）");
 	} catch (e) {
 		say(ctx, "warn", "[dsh-remote] dsh-web 命令物化失败：" + e.message);

@@ -120,3 +120,36 @@ test("P1-2 回归：二级被外来软链占用 → 一级正常、外来二级�
   assert.equal(fs.readlinkSync(dshLink(home)), REPO_BIN, "一级不受影响");
   assert.ok(!ready(msgs));
 });
+
+test("退役网关遗留指针（存活软链指向 ~/.remote-control/app/bin）→ 定向升级为插件 CLI（2026-12-20 sami 实测）", async () => {
+  const { mod, home } = await freshCase();
+  const { ctx, msgs } = fakeCtx();
+  mod.materializeCli(ctx);
+  // 模拟旧独立网关（dsh-remote-control 时代）抢占 PATH：二级指向 app/bin 的存活脚本
+  const legacyGateway = path.join(home, ".remote-control", "app", "bin", "dsh-web");
+  fs.mkdirSync(path.dirname(legacyGateway), { recursive: true });
+  fs.writeFileSync(legacyGateway, "#!/usr/bin/env bash\n# legacy gateway");
+  fs.unlinkSync(npmLink(home));
+  fs.symlinkSync(legacyGateway, npmLink(home));
+  const { ctx: ctx2, msgs: msgs2 } = fakeCtx();
+  mod.materializeCli(ctx2);
+  assert.equal(fs.readlinkSync(npmLink(home)), dshLink(home), "退役网关遗留指针被定向升级");
+  assert.equal(fs.readlinkSync(dshLink(home)), REPO_BIN, "一级不受影响");
+  assert.ok(msgs2.some(([lv, m]) => lv === "info" && m.includes("升级退役网关")), "升级有日志留痕");
+  assert.ok(ready(msgs2));
+});
+
+test("退役网关之外的存活外来软链仍不被接管（升级范围仅限退役网关路径）", async () => {
+  const { mod, home } = await freshCase();
+  const { ctx } = fakeCtx();
+  mod.materializeCli(ctx);
+  const otherTool = path.join(home, "other-live-tool", "dsh-web");
+  fs.mkdirSync(path.dirname(otherTool), { recursive: true });
+  fs.writeFileSync(otherTool, "#!/usr/bin/env bash\nlive tool");
+  fs.unlinkSync(npmLink(home));
+  fs.symlinkSync(otherTool, npmLink(home));
+  const { ctx: ctx2, msgs } = fakeCtx();
+  mod.materializeCli(ctx2);
+  assert.equal(fs.readlinkSync(npmLink(home)), otherTool, "非退役网关的外来软链原样保留");
+  assert.ok(blockedWarn(msgs));
+});
