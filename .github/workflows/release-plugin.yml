@@ -46,6 +46,13 @@ jobs:
           else
             node build/check-release-manifest.mjs "${{ steps.plugin.outputs.name }}" "${GITHUB_REF_NAME##*@v}"
           fi
+      - name: Build the market index (root) — nano-market 快照的输入
+        env:
+          # catalog ref→commit 解析走 GitHub API：认证调用 5000/h，匿名 60/h 常被耗尽假红
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm ci
+          npm run build
       - name: Build + test the plugin (green or no publish)
         env:
           PLUGIN: ${{ steps.plugin.outputs.name }}
