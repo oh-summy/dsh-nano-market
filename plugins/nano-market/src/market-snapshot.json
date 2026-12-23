@@ -20,6 +20,15 @@
           "install": {
             "spec": "@oh-summy/dsh-remote@0.7.0"
           }
+        },
+        {
+          "version": "0.7.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/dsh-remote@0.7.1"
+          }
         }
       ],
       "defaultVersion": "0.7.0"
