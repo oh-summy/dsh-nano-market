@@ -39,6 +39,15 @@
 
 插件本身的启用开关直接控制连接生命周期。旧 `enabled` 配置字段仅为兼容保留，不再作为第二个开关。
 
+## DSH 版本兼容
+
+模型目录（模型选择 / 卡片快捷设置 / Web 设置页共用）跨版本读取，经 npm 各版本 tarball 逐一核实：
+
+- **DSH ≥ 0.2.3-alpha.4**（含全部 0.3.0-rc.*）：走 `modelController.catalog`（操作名 `models/catalog`）——该版本起 `sessionController.modelCatalog` 被移除；
+- **DSH ≤ 0.2.3-alpha.3**：回退 `sessionController.modelCatalog`。
+
+两代返回的 ModelCatalog 结构一致，兼容层在 `src/compat.ts`（宿主）与 `client-src/client.js` 的 `fetchRemoteModelCatalog`（设置页）。`engines.dsh` 维持 `>=0.2.1-rc.4 || >=0.2.2-0`。
+
 ## 卡片快捷设置前提
 
 回复卡上的四个设置入口依赖飞书的**卡片回传交互回调**。该回调**不在「添加事件」列表里**（搜 "card" 搜不到），配置入口如下：

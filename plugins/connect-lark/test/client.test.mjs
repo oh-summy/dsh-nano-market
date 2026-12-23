@@ -177,6 +177,58 @@ test("package exposes a web client configuration page", () => {
   assert.match(pkg.scripts.build, /build-client.mjs/);
 });
 
+test("loadCatalog: 新 DSH 走 remote.models.catalog，旧 DSH 回退 remote.session.modelCatalog", async () => {
+  const { exports } = loadClient();
+  const calls = { models: 0, session: 0 };
+  const makeCtx = (withModels) => {
+    const ctx = {
+      remote: {
+        models: withModels ? {
+          catalog: async () => { calls.models++; return { ok: true, value: { groups: [], failures: [] } }; },
+        } : undefined,
+        session: {
+          modelCatalog: async () => { calls.session++; return { ok: true, value: { groups: [], failures: [] } }; },
+        },
+        directoryPicker: { list: async () => ({ ok: true, value: { path: "/tmp" } }) },
+        credentials: { set: async () => ({ ok: true }) },
+      },
+      workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+      locale: { bind: () => (key) => key, register: () => () => {} },
+      configForms: {
+        get: () => ({ getSnapshot: () => ({ value: {} }) }),
+        whileServed: (ids, register) => register(new Set(ids)),
+      },
+      slots: {
+        inject: (name, register) => { injected = register(); return () => {}; },
+        register: (options, component) => ({ options, component }),
+      },
+      effect: (fn) => fn(),
+      // 与宿主同形的软读：remote.models 未挂载时返回 undefined（老版 DSH 语义）。
+      get(name) { if (name === "workspaces") return this.workspaces; if (name === "remote.models") return withModels ? this.remote.models : undefined; return undefined; },
+    };
+    return ctx;
+  };
+  let injected;
+
+  // 新代（DSH >= 0.2.3-alpha.4）：models 服务存在 → 只走 models.catalog。
+  exports.apply(makeCtx(true));
+  // 模型构造时会自动 loadCatalog 一次；断言的是 refresh 增量走的 API 通道。
+  const baseModels = calls.models, baseSession = calls.session;
+  injected.options.inject().refreshCatalog();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.models - baseModels, 1, "new DSH must use remote.models.catalog");
+  assert.equal(calls.session - baseSession, 0, "legacy remote.session.modelCatalog must not be called on new DSH");
+
+  // 旧代（DSH <= 0.2.3-alpha.3）：models 缺席 → 回退 session.modelCatalog。
+  calls.models = 0; calls.session = 0;
+  exports.apply(makeCtx(false));
+  const legacyBaseSession = calls.session;
+  injected.options.inject().refreshCatalog();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.session - legacyBaseSession, 1, "old DSH must fall back to remote.session.modelCatalog");
+  assert.equal(calls.models, 0, "absent models service must not be invoked");
+});
+
 test("client registers the native bundle config slot and all fields", async () => {
   const { exports, fields, definitions, edits } = loadClient();
   assert.deepEqual(Array.from(exports.inject), ["slots", "locale", "remote", "remote.session", "remote.directoryPicker", "remote.credentials", "workspaces", "configForms"]);
@@ -406,4 +458,3 @@ test("client grants access by appending to the list as text", () => {
   // An empty list starts fresh.
   assert.equal(exports.grantToList("", "ou_a"), "ou_a");
 });
-

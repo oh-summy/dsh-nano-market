@@ -1,6 +1,6 @@
 {
   "name": "@oh-summy/connect-lark",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "icon": "./icon.svg",
   "private": false,
   "description": "Feishu/Lark long-connection bridge for DSH: forwards messages to local DSH agents with streaming rich cards, image support, and workspace-aware replies.",
