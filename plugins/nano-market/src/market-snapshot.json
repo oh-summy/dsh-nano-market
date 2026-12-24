@@ -31,7 +31,7 @@
           }
         }
       ],
-      "defaultVersion": "0.7.0"
+      "defaultVersion": "0.7.1"
     },
     {
       "name": "@oh-summy/nano-market",
@@ -77,9 +77,18 @@
           "install": {
             "spec": "@oh-summy/connect-lark@0.3.0"
           }
+        },
+        {
+          "version": "0.3.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/connect-lark@0.3.1"
+          }
         }
       ],
-      "defaultVersion": "0.3.0"
+      "defaultVersion": "0.3.1"
     }
   ]
 }
