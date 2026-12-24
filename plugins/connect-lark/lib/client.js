@@ -17,6 +17,22 @@ const ENTRY = "connect-lark";
 // ctx.remote.credentials.set 抛 "cannot get property ... without inject"（宿主 cordis 语义）。
 const inject = ["slots", "locale", "remote", "remote.session", "remote.directoryPicker", "remote.credentials", "workspaces", "configForms"];
 
+/**
+ * 跨版本读模型目录（版本断点实测：DSH >= 0.2.3-alpha.4 起 remote.session.modelCatalog
+ * 被移除，目录搬到 remote.models.catalog；两代返回同构的 {ok, value:{groups,...}} 信封）。
+ * 注意：remote.models **不能**写进模块 inject——老版 DSH 没有该服务，静态声明会让
+ * 模块停在 waitingFor 永远等不到；这里改用 ctx.get 软读（cordis 无 inject 要求，
+ * 服务缺失返回 undefined），新旧两版都安全。
+ */
+async function fetchRemoteModelCatalog(ctx) {
+  let modelsNs = null;
+  if (typeof ctx.get === "function") {
+    try { modelsNs = ctx.get("remote.models"); } catch { modelsNs = null; }
+  }
+  if (modelsNs && typeof modelsNs.catalog === "function") return await modelsNs.catalog();
+  return await ctx.remote.session.modelCatalog();
+}
+
 const zh = {
   heroTitle: "把飞书消息交给 DSH",
   heroDescription: "连接应用后，私聊和群里的消息会进入你选择的 DSH 工作区。",
@@ -354,7 +370,7 @@ class LarkSettingsModel {
     this.catalog = { ...this.catalog, status: "loading" };
     this.publish();
     try {
-      const response = await this.ctx.remote.session.modelCatalog();
+      const response = await fetchRemoteModelCatalog(this.ctx);
       if (!response.ok) throw new Error(response.error?.message || "model catalog failed");
       this.catalog = { status: "ready", groups: response.value.groups, failures: response.value.failures || [], default: response.value.default || null };
     } catch (error) {

@@ -547,6 +547,39 @@ function saveStates(path, map) {
 	writeFileSync(tmp, JSON.stringify(map, null, 2));
 	renameSync(tmp, path);
 }
+// src/compat.ts
+/**
+* 软读一个宿主服务：优先 ctx.get（cordis 的无 inject 要求软读，服务缺失返回 undefined），
+* 不可用或未提供时再尝试直读属性。直读包 try/catch：cordis 代理在服务不存在时
+* 即使可选链也会抛 "cannot get property … without inject"（reflect.ts get trap），
+* 所以跨版本探测不能依赖可选链，必须逐点吞掉缺失错误。
+*/
+function softService(ctx, name) {
+	const c = ctx;
+	if (c && typeof c.get === "function") try {
+		const viaGet = c.get(name);
+		if (viaGet !== void 0 && viaGet !== null) return viaGet;
+	} catch {}
+	try {
+		return c?.[name];
+	} catch {
+		return;
+	}
+}
+/**
+* 读取模型目录：新 API（modelController.catalog，DSH >= 0.2.3-alpha.4）优先，
+* 旧 API（sessionController.modelCatalog，DSH <= 0.2.3-alpha.3）回退。
+* 两边都没有时抛出带版本线索的错误，而不是裸 TypeError。
+*/
+async function fetchModelCatalog(ctx) {
+	const modelController = softService(ctx, "modelController");
+	const viaModelController = modelController?.catalog;
+	if (typeof viaModelController === "function") return await viaModelController.call(modelController);
+	const sessionController = softService(ctx, "sessionController");
+	const viaSessionController = sessionController?.modelCatalog;
+	if (typeof viaSessionController === "function") return await viaSessionController.call(sessionController);
+	throw new Error("model catalog unavailable on this DSH build: neither modelController.catalog (DSH >= 0.2.3-alpha.4) nor sessionController.modelCatalog (DSH <= 0.2.3-alpha.3) is present");
+}
 /** How often to sweep for TTL-expired slots (independent of new messages). */
 const TTL_SWEEP_INTERVAL_MS = 6e4;
 const MAX_TEXT_CHARS = 2e5;
@@ -1299,6 +1332,7 @@ const inject = [
 	"sessionController",
 	"permissionPresets",
 	"workspaceRegistry",
+	"modelController",
 	"sessionQuery",
 	"settings"
 ];
@@ -1914,7 +1948,7 @@ function apply(ctx, config = {}) {
 	let settingsData = null;
 	const refreshSettingsData = async () => {
 		try {
-			const [catalog, sessions] = await Promise.all([ctx.sessionController.modelCatalog(), listSessions(ctx, 300, void 0, 80).catch(() => ({
+			const [catalog, sessions] = await Promise.all([fetchModelCatalog(ctx), listSessions(ctx, 300, void 0, 80).catch(() => ({
 				sessions: [],
 				total: 0,
 				titleError: "list threw in refresh"
@@ -2143,7 +2177,7 @@ function apply(ctx, config = {}) {
 				await ensureFirstClass(ctx, id, cwd);
 				const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, plain.permissionPreset);
 				if (controlName === "model" || controlName === "effort") {
-					const sel = resolveAgentModelOptions(plain, await ctx.sessionController.modelCatalog());
+					const sel = resolveAgentModelOptions(plain, await fetchModelCatalog(ctx));
 					agent.model?.select?.(sel);
 				}
 				if (controlName === "permission") {
@@ -2332,7 +2366,7 @@ function apply(ctx, config = {}) {
 						existing.agent = null;
 						existing.sessionId = "";
 					}
-					const catalog = await ctx.sessionController.modelCatalog();
+					const catalog = await fetchModelCatalog(ctx);
 					const agentOptions = resolveAgentModelOptions(plain, catalog);
 					const { agent, sessionId: resolvedSessionId, handle } = await createOrResumeAgent(ctx, expectedSessionId, { cwd }, agentOptions, plain.permissionPreset);
 					await present(resolvedSessionId);
@@ -2508,7 +2542,7 @@ function apply(ctx, config = {}) {
 					let gateModel = plain.model ?? "";
 					let modelCatalogFailed = false;
 					if (plain.agentOwnership === "owned-per-chat" && (!gateProvider || !gateModel)) try {
-						const cat = await ctx.sessionController.modelCatalog();
+						const cat = await fetchModelCatalog(ctx);
 						const route = resolveAgentModelOptions(plain, cat);
 						gateProvider = route.provider;
 						gateModel = route.model;
@@ -2890,4 +2924,4 @@ const CONTRACT_NOTES = {
 	whitelistFailClosed: "accessMode=app (default) defers to the Feishu app scope; accessMode=list allows only the grants plus the tenant manager",
 	streaming: "channel.stream(to, { markdown: async (c) => { c.append(delta) } }) — SDK-owned CardKit"
 };
-export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };
+export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };

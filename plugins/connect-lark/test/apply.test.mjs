@@ -141,6 +141,9 @@ async function makeMessageHarness({ failStream = false, failUpdate = false, owne
     },
     sessionController: {
       resolveAgent: async () => ({ agent }),
+      // 旧代 API（DSH <= 0.2.3-alpha.3）形状：目录仍挂在 sessionController 上。
+      // 主链路走新 API（settings.test.mjs 的 modelController.catalog），
+      // 这里故意只给旧 API，验证 fetchModelCatalog 的回退在全流程里可用。
       modelCatalog: async () => ({ default: { provider: "kimi", model: "k3.1-pro" } }),
       cancel: async () => {},
     },

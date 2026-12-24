@@ -212,7 +212,6 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
     },
     sessionController: {
       resolveAgent: async (sid) => { calls.resolveSessions.push(sid); return resolveAgentReturnsAgent ? { agent } : {}; },
-      modelCatalog: async () => catalogOverride ?? catalog,
       cancel: async () => {},
       // P4：历史会话列表 / 新会话创建（mock 默认返回空列表 / 生成确定性 id）
       // 动态列表：historySessions + 本次测试中 create 出的会话。宿主的 blank 标记
@@ -222,6 +221,10 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
       create: async (req) => { calls.sessionCreates.push(req); if (failSessionCreates && calls.sessionCreates.length >= failSessionCreatesFrom) throw new Error("simulated session-create failure"); return { sessionId: "host-uuid-" + (++calls.createSeq) }; },
       rename: async () => {},
     },
+    // 新代 API（DSH >= 0.2.3-alpha.4）：目录在 modelController.catalog。主链路 mock
+    // 走新 API；旧代（sessionController.modelCatalog）回退由 apply.test.mjs 的
+    // 旧式 mock 与 test/compat.test.mjs 覆盖。
+    modelController: { catalog: async () => catalogOverride ?? catalog },
     workspaceRegistry: { list: () => workspaces },
     agents: {
       // 与宿主注册表同形：按 sessionId 返回活着的 agent（找不到才是 undefined），

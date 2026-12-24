@@ -33,6 +33,7 @@ import {
 } from "./cards.js";
 import { cwdTag } from "./overrides.js";
 import { defaultStatePath, loadStates, saveStates, type ChatState, type ChatStateMap } from "./session-map.js";
+import { fetchModelCatalog } from "./compat.js";
 
 // 进程级串行链：持久化配置的写入必须**全局**串行。
 // 为什么不能放在 apply() 闭包或模块级变量里：
@@ -115,6 +116,11 @@ function normalizeYamlRoundTrip(out: Record<string, unknown>): void {
 export const inject = [
   "agents", "llm", "attachments", "credentials",
   "sessionController", "permissionPresets", "workspaceRegistry",
+  // 模型目录：DSH >= 0.2.3-alpha.4 起目录搬到 modelController（models/catalog），
+  // 旧版（<= 0.2.3-alpha.3）仍是 sessionController.modelCatalog。fetchModelCatalog
+  // （compat.ts）软读两代服务择一调用；老版没挂 modelController 时 ctx.get 返回
+  // undefined，声明在此不炸（同 sessionQuery 的可选语义）。
+  "modelController",
   // 标题冷读需要：rc.2 的 sessionListMetadata 只有 {blank, lastPromptAt}（不含标题），
   // 真实标题在会话日志的 session/title 事件里，经 dsh-session-query 冷读取出。
   // cordis 的 inject 是拦截器配置（可选），服务不存在时 ctx.get 返回 undefined，不会崩。
@@ -123,6 +129,9 @@ export const inject = [
   // 与 Web 页面走同一条保存路径（settings → configEditor → profile patch）。
   "settings",
 ];
+
+// 兼容层一并导出：契约测试直接对构建产物断言两代模型目录 API 的选择逻辑。
+export { fetchModelCatalog, type ModelCatalogShape } from "./compat.js";
 
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile().comment("启用飞书连接（关闭即断连）"),
@@ -786,7 +795,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
     try {
       // catalog / 工作区 / 权限与全量会话**并行**取（对话下拉需要会话清单）
       const [catalog, sessions] = await Promise.all([
-        ctx.sessionController.modelCatalog(),
+        fetchModelCatalog(ctx),
         // 全量 300 条 + 只批量冷读最近 30 条的标题（一次 corpus 观测）——
         // 对话下拉按工作区过滤后通常都在最近 30 条里；list 投影本身不带标题
         listSessions(ctx, 300, undefined, 80).catch(() => ({ sessions: [], total: 0, titleError: "list threw in refresh" })),
@@ -1031,7 +1040,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         await ensureFirstClass(ctx, id, cwd);
         const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, plain.permissionPreset);
         if (controlName === "model" || controlName === "effort") {
-          const sel = resolveAgentModelOptions(plain, await ctx.sessionController.modelCatalog());
+          const sel = resolveAgentModelOptions(plain, await fetchModelCatalog(ctx));
           agent.model?.select?.(sel);
         }
         if (controlName === "permission") {
@@ -1258,7 +1267,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           }
           // 新建/恢复会话时带上**插件配置里的模型与权限**（与 Web 设置页同一份配置）：
           // provider/model 留空 = 跟随 DSH 新会话默认；permissionPreset 留空 = 跟随 DSH 权限。
-          const catalog = await ctx.sessionController.modelCatalog();
+          const catalog = await fetchModelCatalog(ctx);
           const agentOptions = resolveAgentModelOptions(plain, catalog);
           const { agent, sessionId: resolvedSessionId, handle } = await createOrResumeAgent(
             ctx,
@@ -1457,7 +1466,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           let modelCatalogFailed = false;
           if (plain.agentOwnership === "owned-per-chat" && (!gateProvider || !gateModel)) {
             try {
-              const cat = await ctx.sessionController.modelCatalog();
+              const cat = await fetchModelCatalog(ctx);
               const route = resolveAgentModelOptions(plain, cat);
               gateProvider = route.provider;
               gateModel = route.model;
