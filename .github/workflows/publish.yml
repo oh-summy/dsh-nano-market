@@ -25,6 +25,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -40,14 +43,15 @@ jobs:
       - run: node build/validate.mjs
       - name: Fail build on dry-run-only output
         run: test ! -f dist/index.json || ! grep -q '0.0.0-dry' dist/index.json || { echo 'index contains unresolved dry-run entries'; exit 1; }
-      # 插件守卫（通用，遍历所有 in-repo 插件）：市场安装的是 pkg 镜像分支里的 lib/（构建产物提交在库），
-      # src 改了忘跑构建 = 装到过期 lib/，破坏 commit 固定可复现承诺。新增插件自动纳入，无需改 CI。
+      # 插件守卫（通用，遍历所有 in-repo 插件）：市场安装的是插件 lib/（构建产物提交在库），
+      # src 改了忘跑构建 = 装到过期 lib/。新增插件自动纳入，无需改 CI。
       # 顺序 = 装依赖（有 lockfile 才 ci）→ 构建（有 build 脚本才跑）→ 跑插件自身测试 → 判 lib/
       # 判 lib/ 用 git status --porcelain（git diff 漏掉未跟踪文件 = 假绿），且要求 lib/ 真实存在。
       # 注：build job 是 main 的 required status check，本守卫红灯会阻断合并。
       - name: Plugin build + test sync guard
         run: |
           set -e
+          drifted=0
           for pkg in plugins/*/; do
             [ -f "$pkg/package.json" ] || continue
             echo "=== $pkg"
@@ -72,13 +76,39 @@ jobs:
               echo "ERROR: $pkg has no lib/ directory (market installs lib/; run a build or remove the plugin)"
               exit 1
             fi
-            # 生成物（市场快照）同样要判：它被提交进仓库，漂了就说明 lib/ 与源码不同源。
             if [ -n "$(git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json")" ]; then
-              echo "lib/ or the generated market snapshot is dirty or untracked in $pkg — commit the build output (or delete lib/)"
-              git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json"
-              exit 1
+              drifted=1
             fi
           done
+
+          # 漂移语义（2026-12-24 订正）：
+          #   lib/ 纯源码派生 → 漂移 = 源码改了没提交构建输出，PR 通道判死阻断合并（原语义保持）。
+          #   市场快照派生自 src + **实时 registry** → 每次插件发版必然漂移；判死 = 每次发版后的
+          #   即时重建通道必红（实证两案：dsh-remote 0.7.1 连红 4 天；connect-lark 0.3.1 即时重建红）。
+          # 自愈（仅 main 重建通道）：CI 刚用当前源码 + 实时 registry 重新生成产物，与源码必然同源——
+          #   自动提交到分支并开 PR，部署用本 run 的全新 dist 继续。PR 由负责人合并后仓库内快照归位。
+          if [ "$drifted" = 1 ]; then
+            echo "drifted artifacts:"
+            git status --porcelain -- plugins/
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "PR 通道：构建产物/市场快照与提交内容不一致 = 源码改了没提交构建输出 → 红灯阻断合并（原语义保持）"
+              exit 1
+            fi
+            branch="chore/auto-sync-snapshot-$(date -u +%Y%m%dT%H%M%SZ)"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -b "$branch"
+            git add plugins/
+            git commit -m "chore(nano-market): 同步市场快照与构建产物（registry 漂移自愈，run ${{ github.run_id }})"
+            git push origin "$branch"
+            gh pr create --base main --head "$branch" \
+              --title "chore: 自动同步市场快照与构建产物" \
+              --body "publish 构建时检测到生成物与提交内容漂移（registry 新版本发布所致）。内容 = 以当前源码 + 实时 registry 重新生成的构建产物；合并后仓库内快照归位，下一次重建恢复绿。" \
+            || echo "(PR 创建失败或已存在——不阻断部署)"
+            echo "自愈 PR 已创建；部署继续。"
+          else
+            echo "guard: all in-repo plugin build outputs in sync."
+          fi
 
       - uses: actions/upload-pages-artifact@v5
         with:
