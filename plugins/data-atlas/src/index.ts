@@ -12,6 +12,13 @@ export const Config = z.object({
   activeTenant: z.string().default("default"),
 });
 
+// ---- 契约导出（后续任务与测试经由 lib/index.mjs 消费；签名逐字见 types.ts/store.ts）----
+export { AtlasStore } from "./store.js";
+export { AtlasError } from "./types.js";
+export type {
+  Visibility, SourceKind, TableTag, SourceConfig, TableRef, ColumnSchema, ProfileDoc,
+} from "./types.js";
+
 export function apply(ctx: any, config: any = {}) {
   // Task 5: store + probes + tools 注册；disposer 清理。
   return () => {};
