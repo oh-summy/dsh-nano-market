@@ -9,6 +9,7 @@ import { isVolatile } from "@deepseek-ai/cosmokit";
 import { AtlasStore } from "./store.js";
 import { probeSource } from "./probes.js";
 import { registerAtlasTools } from "./tools.js";
+import { writeIndexSnapshots } from "./snapshot.js";
 
 export const inject = ["tools"];
 
@@ -67,7 +68,10 @@ export function apply(ctx: any, config: any = {}) {
   if (!ctx?.tools?.register) {
     ctx?.logger?.warn?.("[data-atlas] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataAtlas 仍可用");
   }
-  const toolDisposer = registerAtlasTools(ctx, { store, tenant: plain.activeTenant });
+  // client 可见索引快照：注册表/档案变更后重写 index.json（client 经 workspaceFiles.read 轮询）
+  const sync = () => writeIndexSnapshots(store, plain.activeTenant);
+  const toolDisposer = registerAtlasTools(ctx, { store, tenant: plain.activeTenant, sync });
+  void sync().catch(() => {}); // 装配即刷一次快照（best effort）
 
   return async () => {
     // disposer：注销工具（宿主 register 返回的 disposer 逐个转发）；

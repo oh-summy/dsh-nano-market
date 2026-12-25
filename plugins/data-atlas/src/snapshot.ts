@@ -1,0 +1,71 @@
+// client 可见的索引快照（Plan 1 v1 数据通道）：
+//   ctx.remote 固定挂载官方命名空间、无插件自定义通道（dsh-api-remotes/src/client/index.ts 实证），
+//   但 workspaceFiles.read 允许 client 按绝对路径读文本文件——因此把 sources + 表索引
+//   写成 <dataDir>/index.json 与 <cwd>/.data-atlas/index.json 两份快照，client 轮询读取。
+// 纯派生数据：注册表与档案仍是唯一事实源；快照写失败不阻塞主流程（best effort）。
+import { readdir, writeFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import type { AtlasStore } from './store.js';
+import type { SourceConfig } from './types.js';
+
+export interface AtlasIndexEntry {
+  sourceId: string; sourceName: string; kind: string;
+  visibility: 'personal' | 'shared'; owner: string;
+  tableId: string; displayName: string; tags: string[]; probedAt: string;
+}
+
+export interface AtlasIndexSnapshot {
+  schema: 1; generatedAt: string;
+  sources: Array<{ id: string; name: string; kind: string; visibility: 'personal' | 'shared'; owner: string }>; 
+  tables: AtlasIndexEntry[];
+}
+
+async function readAllProfiles(store: AtlasStore, tenant: string, sources: SourceConfig[]): Promise<AtlasIndexEntry[]> {
+  const out: AtlasIndexEntry[] = [];
+  const wsRoot = path.join(store.dataDir, 'workspaces', tenant, 'sources');
+  for (const cfg of sources) {
+    let tableIds: string[] = [];
+    try {
+      tableIds = (await readdir(path.join(wsRoot, cfg.id, 'tables'), { withFileTypes: true }))
+        .filter((d) => d.isDirectory()).map((d) => d.name);
+    } catch { continue; } // 该源还没有任何已建档表
+    for (const tableId of tableIds) {
+      const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
+      if (!doc) continue;
+      out.push({
+        sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind,
+        visibility: cfg.visibility, owner: cfg.owner,
+        tableId, displayName: doc.table === tableId ? tableId : doc.table,
+        tags: doc.tags, probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
+      });
+    }
+  }
+  return out;
+}
+
+export async function buildIndexSnapshot(store: AtlasStore, tenant: string): Promise<AtlasIndexSnapshot> {
+  const sources = await store.listSources();
+  const tables = await readAllProfiles(store, tenant, sources);
+  return {
+    schema: 1,
+    generatedAt: new Date().toISOString(),
+    sources: sources.map((s) => ({ id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner })),
+    tables,
+  };
+}
+
+/** 写两份快照：宿主数据目录 + 当前工作区（client 经 workspaceFiles.read 可达）。best effort。 */
+export async function writeIndexSnapshots(store: AtlasStore, tenant: string): Promise<void> {
+  const snap = await buildIndexSnapshot(store, tenant);
+  const body = JSON.stringify(snap, null, 2) + '\n';
+  const targets = [
+    path.join(store.dataDir, 'index.json'),
+    path.join(process.cwd(), '.data-atlas', 'index.json'),
+  ];
+  for (const target of targets) {
+    try {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, body, 'utf8');
+    } catch { /* best effort：快照失败不影响注册表与档案 */ }
+  }
+}

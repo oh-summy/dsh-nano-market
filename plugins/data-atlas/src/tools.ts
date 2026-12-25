@@ -5,12 +5,15 @@
 import { AtlasError, type ProfileDoc, type SourceConfig, type TableRef } from './types.js';
 import type { AtlasStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
+import { probeSource } from './probes.js';
 
 export interface AtlasToolsDeps {
   /** 档案读写（懒建档/刷新都经它落盘，写走全局串行链）。 */
   store: AtlasStore;
   /** 工作区租户（一期恒 default；目录层级保留，无切换）。 */
   tenant: string;
+  /** 变更后刷新 client 可见索引快照（index.json，见 snapshot.ts）；缺省跳过。 */
+  sync?: () => Promise<void>;
 }
 
 /** 宿主 ToolDefinition 的纯对象形态（connect-lark feishu_send_media 同型：无 defineTool 依赖）。 */
@@ -164,6 +167,7 @@ export function createAtlasTools(deps: AtlasToolsDeps): AtlasToolDef[] {
         await ensureProfile(store, tenant, cfg, ref.tableId);
         out.push(ref);
       }
+      await deps.sync?.(); // 懒建档改变了索引快照
       return out;
     },
   };
@@ -188,6 +192,7 @@ export function createAtlasTools(deps: AtlasToolsDeps): AtlasToolDef[] {
       const cfg = await findSource(store, sourceId);
       const doc = await ensureProfile(store, tenant, cfg, tableId);
       const file = await store.readProfileFile(tenant, cfg.id, tableId);
+      await deps.sync?.(); // 懒建档改变了索引快照
       return renderProfileText(cfg, tableId, doc, file?.body ?? '');
     },
   };
@@ -234,11 +239,88 @@ export function createAtlasTools(deps: AtlasToolsDeps): AtlasToolDef[] {
         rules: existing?.rules ?? [],
       };
       await store.writeProfile(tenant, doc);
+      await deps.sync?.(); // 快照更新改变了索引
       return { sourceId: cfg.id, tableId, probedAt: schema.probedAt, columnCount: schema.columns.length, freshness: now };
     },
   };
 
-  return [listSources, listTables, readProfile, refreshSchema];
+  // ⑤ 登记数据源（v1：注册走对话——UI 向导后补；visibility 仅登记不做判定，§16.1）
+  const addSource: AtlasToolDef = {
+    name: 'atlas_add_source',
+    description: '登记一个数据源到 data-atlas：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库）；登记后用 atlas_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀' },
+        kind: { type: 'string', enum: ['demo', 'local', 'sqlite'], description: '数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期' },
+        name: { type: 'string', description: '显示名，如 销售本地文件' },
+        visibility: { type: 'string', enum: ['personal', 'shared'], description: 'personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）' },
+        owner: { type: 'string', description: '登记人署名；缺省填 current-user' },
+        params: { type: 'object', description: '连接参数键值对：local→{rootPath}；sqlite→{dbPath}；demo→{}', properties: {}, additionalProperties: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' }, description: '业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入' },
+      },
+      required: ['id', 'kind', 'name', 'visibility'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' }, probeOk: { type: 'boolean' }, probeDetail: { type: 'string' }, visibility: { type: 'string' },
+        },
+        required: ['id', 'probeOk', 'visibility'],
+        additionalProperties: false,
+      },
+      render: jsonText,
+    },
+    async execute(args: any) {
+      const paramsRaw = (args?.params ?? {}) as Record<string, unknown>;
+      const params: Record<string, string> = {};
+      for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
+      const probe = await probeSource({ id: String(args?.id ?? ''), kind: String(args?.kind ?? ''), params } as any);
+      const cfg = await store.addSource({
+        id: String(args?.id ?? '').trim(),
+        kind: String(args?.kind ?? '') as any,
+        name: String(args?.name ?? '').trim() || String(args?.id ?? ''),
+        visibility: (args?.visibility === 'shared' ? 'shared' : 'personal') as any,
+        owner: String(args?.owner ?? 'current-user').trim(),
+        params,
+      });
+      await deps.sync?.();
+      return { id: cfg.id, probeOk: probe.ok, probeDetail: probe.detail, visibility: cfg.visibility };
+    },
+  };
+
+  // ⑥ 注销数据源（档案保留在盘上，防误删知识积累；重登记同 id 即复用）
+  const removeSource: AtlasToolDef = {
+    name: 'atlas_remove_source',
+    description: '注销一个 data-atlas 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要注销的数据源 id' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, removed: { type: 'boolean' } },
+        required: ['id', 'removed'],
+        additionalProperties: false,
+      },
+      render: jsonText,
+    },
+    async execute(args: any) {
+      const id = String(args?.id ?? '').trim();
+      await store.removeSource(id);
+      await deps.sync?.();
+      return { id, removed: true };
+    },
+  };
+
+  return [listSources, listTables, readProfile, refreshSchema, addSource, removeSource];
 }
 
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */

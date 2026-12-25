@@ -896,6 +896,7 @@ function createAtlasTools(deps) {
 					await ensureProfile(store, tenant, cfg, ref.tableId);
 					out.push(ref);
 				}
+				await deps.sync?.();
 				return out;
 			}
 		},
@@ -925,7 +926,10 @@ function createAtlasTools(deps) {
 				const sourceId = String(args?.sourceId ?? "").trim();
 				const tableId = String(args?.tableId ?? "").trim();
 				const cfg = await findSource(store, sourceId);
-				return renderProfileText(cfg, tableId, await ensureProfile(store, tenant, cfg, tableId), (await store.readProfileFile(tenant, cfg.id, tableId))?.body ?? "");
+				const doc = await ensureProfile(store, tenant, cfg, tableId);
+				const file = await store.readProfileFile(tenant, cfg.id, tableId);
+				await deps.sync?.();
+				return renderProfileText(cfg, tableId, doc, file?.body ?? "");
 			}
 		},
 		{
@@ -978,12 +982,143 @@ function createAtlasTools(deps) {
 					rules: existing?.rules ?? []
 				};
 				await store.writeProfile(tenant, doc);
+				await deps.sync?.();
 				return {
 					sourceId: cfg.id,
 					tableId,
 					probedAt: schema.probedAt,
 					columnCount: schema.columns.length,
 					freshness: now
+				};
+			}
+		},
+		{
+			name: "atlas_add_source",
+			description: "登记一个数据源到 data-atlas：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库）；登记后用 atlas_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径。",
+			parameters: {
+				type: "object",
+				properties: {
+					id: {
+						type: "string",
+						description: "源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀"
+					},
+					kind: {
+						type: "string",
+						enum: [
+							"demo",
+							"local",
+							"sqlite"
+						],
+						description: "数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期"
+					},
+					name: {
+						type: "string",
+						description: "显示名，如 销售本地文件"
+					},
+					visibility: {
+						type: "string",
+						enum: ["personal", "shared"],
+						description: "personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）"
+					},
+					owner: {
+						type: "string",
+						description: "登记人署名；缺省填 current-user"
+					},
+					params: {
+						type: "object",
+						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；demo→{}",
+						properties: {},
+						additionalProperties: { type: "string" }
+					},
+					tags: {
+						type: "array",
+						items: { type: "string" },
+						description: "业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入"
+					}
+				},
+				required: [
+					"id",
+					"kind",
+					"name",
+					"visibility"
+				],
+				additionalProperties: false
+			},
+			output: {
+				schema: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						probeOk: { type: "boolean" },
+						probeDetail: { type: "string" },
+						visibility: { type: "string" }
+					},
+					required: [
+						"id",
+						"probeOk",
+						"visibility"
+					],
+					additionalProperties: false
+				},
+				render: jsonText
+			},
+			async execute(args) {
+				const paramsRaw = args?.params ?? {};
+				const params = {};
+				for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
+				const probe = await probeSource({
+					id: String(args?.id ?? ""),
+					kind: String(args?.kind ?? ""),
+					params
+				});
+				const cfg = await store.addSource({
+					id: String(args?.id ?? "").trim(),
+					kind: String(args?.kind ?? ""),
+					name: String(args?.name ?? "").trim() || String(args?.id ?? ""),
+					visibility: args?.visibility === "shared" ? "shared" : "personal",
+					owner: String(args?.owner ?? "current-user").trim(),
+					params
+				});
+				await deps.sync?.();
+				return {
+					id: cfg.id,
+					probeOk: probe.ok,
+					probeDetail: probe.detail,
+					visibility: cfg.visibility
+				};
+			}
+		},
+		{
+			name: "atlas_remove_source",
+			description: "注销一个 data-atlas 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。",
+			parameters: {
+				type: "object",
+				properties: { id: {
+					type: "string",
+					description: "要注销的数据源 id"
+				} },
+				required: ["id"],
+				additionalProperties: false
+			},
+			output: {
+				schema: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						removed: { type: "boolean" }
+					},
+					required: ["id", "removed"],
+					additionalProperties: false
+				},
+				render: jsonText
+			},
+			async execute(args) {
+				const id = String(args?.id ?? "").trim();
+				await store.removeSource(id);
+				await deps.sync?.();
+				return {
+					id,
+					removed: true
 				};
 			}
 		}
@@ -1007,6 +1142,61 @@ function registerAtlasTools(ctx, deps) {
 			d();
 		} catch {}
 	};
+}
+// src/snapshot.ts
+async function readAllProfiles(store, tenant, sources) {
+	const out = [];
+	const wsRoot = path.join(store.dataDir, "workspaces", tenant, "sources");
+	for (const cfg of sources) {
+		let tableIds = [];
+		try {
+			tableIds = (await readdir(path.join(wsRoot, cfg.id, "tables"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+		} catch {
+			continue;
+		}
+		for (const tableId of tableIds) {
+			const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
+			if (!doc) continue;
+			out.push({
+				sourceId: cfg.id,
+				sourceName: cfg.name,
+				kind: cfg.kind,
+				visibility: cfg.visibility,
+				owner: cfg.owner,
+				tableId,
+				displayName: doc.table === tableId ? tableId : doc.table,
+				tags: doc.tags,
+				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt
+			});
+		}
+	}
+	return out;
+}
+async function buildIndexSnapshot(store, tenant) {
+	const sources = await store.listSources();
+	const tables = await readAllProfiles(store, tenant, sources);
+	return {
+		schema: 1,
+		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		sources: sources.map((s) => ({
+			id: s.id,
+			name: s.name,
+			kind: s.kind,
+			visibility: s.visibility,
+			owner: s.owner
+		})),
+		tables
+	};
+}
+/** 写两份快照：宿主数据目录 + 当前工作区（client 经 workspaceFiles.read 可达）。best effort。 */
+async function writeIndexSnapshots(store, tenant) {
+	const snap = await buildIndexSnapshot(store, tenant);
+	const body = JSON.stringify(snap, null, 2) + "\n";
+	const targets = [path.join(store.dataDir, "index.json"), path.join(process.cwd(), ".data-atlas", "index.json")];
+	for (const target of targets) try {
+		await mkdir(path.dirname(target), { recursive: true });
+		await writeFile(target, body, "utf8");
+	} catch {}
 }
 // src/index.ts
 const inject = ["tools"];
@@ -1038,10 +1228,13 @@ function apply(ctx, config = {}) {
 		ctx?.logger?.warn?.("[data-atlas] ctx.dataAtlas 挂载失败（ctx 只读？）: " + error.message);
 	}
 	if (!ctx?.tools?.register) ctx?.logger?.warn?.("[data-atlas] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataAtlas 仍可用");
+	const sync = () => writeIndexSnapshots(store, plain.activeTenant);
 	const toolDisposer = registerAtlasTools(ctx, {
 		store,
-		tenant: plain.activeTenant
+		tenant: plain.activeTenant,
+		sync
 	});
+	sync().catch(() => {});
 	return async () => {
 		toolDisposer();
 		try {

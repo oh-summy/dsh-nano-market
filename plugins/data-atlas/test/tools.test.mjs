@@ -20,7 +20,7 @@ function cfg(id, kind, params) {
   return { id, kind, name: id, visibility: "shared", owner: "rocky", params: params ?? {}, createdAt: new Date().toISOString() };
 }
 
-test("tools: 假 ctx 注册 4 工具（名称逐字）+ 全链路", async () => {
+test("tools: 假 ctx 注册 6 工具（名称逐字）+ 全链路", async () => {
   const d = mkdtempSync(path.join(tmpdir(), "data-atlas-tools-"));
   try {
     const store = new AtlasStore(d);
@@ -33,7 +33,7 @@ test("tools: 假 ctx 注册 4 工具（名称逐字）+ 全链路", async () => 
     const disposer = registerAtlasTools(ctx, { store, tenant: "default" });
     assert.deepEqual(
       registered.map((t) => t.name),
-      ["atlas_list_sources", "atlas_list_tables", "atlas_read_profile", "atlas_refresh_schema"],
+      ["atlas_list_sources", "atlas_list_tables", "atlas_read_profile", "atlas_refresh_schema", "atlas_add_source", "atlas_remove_source"],
     );
     const byName = Object.fromEntries(registered.map((t) => [t.name, t]));
 
@@ -78,9 +78,9 @@ test("tools: 假 ctx 注册 4 工具（名称逐字）+ 全链路", async () => 
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("createAtlasTools: 导出 4 定义且 output.schema 齐备", () => {
+test("createAtlasTools: 导出 6 定义且 output.schema 齐备", () => {
   const defs = createAtlasTools({ store: new AtlasStore(path.join(tmpdir(), "da-noop-")), tenant: "default" });
-  assert.equal(defs.length, 4);
+  assert.equal(defs.length, 6);
   for (const t of defs) {
     assert.equal(typeof t.description, "string");
     assert.ok(t.output?.schema, t.name + " 缺 output.schema");
@@ -114,7 +114,7 @@ test("probes: demo/local/sqlite 探针（存在可读 → ok；缺失 → !ok + 
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("apply(): 假 ctx 装配（ctx.dataAtlas 服务 + 4 工具注册 + disposer 清理）", async () => {
+test("apply(): 假 ctx 装配（ctx.dataAtlas 服务 + 6 工具注册 + disposer 清理）", async () => {
   const mod = await import("../lib/index.mjs");
   const d = mkdtempSync(path.join(tmpdir(), "data-atlas-apply-"));
   try {
@@ -128,12 +128,12 @@ test("apply(): 假 ctx 装配（ctx.dataAtlas 服务 + 4 工具注册 + disposer
     assert.equal(ctx.dataAtlas.store, undefined || ctx.dataAtlas.store, "store 在场");
     assert.ok(ctx.dataAtlas.store instanceof mod.AtlasStore);
     assert.equal(typeof ctx.dataAtlas.probeSource, "function");
-    assert.deepEqual(registered, ["atlas_list_sources", "atlas_list_tables", "atlas_read_profile", "atlas_refresh_schema"]);
+    assert.deepEqual(registered, ["atlas_list_sources", "atlas_list_tables", "atlas_read_profile", "atlas_refresh_schema", "atlas_add_source", "atlas_remove_source"]);
     // enabled: false → 不装配
     const ctx2 = { tools: { register(def) { registered.push(def.name + "-off"); return () => {}; } }, logger: { warn() {} } };
     const noop = mod.apply(ctx2, { enabled: false, dataDir: d, activeTenant: "default" });
     assert.ok(typeof noop === "function");
-    assert.equal(registered.length, 4, "disabled 不注册");
+    assert.equal(registered.length, 6, "disabled 不注册");
     await Promise.resolve(disposer());
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
