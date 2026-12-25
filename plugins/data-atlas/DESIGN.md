@@ -56,7 +56,15 @@ interface DataAdapter {
 - `workspaces/<tenantId>/assembly.json` 声明每环节启用技能；三档预置（简单/标准/全）+ custom 逐环节增删
 - `atlas_workflow_hint(stage)` 返回环节 briefing（提示词 + 技能清单 + 约束）；装配以文件为事实源，即改即生效
 
-## 6. 测试
+## 6. client 通道实测（2026-12-26，v1 定案）
+
+- **ctx.remote**：官方固定命名空间挂载（dsh-api-remotes/src/client/index.ts 的 contributions 列表），**无插件自定义远程通道** → 面板不能直连 ctx.dataAtlas
+- **数据通道（v1）**：host 把注册表+表索引派生快照写 `<dataDir>/index.json` 与 `<workspace cwd>/.data-atlas/index.json`；client 经 `ctx.remote.workspaceFiles.read({ absolutePath })` 读取（10s 轮询）
+- **composer 读写**：session 级 slot 收到标准注入 `useInput`（读 draft）+ `inputActions`（setDraft/insertText）——@ 浮层走 `conversation.input.overlay`（composer 卡片内浮动条目，slots 契约实证）
+- **v1 范围调整**：源登记走对话 + `atlas_add_source`/`atlas_remove_source` 工具（探针前置、visibility 仅登记）；侧边栏面板与添加向导 UI 后补（dev 验证后按需）
+- 待真机验证：workspaceFiles.read 对宿主任意绝对路径的可达边界（若 `~/.data-atlas/index.json` 可读则可去掉工作区副本）；深色模式配色；useInput/inputActions 在 overlay slot 的实际注入面
+
+## 7. 测试
 
 - 知识库状态机 / 适配器契约（fake transport）离线单测；真实云源手动冒烟（README 记录步骤）
 - CI：仓库插件守卫自动纳入（npm ci → build → test → lib/ 判脏）
