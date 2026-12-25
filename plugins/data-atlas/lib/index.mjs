@@ -1188,18 +1188,22 @@ async function buildIndexSnapshot(store, tenant) {
 		tables
 	};
 }
-/** 写两份快照：宿主数据目录 + 当前工作区（client 经 workspaceFiles.read 可达）。best effort。 */
-async function writeIndexSnapshots(store, tenant) {
+/**
+* 写快照：宿主数据目录一份 + 每个已注册工作区根一份（client 经 workspaceFiles.read 按
+* 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
+* 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
+*/
+async function writeIndexSnapshots(store, tenant, workspaceRoots = []) {
 	const snap = await buildIndexSnapshot(store, tenant);
 	const body = JSON.stringify(snap, null, 2) + "\n";
-	const targets = [path.join(store.dataDir, "index.json"), path.join(process.cwd(), ".data-atlas", "index.json")];
+	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".data-atlas", "index.json")));
 	for (const target of targets) try {
 		await mkdir(path.dirname(target), { recursive: true });
 		await writeFile(target, body, "utf8");
 	} catch {}
 }
 // src/index.ts
-const inject = ["tools"];
+const inject = ["tools", "workspaceRegistry"];
 const Config = z.object({
 	enabled: z.boolean().default(true),
 	dataDir: z.string().default(""),
@@ -1228,7 +1232,15 @@ function apply(ctx, config = {}) {
 		ctx?.logger?.warn?.("[data-atlas] ctx.dataAtlas 挂载失败（ctx 只读？）: " + error.message);
 	}
 	if (!ctx?.tools?.register) ctx?.logger?.warn?.("[data-atlas] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataAtlas 仍可用");
-	const sync = () => writeIndexSnapshots(store, plain.activeTenant);
+	const sync = async () => {
+		let roots = [];
+		try {
+			roots = (ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path));
+		} catch {
+			roots = [];
+		}
+		await writeIndexSnapshots(store, plain.activeTenant, roots);
+	};
 	const toolDisposer = registerAtlasTools(ctx, {
 		store,
 		tenant: plain.activeTenant,

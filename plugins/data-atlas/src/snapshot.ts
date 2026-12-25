@@ -54,14 +54,16 @@ export async function buildIndexSnapshot(store: AtlasStore, tenant: string): Pro
   };
 }
 
-/** 写两份快照：宿主数据目录 + 当前工作区（client 经 workspaceFiles.read 可达）。best effort。 */
-export async function writeIndexSnapshots(store: AtlasStore, tenant: string): Promise<void> {
+/**
+ * 写快照：宿主数据目录一份 + 每个已注册工作区根一份（client 经 workspaceFiles.read 按
+ * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
+ * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
+ */
+export async function writeIndexSnapshots(store: AtlasStore, tenant: string, workspaceRoots: string[] = []): Promise<void> {
   const snap = await buildIndexSnapshot(store, tenant);
   const body = JSON.stringify(snap, null, 2) + '\n';
-  const targets = [
-    path.join(store.dataDir, 'index.json'),
-    path.join(process.cwd(), '.data-atlas', 'index.json'),
-  ];
+  const targets = [path.join(store.dataDir, 'index.json')]
+    .concat(workspaceRoots.map((root) => path.join(root, '.data-atlas', 'index.json')));
   for (const target of targets) {
     try {
       await mkdir(path.dirname(target), { recursive: true });

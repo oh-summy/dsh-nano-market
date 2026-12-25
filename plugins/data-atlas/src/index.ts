@@ -11,7 +11,7 @@ import { probeSource } from "./probes.js";
 import { registerAtlasTools } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
 
-export const inject = ["tools"];
+export const inject = ["tools", "workspaceRegistry"];
 
 export const Config = z.object({
   enabled: z.boolean().default(true),
@@ -68,8 +68,15 @@ export function apply(ctx: any, config: any = {}) {
   if (!ctx?.tools?.register) {
     ctx?.logger?.warn?.("[data-atlas] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataAtlas 仍可用");
   }
-  // client 可见索引快照：注册表/档案变更后重写 index.json（client 经 workspaceFiles.read 轮询）
-  const sync = () => writeIndexSnapshots(store, plain.activeTenant);
+  // client 可见索引快照：注册表/档案变更后重写 index.json，落宿主数据目录 + 每个已注册工作区
+  // （workspaceRegistry.list() 实时取；老宿主缺该服务时降级仅写数据目录）
+  const sync = async () => {
+    let roots: string[] = [];
+    try {
+      roots = (ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path));
+    } catch { roots = []; }
+    await writeIndexSnapshots(store, plain.activeTenant, roots);
+  };
   const toolDisposer = registerAtlasTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
 
