@@ -3,3 +3,6 @@ dist/
 .plugin-market-cache/
 .DS_Store
 *.log
+
+# agent worktrees (using-git-worktrees skill)
+.worktrees/
