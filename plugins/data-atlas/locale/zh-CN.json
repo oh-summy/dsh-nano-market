@@ -1,0 +1,9 @@
+{
+  "panelTitle": "data-atlas 数据源",
+  "personalGroup": "个人数据源",
+  "sharedGroup": "公共数据源",
+  "noSources": "还没有数据源——在对话里说「帮我登记一个本地数据源」，agent 会调用 atlas_add_source 完成登记。",
+  "noMatch": "没有匹配的表——继续输入或让 agent 执行 atlas_list_tables 浏览全部表。",
+  "loadFail": "索引快照读取失败（首次使用请先让 agent 登记数据源）。",
+  "insertHint": "点击插入 @源.表 引用"
+}
