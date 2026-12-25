@@ -1,0 +1,69 @@
+{
+  "name": "@oh-summy/data-atlas",
+  "version": "0.1.0",
+  "icon": "./icon.svg",
+  "private": false,
+  "description": "Data analysis workspace for DSH: multi-source registration (BigQuery/local files/SQLite/Feishu/Google Sheets), @source.table references with self-evolving table profiles, and a sidebar panel.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "data-atlas",
+    "data-source",
+    "analysis",
+    "bigquery",
+    "sqlite",
+    "cordis"
+  ],
+  "scripts": {
+    "build": "tsc --noEmit && tsdown src/index.ts -d lib --format esm && node scripts/build-client.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.18.5",
+    "@deepseek-ai/cosmokit": "1.8.6"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "tsdown": "^0.23.2",
+    "typescript": "^7.0.2"
+  },
+  "files": [
+    "README.md",
+    "DESIGN.md",
+    "cordis.patch.yml",
+    "icon.svg",
+    "lib",
+    "locale/*.json",
+    "assets/demo/*.csv"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oh-summy/dsh-nano-market.git",
+    "directory": "plugins/data-atlas"
+  }
+}
