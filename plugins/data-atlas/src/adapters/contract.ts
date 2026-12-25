@@ -4,6 +4,7 @@
 import { AtlasError, type ColumnSchema, type SourceConfig, type SourceKind, type TableRef } from '../types.js';
 import { demoAdapter } from './demo.js';
 import { localAdapter } from './local.js';
+import { sqliteAdapter } from './sqlite.js';
 
 /** 按需装配声明（CLI 名 / 检查命令 / 安装引导）——零依赖源 = []（设计 §8：未装项只给命令与链接，绝不静默安装）。 */
 export interface Prereq {
@@ -24,6 +25,7 @@ export interface DataAdapter {
 const REGISTRY: Partial<Record<SourceKind, DataAdapter>> = {
   demo: demoAdapter,
   local: localAdapter,
+  sqlite: sqliteAdapter,
 };
 
 export function getAdapter(kind: SourceKind): DataAdapter {

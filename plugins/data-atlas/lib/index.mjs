@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var AtlasError = class extends Error {
@@ -368,7 +369,7 @@ const TABLE_EXTS = [
 	"jsonl"
 ];
 const MAX_PROBE_ROWS = 20;
-const MAX_SAMPLE_ROWS = 2e3;
+const MAX_SAMPLE_ROWS$1 = 2e3;
 const RE_INT = /^-?[0-9]+$/;
 const RE_FLOAT = /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/;
 const RE_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$/;
@@ -549,7 +550,7 @@ async function describeTableInRoot(root, cfg, tableId) {
 /** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
 async function sampleTableInRoot(root, cfg, tableId, n) {
 	if (!Number.isFinite(n) || n <= 0) return [];
-	const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
+	const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS$1);
 	const file = await resolveTableFile(root, tableId);
 	const ext = extOf(file);
 	if (ext === "csv" || ext === "tsv") {
@@ -603,10 +604,87 @@ const demoAdapter = {
 	describeSchema: (cfg, tableId) => describeTableInRoot(demoRoot(cfg), cfg, tableId),
 	sampleRows: (cfg, tableId, n) => sampleTableInRoot(demoRoot(cfg), cfg, tableId, n)
 };
+// src/adapters/sqlite.ts
+const MAX_SAMPLE_ROWS = 2e3;
+const TABLE_ID = /^[A-Za-z0-9_.-]+$/;
+function dbPathOf(cfg) {
+	const p = cfg?.params?.dbPath;
+	if (typeof p !== "string" || p.trim() === "") throw new AtlasError("missing-param", "sqlite 源缺 params.dbPath（本地 SQLite 文件路径）");
+	return p;
+}
+/** 表名门禁：白名单 + 禁 ..；不过关一律 bad-table（含双引号注入）。 */
+function checkTableId(tableId) {
+	if (typeof tableId !== "string" || !TABLE_ID.test(tableId) || tableId.includes("..")) throw new AtlasError("bad-table", "tableId 不在白名单或含逃逸/注入字符: " + JSON.stringify(tableId));
+	return tableId;
+}
+/** SQLite 标识符：双引号包裹，内部双引号翻倍（白名单下不可达，纵深防御）。 */
+function ident(name) {
+	return "\"" + name.split("\"").join("\"\"") + "\"";
+}
+/** 每次调用开→关一个只读连接（无共享状态；只读打开绝不建库/写库）。 */
+function withDb(cfg, fn) {
+	let db;
+	try {
+		db = new DatabaseSync(dbPathOf(cfg), { readOnly: true });
+	} catch (error) {
+		throw new AtlasError("bad-path", "SQLite 库打不开（路径不存在或不可读）: " + dbPathOf(cfg) + "（" + error.message + "）");
+	}
+	try {
+		return fn(db);
+	} finally {
+		db.close();
+	}
+}
 // src/adapters/contract.ts
 const REGISTRY = {
 	demo: demoAdapter,
-	local: localAdapter
+	local: localAdapter,
+	sqlite: {
+		kind: "sqlite",
+		auth: "connection-params",
+		prerequisites: [],
+		async listTables(cfg) {
+			return withDb(cfg, (db) => {
+				return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => ({
+					sourceId: cfg.id,
+					tableId: String(r.name),
+					displayName: String(r.name),
+					tags: []
+				}));
+			});
+		},
+		async describeSchema(cfg, tableId) {
+			const safe = checkTableId(tableId);
+			return withDb(cfg, (db) => {
+				const info = db.prepare("PRAGMA table_info(" + ident(safe) + ")").all();
+				const probe = db.prepare("SELECT * FROM " + ident(safe) + " LIMIT 5").all();
+				return {
+					columns: info.map((c) => {
+						const sample = probe.map((r) => r[c.name]).find((v) => v !== null && v !== void 0);
+						return {
+							name: c.name,
+							type: c.type !== void 0 && c.type !== "" ? String(c.type) : "string",
+							nullable: c.notnull === 0,
+							...sample !== void 0 && sample !== null ? { sample: String(sample) } : {}
+						};
+					}),
+					probedAt: (/* @__PURE__ */ new Date()).toISOString()
+				};
+			});
+		},
+		async sampleRows(cfg, tableId, n) {
+			if (!Number.isFinite(n) || n <= 0) return [];
+			const safe = checkTableId(tableId);
+			const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
+			return withDb(cfg, (db) => {
+				return db.prepare("SELECT * FROM " + ident(safe) + " LIMIT ?").all(limit).map((r) => {
+					const out = {};
+					for (const [k, v] of Object.entries(r)) out[k] = v instanceof Uint8Array ? null : v;
+					return out;
+				});
+			});
+		}
+	}
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
