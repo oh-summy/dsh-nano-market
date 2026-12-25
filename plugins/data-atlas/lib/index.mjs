@@ -1,7 +1,8 @@
 import z from "@deepseek-ai/schemastery";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var AtlasError = class extends Error {
@@ -359,6 +360,259 @@ var AtlasStore = class {
 		});
 	}
 };
+// src/adapters/local.ts
+const TABLE_EXTS = [
+	"csv",
+	"tsv",
+	"json",
+	"jsonl"
+];
+const MAX_PROBE_ROWS = 20;
+const MAX_SAMPLE_ROWS = 2e3;
+const RE_INT = /^-?[0-9]+$/;
+const RE_FLOAT = /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/;
+const RE_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$/;
+function rootOf(cfg) {
+	const root = cfg?.params?.rootPath;
+	if (typeof root !== "string" || root.trim() === "") throw new AtlasError("missing-param", "local 源缺 params.rootPath（文件夹或文件路径）");
+	return root;
+}
+function tableIdOf(relNoExt) {
+	return relNoExt.split(path.sep).join("__");
+}
+function parseDelimited(text, delim) {
+	const rows = [];
+	let cur = [];
+	let field = "";
+	let inQ = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (inQ) {
+			if (ch === "\"") {
+				if (text[i + 1] === "\"") {
+					field += "\"";
+					i++;
+				} else inQ = false;
+			} else field += ch;
+		} else if (ch === "\"") inQ = true;
+		else if (ch === delim) {
+			cur.push(field);
+			field = "";
+		} else if (ch === "\n") {
+			cur.push(field);
+			rows.push(cur);
+			cur = [];
+			field = "";
+		} else if (ch !== "\r") field += ch;
+	}
+	if (field !== "" || cur.length > 0) {
+		cur.push(field);
+		rows.push(cur);
+	}
+	return rows.filter((r) => !(r.length === 1 && r[0].trim() === ""));
+}
+/** 列类型推断：前 20 行非空值全 int → int；int/float 混合 → float；全 true/false → bool；
+*  全日期字面量 → date；其余 → string（脏值把列降级为 string）。空值集合 → string。 */
+function inferColumnType(values) {
+	const present = values.map((v) => v.trim()).filter((v) => v !== "");
+	if (present.length === 0) return "string";
+	if (present.every((v) => RE_INT.test(v))) return "int";
+	if (present.every((v) => RE_FLOAT.test(v))) return "float";
+	if (present.every((v) => v === "true" || v === "false")) return "bool";
+	if (present.every((v) => RE_DATE.test(v))) return "date";
+	return "string";
+}
+async function resolveTableFile(root, tableId) {
+	const st = await stat(root).catch(() => null);
+	const candidates = [];
+	if (st?.isFile()) candidates.push(root);
+	else if (st?.isDirectory()) {
+		const rel = tableId.split("__").join(path.sep);
+		for (const ext of TABLE_EXTS) candidates.push(path.join(root, rel + "." + ext));
+	}
+	for (const c of candidates) if ((await stat(c).catch(() => null))?.isFile()) return c;
+	throw new AtlasError("bad-table", "表未找到: " + tableId);
+}
+function extOf(file) {
+	return path.extname(file).toLowerCase().replace(/^\./, "");
+}
+/** shared：root（目录或文件）→ 表清单。demo 适配器复用（设计：demo = rootPath 指向包内 assets/demo 的 local 特例）。 */
+async function listTablesInRoot(root, cfg) {
+	let st;
+	try {
+		st = await stat(root);
+	} catch {
+		throw new AtlasError("bad-path", "rootPath 不存在或不可读: " + root);
+	}
+	const files = [];
+	if (st.isFile()) files.push(root);
+	else if (st.isDirectory()) for (const name of (await readdir(root)).sort()) {
+		const p = path.join(root, name);
+		if ((await stat(p).catch(() => null))?.isFile()) files.push(p);
+	}
+	const refs = [];
+	for (const f of files) {
+		const ext = extOf(f);
+		if (!TABLE_EXTS.includes(ext)) continue;
+		const relNoExt = st.isFile() ? path.basename(f, path.extname(f)) : path.relative(root, f).slice(0, path.relative(root, f).length - path.extname(f).length);
+		refs.push({
+			sourceId: cfg.id,
+			tableId: tableIdOf(relNoExt),
+			displayName: path.basename(f, path.extname(f)),
+			tags: []
+		});
+	}
+	return refs;
+}
+/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
+async function describeTableInRoot(root, cfg, tableId) {
+	const file = await resolveTableFile(root, tableId);
+	const ext = extOf(file);
+	const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+	if (ext === "csv" || ext === "tsv") {
+		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
+		if (rows.length === 0) throw new AtlasError("bad-data", "表为空（无表头）: " + tableId);
+		const header = rows[0].map((h) => h.trim());
+		const probe = rows.slice(1, 21);
+		return {
+			columns: header.map((name, i) => {
+				const values = probe.map((r) => (r[i] ?? "").trim());
+				const nonEmpty = values.filter((v) => v !== "");
+				return {
+					name,
+					type: inferColumnType(values),
+					nullable: values.some((v) => v === ""),
+					...nonEmpty.length > 0 ? { sample: nonEmpty[0] } : {}
+				};
+			}),
+			probedAt
+		};
+	}
+	if (ext === "json") {
+		let data;
+		try {
+			data = JSON.parse(await readFile(file, "utf8"));
+		} catch {
+			throw new AtlasError("bad-data", "JSON 解析失败: " + tableId);
+		}
+		if (!Array.isArray(data)) throw new AtlasError("bad-data", "JSON 源须为对象数组: " + tableId);
+		const recs = data.slice(0, MAX_PROBE_ROWS).filter((r) => r && typeof r === "object" && !Array.isArray(r));
+		if (recs.length === 0) throw new AtlasError("bad-data", "JSON 源为空或无对象记录: " + tableId);
+		return {
+			columns: Object.keys(recs[0]).map((name) => {
+				const values = recs.map((r) => r[name] === void 0 ? "" : String(r[name] ?? "")).filter((v) => v !== "");
+				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null);
+				return {
+					name,
+					type: inferColumnType(values),
+					nullable,
+					...values.length > 0 ? { sample: values[0] } : {}
+				};
+			}),
+			probedAt
+		};
+	}
+	if (ext === "jsonl") {
+		const lines = (await readFile(file, "utf8")).split(/\r?\n/);
+		const recs = [];
+		for (const line of lines) {
+			const t = line.trim();
+			if (!t) continue;
+			if (recs.length >= MAX_PROBE_ROWS) break;
+			try {
+				const parsed = JSON.parse(t);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+				recs.push(parsed);
+			} catch {
+				throw new AtlasError("bad-data", "JSONL 行非法: " + t.slice(0, 60));
+			}
+		}
+		if (recs.length === 0) throw new AtlasError("bad-data", "JSONL 源为空: " + tableId);
+		const keys = [];
+		for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+		return {
+			columns: keys.map((name) => {
+				const values = recs.map((r) => r[name] === void 0 ? "" : String(r[name] ?? "")).filter((v) => v !== "");
+				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null);
+				return {
+					name,
+					type: inferColumnType(values),
+					nullable,
+					...values.length > 0 ? { sample: values[0] } : {}
+				};
+			}),
+			probedAt
+		};
+	}
+	throw new AtlasError("bad-table", "不支持的表扩展名: " + ext);
+}
+/** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
+async function sampleTableInRoot(root, cfg, tableId, n) {
+	if (!Number.isFinite(n) || n <= 0) return [];
+	const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
+	const file = await resolveTableFile(root, tableId);
+	const ext = extOf(file);
+	if (ext === "csv" || ext === "tsv") {
+		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
+		if (rows.length === 0) return [];
+		const header = rows[0].map((h) => h.trim());
+		return rows.slice(1, 1 + limit).map((r) => {
+			const out = {};
+			header.forEach((h, i) => {
+				out[h] = r[i] ?? "";
+			});
+			return out;
+		});
+	}
+	if (ext === "json") {
+		const data = JSON.parse(await readFile(file, "utf8"));
+		if (!Array.isArray(data)) throw new AtlasError("bad-data", "JSON 源须为对象数组: " + tableId);
+		return data.filter((r) => r && typeof r === "object").slice(0, limit);
+	}
+	if (ext === "jsonl") {
+		const out = [];
+		for (const line of (await readFile(file, "utf8")).split(/\r?\n/)) {
+			const t = line.trim();
+			if (!t) continue;
+			if (out.length >= limit) break;
+			out.push(JSON.parse(t));
+		}
+		return out;
+	}
+	throw new AtlasError("bad-table", "不支持的表扩展名: " + ext);
+}
+const localAdapter = {
+	kind: "local",
+	auth: "file-picker",
+	prerequisites: [],
+	listTables: (cfg) => listTablesInRoot(rootOf(cfg), cfg),
+	describeSchema: (cfg, tableId) => describeTableInRoot(rootOf(cfg), cfg, tableId),
+	sampleRows: (cfg, tableId, n) => sampleTableInRoot(rootOf(cfg), cfg, tableId, n)
+};
+// src/adapters/demo.ts
+function demoRoot(cfg) {
+	const custom = cfg?.params?.demoRoot;
+	if (typeof custom === "string" && custom.trim() !== "") return custom;
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "demo");
+}
+const demoAdapter = {
+	kind: "demo",
+	auth: "none",
+	prerequisites: [],
+	listTables: (cfg) => listTablesInRoot(demoRoot(cfg), cfg),
+	describeSchema: (cfg, tableId) => describeTableInRoot(demoRoot(cfg), cfg, tableId),
+	sampleRows: (cfg, tableId, n) => sampleTableInRoot(demoRoot(cfg), cfg, tableId, n)
+};
+// src/adapters/contract.ts
+const REGISTRY = {
+	demo: demoAdapter,
+	local: localAdapter
+};
+function getAdapter(kind) {
+	const a = REGISTRY[kind];
+	if (!a) throw new AtlasError("not-supported", "源类型 " + kind + " 属 Plan 2 云服务源（BQ/飞书/GWS），一期未实现");
+	return a;
+}
 // src/index.ts
 const inject = [];
 const Config = z.object({
@@ -369,4 +623,4 @@ const Config = z.object({
 function apply(ctx, config = {}) {
 	return () => {};
 }
-export { AtlasError, AtlasStore, Config, apply, inject };
+export { AtlasError, AtlasStore, Config, apply, demoAdapter, getAdapter, inject, localAdapter };

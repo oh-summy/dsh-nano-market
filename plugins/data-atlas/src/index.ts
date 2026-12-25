@@ -14,6 +14,10 @@ export const Config = z.object({
 
 // ---- 契约导出（后续任务与测试经由 lib/index.mjs 消费；签名逐字见 types.ts/store.ts）----
 export { AtlasStore } from "./store.js";
+export { getAdapter } from "./adapters/contract.js";
+export { localAdapter } from "./adapters/local.js";
+export { demoAdapter } from "./adapters/demo.js";
+export type { DataAdapter, Prereq } from "./adapters/contract.js";
 export { AtlasError } from "./types.js";
 export type {
   Visibility, SourceKind, TableTag, SourceConfig, TableRef, ColumnSchema, ProfileDoc,
