@@ -1,9 +1,10 @@
 import z from "@deepseek-ai/schemastery";
+import { isVolatile } from "@deepseek-ai/cosmokit";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var AtlasError = class extends Error {
@@ -361,6 +362,64 @@ var AtlasStore = class {
 		});
 	}
 };
+// src/probes.ts
+async function probeSource(cfg) {
+	switch (cfg?.kind) {
+		case "demo": {
+			const root = cfg.params?.demoRoot;
+			if (!root) return {
+				ok: true,
+				detail: "内置示例数据（包内 CSV），开箱可用"
+			};
+			return await stat(root).catch(() => null) ? {
+				ok: true,
+				detail: "示例目录存在且可读: " + root
+			} : {
+				ok: false,
+				detail: "demoRoot 不存在或不可读: " + root
+			};
+		}
+		case "local": {
+			const root = cfg.params?.rootPath;
+			if (!root) return {
+				ok: false,
+				detail: "缺 params.rootPath（本地文件夹或文件路径）"
+			};
+			const s = await stat(root).catch(() => null);
+			if (!s) return {
+				ok: false,
+				detail: "rootPath 不存在或不可读: " + root
+			};
+			return {
+				ok: true,
+				detail: (s.isDirectory() ? "目录" : "文件") + "存在且可读: " + root
+			};
+		}
+		case "sqlite": {
+			const dbPath = cfg.params?.dbPath;
+			if (!dbPath) return {
+				ok: false,
+				detail: "缺 params.dbPath（本地 SQLite 文件路径）"
+			};
+			try {
+				new DatabaseSync(dbPath, { readOnly: true }).close();
+				return {
+					ok: true,
+					detail: "只读连接成功: " + dbPath
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					detail: "只读连接失败（文件缺失或不是 SQLite 库）: " + error.message
+				};
+			}
+		}
+		default: return {
+			ok: false,
+			detail: "云源 " + cfg?.kind + " 一期未实现（Plan 2），暂不可用"
+		};
+	}
+}
 // src/adapters/local.ts
 const TABLE_EXTS = [
 	"csv",
@@ -635,70 +694,359 @@ function withDb(cfg, fn) {
 		db.close();
 	}
 }
+const sqliteAdapter = {
+	kind: "sqlite",
+	auth: "connection-params",
+	prerequisites: [],
+	async listTables(cfg) {
+		return withDb(cfg, (db) => {
+			return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => ({
+				sourceId: cfg.id,
+				tableId: String(r.name),
+				displayName: String(r.name),
+				tags: []
+			}));
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		const safe = checkTableId(tableId);
+		return withDb(cfg, (db) => {
+			const info = db.prepare("PRAGMA table_info(" + ident(safe) + ")").all();
+			const probe = db.prepare("SELECT * FROM " + ident(safe) + " LIMIT 5").all();
+			return {
+				columns: info.map((c) => {
+					const sample = probe.map((r) => r[c.name]).find((v) => v !== null && v !== void 0);
+					return {
+						name: c.name,
+						type: c.type !== void 0 && c.type !== "" ? String(c.type) : "string",
+						nullable: c.notnull === 0,
+						...sample !== void 0 && sample !== null ? { sample: String(sample) } : {}
+					};
+				}),
+				probedAt: (/* @__PURE__ */ new Date()).toISOString()
+			};
+		});
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const safe = checkTableId(tableId);
+		const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
+		return withDb(cfg, (db) => {
+			return db.prepare("SELECT * FROM " + ident(safe) + " LIMIT ?").all(limit).map((r) => {
+				const out = {};
+				for (const [k, v] of Object.entries(r)) out[k] = v instanceof Uint8Array ? null : v;
+				return out;
+			});
+		});
+	}
+};
 // src/adapters/contract.ts
 const REGISTRY = {
 	demo: demoAdapter,
 	local: localAdapter,
-	sqlite: {
-		kind: "sqlite",
-		auth: "connection-params",
-		prerequisites: [],
-		async listTables(cfg) {
-			return withDb(cfg, (db) => {
-				return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => ({
-					sourceId: cfg.id,
-					tableId: String(r.name),
-					displayName: String(r.name),
-					tags: []
-				}));
-			});
-		},
-		async describeSchema(cfg, tableId) {
-			const safe = checkTableId(tableId);
-			return withDb(cfg, (db) => {
-				const info = db.prepare("PRAGMA table_info(" + ident(safe) + ")").all();
-				const probe = db.prepare("SELECT * FROM " + ident(safe) + " LIMIT 5").all();
-				return {
-					columns: info.map((c) => {
-						const sample = probe.map((r) => r[c.name]).find((v) => v !== null && v !== void 0);
-						return {
-							name: c.name,
-							type: c.type !== void 0 && c.type !== "" ? String(c.type) : "string",
-							nullable: c.notnull === 0,
-							...sample !== void 0 && sample !== null ? { sample: String(sample) } : {}
-						};
-					}),
-					probedAt: (/* @__PURE__ */ new Date()).toISOString()
-				};
-			});
-		},
-		async sampleRows(cfg, tableId, n) {
-			if (!Number.isFinite(n) || n <= 0) return [];
-			const safe = checkTableId(tableId);
-			const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
-			return withDb(cfg, (db) => {
-				return db.prepare("SELECT * FROM " + ident(safe) + " LIMIT ?").all(limit).map((r) => {
-					const out = {};
-					for (const [k, v] of Object.entries(r)) out[k] = v instanceof Uint8Array ? null : v;
-					return out;
-				});
-			});
-		}
-	}
+	sqlite: sqliteAdapter
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
 	if (!a) throw new AtlasError("not-supported", "源类型 " + kind + " 属 Plan 2 云服务源（BQ/飞书/GWS），一期未实现");
 	return a;
 }
+// src/tools.ts
+const LIST_TABLES_LIMIT = 200;
+function accessText(kind) {
+	switch (kind) {
+		case "demo": return "adapter:demo（内置示例 CSV）";
+		case "local": return "adapter:local（本地文件/文件夹）";
+		case "sqlite": return "adapter:sqlite（本地文件库，只读）";
+		default: return "adapter:" + kind;
+	}
+}
+async function findSource(store, sourceId) {
+	const cfg = (await store.listSources()).find((s) => s.id === sourceId);
+	if (!cfg) throw new AtlasError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 atlas_list_sources 看现有源）");
+	return cfg;
+}
+/** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
+async function ensureProfile(store, tenant, cfg, tableId) {
+	const existing = await store.readProfile(tenant, cfg.id, tableId);
+	if (existing) return existing;
+	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const doc = {
+		source: cfg.id,
+		table: tableId,
+		updatedAt: now,
+		schemaSnapshot: schema,
+		tags: [],
+		access: accessText(cfg.kind),
+		freshness: now,
+		rules: []
+	};
+	await store.writeProfile(tenant, doc);
+	return doc;
+}
+/** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
+function renderProfileText(cfg, tableId, doc, body) {
+	const lines = [];
+	lines.push("# 表档案 " + doc.source + "." + doc.table);
+	lines.push("source: " + doc.source);
+	lines.push("table: " + doc.table);
+	lines.push("access: " + doc.access);
+	lines.push("updatedAt: " + doc.updatedAt);
+	if (doc.freshness) lines.push("freshness: " + doc.freshness + "（schema 最后探查时间；数据新鲜度以源为准）");
+	lines.push("tags: " + (doc.tags.length > 0 ? doc.tags.join(", ") : "（无）"));
+	const snap = doc.schemaSnapshot;
+	if (snap) {
+		lines.push("schemaSnapshot:");
+		for (const c of snap.columns) lines.push("  - " + c.name + ": " + c.type + (c.nullable ? "（可空）" : "") + (c.sample !== void 0 ? " 示例=\"" + c.sample + "\"" : ""));
+		lines.push("  探查时间: " + snap.probedAt);
+	}
+	if (doc.rules.length > 0) {
+		lines.push("rules:");
+		for (const r of doc.rules) lines.push("  - " + r.id + " [" + r.kind + "] " + r.subject + "（" + r.status + "）");
+	} else lines.push("rules: （无）");
+	lines.push("---");
+	lines.push(body.trim() === "" ? "## 标签\n（暂无条目）" : body.trimEnd());
+	return lines.join("\n");
+}
+function jsonText(_args, value) {
+	return [{
+		type: "text",
+		text: JSON.stringify(value, null, 2)
+	}];
+}
+function rawText(_args, value) {
+	return [{
+		type: "text",
+		text: String(value ?? "")
+	}];
+}
+function createAtlasTools(deps) {
+	const { store, tenant } = deps;
+	return [
+		{
+			name: "atlas_list_sources",
+			description: "列出 data-atlas 已登记的全部数据源（id、kind、名称、visibility/owner 登记、连接参数与最近探查状态）。无参数。需要分析数据时先调用它拿到 sourceId，再用 atlas_list_tables 看该源的表清单。",
+			parameters: {
+				type: "object",
+				properties: {},
+				additionalProperties: false
+			},
+			output: {
+				schema: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							id: { type: "string" },
+							kind: { type: "string" },
+							name: { type: "string" },
+							visibility: { type: "string" },
+							owner: { type: "string" },
+							params: { type: "object" },
+							createdAt: { type: "string" },
+							lastProbe: { type: "string" },
+							probeOk: { type: "boolean" }
+						}
+					}
+				},
+				render: jsonText
+			},
+			async execute() {
+				return store.listSources();
+			}
+		},
+		{
+			name: "atlas_list_tables",
+			description: "列出数据源下的全部表（tableId + displayName）；无档案的表自动懒建档（登记 schema 快照），无需再单独建档。单次最多返回 200 张表，超出部分被截断。",
+			parameters: {
+				type: "object",
+				properties: { sourceId: {
+					type: "string",
+					description: "数据源 id，取自 atlas_list_sources（如 demo / 本地源 id）"
+				} },
+				required: ["sourceId"],
+				additionalProperties: false
+			},
+			output: {
+				schema: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							sourceId: { type: "string" },
+							tableId: { type: "string" },
+							displayName: { type: "string" },
+							tags: {
+								type: "array",
+								items: { type: "string" }
+							}
+						}
+					}
+				},
+				render: jsonText
+			},
+			async execute(args) {
+				const sourceId = String(args?.sourceId ?? "").trim();
+				const cfg = await findSource(store, sourceId);
+				const refs = await getAdapter(cfg.kind).listTables(cfg);
+				const out = [];
+				for (const ref of refs) {
+					if (out.length >= LIST_TABLES_LIMIT) break;
+					await ensureProfile(store, tenant, cfg, ref.tableId);
+					out.push(ref);
+				}
+				return out;
+			}
+		},
+		{
+			name: "atlas_read_profile",
+			description: "读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。",
+			parameters: {
+				type: "object",
+				properties: {
+					sourceId: {
+						type: "string",
+						description: "数据源 id，取自 atlas_list_sources"
+					},
+					tableId: {
+						type: "string",
+						description: "表的 tableId（atlas_list_tables 返回值，不是 displayName）"
+					}
+				},
+				required: ["sourceId", "tableId"],
+				additionalProperties: false
+			},
+			output: {
+				schema: { type: "string" },
+				render: rawText
+			},
+			async execute(args) {
+				const sourceId = String(args?.sourceId ?? "").trim();
+				const tableId = String(args?.tableId ?? "").trim();
+				const cfg = await findSource(store, sourceId);
+				return renderProfileText(cfg, tableId, await ensureProfile(store, tenant, cfg, tableId), (await store.readProfileFile(tenant, cfg.id, tableId))?.body ?? "");
+			}
+		},
+		{
+			name: "atlas_refresh_schema",
+			description: "手动刷新一张表的 schema 快照：重新探查源侧列结构并更新档案的 schemaSnapshot 与 freshness（最后探查时间）；标签/规则保留不动。真实取数始终以源为准，快照只是上下文缓存——怀疑源表结构变化后再调用。",
+			parameters: {
+				type: "object",
+				properties: {
+					sourceId: {
+						type: "string",
+						description: "数据源 id，取自 atlas_list_sources"
+					},
+					tableId: {
+						type: "string",
+						description: "表的 tableId（atlas_list_tables 返回值）"
+					}
+				},
+				required: ["sourceId", "tableId"],
+				additionalProperties: false
+			},
+			output: {
+				schema: {
+					type: "object",
+					properties: {
+						sourceId: { type: "string" },
+						tableId: { type: "string" },
+						probedAt: { type: "string" },
+						columnCount: { type: "number" },
+						freshness: { type: "string" }
+					},
+					additionalProperties: false
+				},
+				render: jsonText
+			},
+			async execute(args) {
+				const sourceId = String(args?.sourceId ?? "").trim();
+				const tableId = String(args?.tableId ?? "").trim();
+				const cfg = await findSource(store, sourceId);
+				const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+				const now = (/* @__PURE__ */ new Date()).toISOString();
+				const existing = await store.readProfile(tenant, cfg.id, tableId);
+				const doc = {
+					source: cfg.id,
+					table: tableId,
+					updatedAt: now,
+					schemaSnapshot: schema,
+					tags: existing?.tags ?? [],
+					access: existing?.access ?? accessText(cfg.kind),
+					freshness: now,
+					rules: existing?.rules ?? []
+				};
+				await store.writeProfile(tenant, doc);
+				return {
+					sourceId: cfg.id,
+					tableId,
+					probedAt: schema.probedAt,
+					columnCount: schema.columns.length,
+					freshness: now
+				};
+			}
+		}
+	];
+}
+/** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
+function registerAtlasTools(ctx, deps) {
+	const disposers = [];
+	for (const def of createAtlasTools(deps)) {
+		const reg = ctx?.tools?.register;
+		if (typeof reg !== "function") continue;
+		try {
+			const d = reg.call(ctx.tools, def);
+			if (typeof d === "function") disposers.push(d);
+		} catch (error) {
+			ctx?.logger?.warn?.("[data-atlas] 工具注册失败 " + def.name + ": " + error.message);
+		}
+	}
+	return () => {
+		for (const d of disposers) try {
+			d();
+		} catch {}
+	};
+}
 // src/index.ts
-const inject = [];
+const inject = ["tools"];
 const Config = z.object({
 	enabled: z.boolean().default(true),
 	dataDir: z.string().default(""),
 	activeTenant: z.string().default("default")
 });
-function apply(ctx, config = {}) {
-	return () => {};
+function plainConfig(config) {
+	const out = {};
+	const src = config && typeof config === "object" ? config : {};
+	for (const [k, v] of Object.entries(src)) out[k] = isVolatile(v) ? v.get() : v;
+	return {
+		enabled: out.enabled === void 0 ? true : Boolean(out.enabled),
+		dataDir: typeof out.dataDir === "string" ? out.dataDir : "",
+		activeTenant: typeof out.activeTenant === "string" && out.activeTenant.trim() !== "" ? out.activeTenant : "default"
+	};
 }
-export { AtlasError, AtlasStore, Config, apply, demoAdapter, getAdapter, inject, localAdapter };
+function apply(ctx, config = {}) {
+	const plain = plainConfig(config);
+	if (!plain.enabled) return () => {};
+	const store = new AtlasStore(plain.dataDir);
+	try {
+		ctx.dataAtlas = {
+			store,
+			probeSource
+		};
+	} catch (error) {
+		ctx?.logger?.warn?.("[data-atlas] ctx.dataAtlas 挂载失败（ctx 只读？）: " + error.message);
+	}
+	if (!ctx?.tools?.register) ctx?.logger?.warn?.("[data-atlas] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataAtlas 仍可用");
+	const toolDisposer = registerAtlasTools(ctx, {
+		store,
+		tenant: plain.activeTenant
+	});
+	return async () => {
+		toolDisposer();
+		try {
+			delete ctx.dataAtlas;
+		} catch {}
+	};
+}
+export { AtlasError, AtlasStore, Config, apply, createAtlasTools, demoAdapter, getAdapter, inject, localAdapter, probeSource, registerAtlasTools, sqliteAdapter };
