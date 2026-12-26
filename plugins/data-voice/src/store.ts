@@ -258,11 +258,11 @@ export class DataVoiceStore {
 
   constructor(dataDir?: string) {
     this.dataDir = path.resolve(dataDir && dataDir.trim() !== '' ? dataDir : path.join(homedir(), '.datavoice'));
-    // 改名迁移（data-atlas → data-voice，2026-12-26）：旧目录存在且新目录缺席时整体改名一次。
+    // 改名迁移（data-voice → data-voice，2026-12-26）：旧目录存在且新目录缺席时整体改名一次。
     // 幂等：迁移后旧路径不存在，二次装载直接跳过；显式 dataDir 不触发（用户明确指定了落点）。
     const target = this.dataDir;
     if (!dataDir || dataDir.trim() === '') {
-      const legacy = path.join(homedir(), '.data-atlas');
+      const legacy = path.join(homedir(), '.data-voice');
       void (async () => {
         try {
           await stat(legacy);
