@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DataVoice 数说",
+    "description": "数说 · 团队数据分析工作台。把本地文件 / SQLite（二期：BigQuery / 飞书 / Google Sheets）登记为数据源；在对话里 @源.表 直接引用任意一张表；agent 自动读取每张表的自进化档案（schema 快照、标签、业务规则），按需取数、就地分析。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

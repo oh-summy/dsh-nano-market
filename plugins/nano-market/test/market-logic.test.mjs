@@ -3,7 +3,7 @@
 // 构建（build-client.mjs）把同一份实现拼进客户端包体，两条消费路径、一份实现。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeEntry, normalizeEntries, updateTarget, updatePayloadOf, presentedVersion, parseEntriesCache, parseBundlesCache, STATE_CACHE_TTL, switchLockedOut } from "../client-src/market-logic.js";
+import { normalizeEntry, normalizeEntries, SELF_PACKAGE, updateTarget, updatePayloadOf, presentedVersion, parseEntriesCache, parseBundlesCache, STATE_CACHE_TTL, switchLockedOut } from "../client-src/market-logic.js";
 
 // 宿主实时数据形态：版本对象由宿主 listing 计算 update 资格（布尔），
 // install.spec 是「pin 到完整 commit 的 git spec」（git 源）。
@@ -22,6 +22,19 @@ const hostEntry = (versions, over = {}) => ({
   versions,
   installation: { status: "update-available" },
   ...over,
+});
+
+test("normalizeEntries：过滤市场自身条目（管理页不重复列出 Nano Market）", () => {
+  const raws = [
+    hostEntry([hostVersion()], { name: "@oh-summy/dsh-remote" }),
+    hostEntry([hostVersion()], { name: "@oh-summy/nano-market" }),
+    hostEntry([hostVersion()], { name: "@oh-summy/connect-lark" }),
+    null,
+  ];
+  const entries = normalizeEntries(raws);
+  assert.deepEqual(entries.map((e) => e.name), ["@oh-summy/dsh-remote", "@oh-summy/connect-lark"],
+    "市场自身（@oh-summy/nano-market）必须被过滤；其它条目与 null 容错不受影响");
+  assert.equal(SELF_PACKAGE, "@oh-summy/nano-market", "SELF_PACKAGE 常量是本修复的锚点");
 });
 
 test("normalizeEntry：保留宿主的 update 资格布尔与 install 规格（P0-1 回归）", () => {

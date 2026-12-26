@@ -1,0 +1,11 @@
+# bundle layer for @oh-summy/data-voice: 数据源注册 / 表档案（自进化知识库雏形）/ agent 工具。
+# 一期无权限判定：visibility 仅登记；activeTenant 保留字段，一期恒 default（设计文档 §1）。abo 端无第二开关。
+- insert:
+    - id: data-voice
+      name: '@oh-summy/data-voice'
+      config:
+        enabled: true
+        # 空 = 默认 ~/.datavoice（宿主数据，插件升级不触碰）
+        dataDir: ''
+        # 一期恒 default；租户体系后移，字段与落盘层级保留
+        activeTenant: default

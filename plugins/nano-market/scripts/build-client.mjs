@@ -12,6 +12,14 @@ const snapshot = JSON.parse(readFileSync(new URL("../src/market-snapshot.json", 
 const logic = readFileSync(new URL("../client-src/market-logic.js", import.meta.url), "utf8").replace(/^export /gm, "");
 const body = logic + "\n" + readFileSync(new URL("../client-src/client.js", import.meta.url), "utf8");
 const { name } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+// 构建期守卫：market-logic.js 的 SELF_PACKAGE 必须等于本包名，否则「市场不列出自己」静默失效。
+const selfMatch = logic.match(/SELF_PACKAGE\s*=\s*"([^"]+)"/);
+if (!selfMatch || selfMatch[1] !== name) {
+  throw new Error(
+    "market-logic.js 的 SELF_PACKAGE（" + (selfMatch ? selfMatch[1] : "未找到") +
+    "）与 package.json 的 name（" + name + "）不一致——市场会把自己的条目列进管理页。",
+  );
+}
 const out = `window.__ModuleLoader__.load({
 \tid: ${JSON.stringify(name)},
 \tfactory: (require) => {
