@@ -146,10 +146,10 @@ function render() {
 test("渲染探针：非空快照首渲染不抛错、无安装按钮、水合窗口开关禁用（fail-closed）", async () => {
   const tree = render(); // 旧代码在此处抛 freshConfirmed ReferenceError（一轮 P0）
   const acc = collect(tree);
-  // 首注册后快照含 nano-market 自己 → 3 行
-  assert.equal(Object.keys(acc.rows).length, 3);
+  // 自我列出修复后市场行不含 nano-market 自己 → 2 行
+  assert.equal(Object.keys(acc.rows).length, 2);
   assert.ok(acc.rows["@oh-summy/dsh-remote"]);
-  assert.ok(acc.rows["@oh-summy/nano-market"]);
+  assert.equal(acc.rows["@oh-summy/nano-market"], undefined);
   for (const row of Object.values(acc.rows)) {
     assert.equal(row.buttons.filter((b) => b.label === "install").length, 0, "不得再有安装按钮");
     for (const sw of row.switches) assert.equal(sw.disabled, true, "水合窗口（fresh=false）开关必须禁用");
@@ -166,17 +166,14 @@ test("渲染探针：实时数据到达后开关解锁、可更新行出现可�
   const acc = collect(tree2);
   const remote = acc.rows["@oh-summy/dsh-remote"];
   const lark = acc.rows["@oh-summy/connect-lark"];
-  const self = acc.rows["@oh-summy/nano-market"];
-  assert.ok(remote && lark && self, "实时数据后三行都渲染（含 nano-market 自己）");
+  assert.ok(remote && lark, "实时数据后其它插件行渲染");
+  assert.equal(acc.rows["@oh-summy/nano-market"], undefined, "市场自身行已被过滤（自我列出修复）");
   for (const sw of remote.switches) assert.equal(sw.disabled, false, "bundlesFresh 后开关解锁");
   for (const sw of lark.switches) assert.equal(sw.disabled, false);
-  // nano-market 自己未装入（探针世界无其 bundle）：开关禁用
-  for (const sw of self.switches) assert.equal(sw.disabled, true, "未装入行开关禁用");
   const updates = remote.buttons.filter((b) => b.label === "update");
   assert.equal(updates.length, 1, "可更新行应有更新按钮");
   for (const b of updates) assert.equal(b.disabled, false, "marketFresh 后更新按钮解锁");
   assert.equal(lark.buttons.filter((b) => b.label === "update").length, 0, "已最新行不得有更新按钮");
-  assert.equal(self.buttons.filter((b) => b.label === "update").length, 0, "未装入行不得有更新按钮");
 });
 
 test("渲染探针：0.2.x 旧宿主（0 参签名）经回退路径也能读到清单并解锁开关", async () => {
