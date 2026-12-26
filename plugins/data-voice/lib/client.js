@@ -489,12 +489,15 @@ function buildCandidates(index, word) {
 
 function DataVoicePopup(props, ctx) {
   const t = ctx.locale.bind(NS);
-  const [open, setOpen] = React.useState(false);
+  const [manualOpen, setManualOpen] = React.useState(false);
+  const [copied, setCopied] = React.useState("");
   const [index, setIndex] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
+  const [query, setQuery] = React.useState("");
   const useInput = props && typeof props.useInput === "function" ? props.useInput : null;
   const inputActions = props && props.inputActions;
   const draftVal = useInput ? useInput((s) => (s && typeof s.draft === "string" ? s.draft : "")) : "";
+  const token = detectAtToken(draftVal);
 
   React.useEffect(() => {
     let alive = true;
@@ -504,38 +507,52 @@ function DataVoicePopup(props, ctx) {
     return () => { alive = false; clearInterval(timer); };
   }, [ctx]);
 
-  React.useEffect(() => { setOpen(detectAtToken(draftVal) !== null); }, [draftVal]);
+  // 自动模式：useInput 可用时跟随 @ 输入；手动模式：useInput 缺席时由常驻芯片触发
+  const [autoOpen, setAutoOpen] = React.useState(false);
+  React.useEffect(() => { if (useInput) setAutoOpen(token !== null); }, [draftVal, useInput]);
+  const open = useInput ? autoOpen : manualOpen;
   React.useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e) => { if (e.key === "Escape") { setAutoOpen(false); setManualOpen(false); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open]);
 
-  if (!open) return null;
-  const token = detectAtToken(draftVal);
-  if (!token) return null;
-  const { personal, shared } = buildCandidates(index, token.word);
+  if (!open) {
+    if (useInput) return null; // 自动模式关合即无渲染
+    // 降级触发芯片：composer 卡内常驻，点击展开候选面板
+    return React.createElement("button", {
+      className: "dv-btn",
+      style: { marginLeft: "6px", flexShrink: 0 },
+      onClick: () => { setManualOpen(true); },
+      title: t.panelTitle,
+    }, "＠ " + t.panel);
+  }
+  const word = token ? token.word : query.trim();
+  const { personal, shared } = buildCandidates(index, word);
 
   const pick = (entry) => {
-    try {
-      if (inputActions && typeof inputActions.setDraft === "function") {
-        inputActions.setDraft(draftVal.slice(0, token.start) + entry.insert);
-      }
-    } catch { /* 提交锁定等场景：保持原状 */ }
-    setOpen(false);
+    if (token && inputActions && typeof inputActions.setDraft === "function") {
+      try { inputActions.setDraft(draftVal.slice(0, token.start) + entry.insert); } catch { }
+      setAutoOpen(false);
+      return;
+    }
+    // 手动模式：无法可靠改写 draft → 复制到剪贴板 + 提示
+    try { navigator.clipboard.writeText(entry.insert); setCopied(entry.insert); setTimeout(() => setCopied(""), 2000); } catch { }
   };
 
+  const chip = (text) => React.createElement("span", { style: { fontSize: "11px", border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, text);
   const row = (entry, color) => React.createElement("div", {
     key: entry.kind + ":" + entry.sourceId + ":" + entry.tableId,
-    style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 10px", cursor: "pointer", borderRadius: "6px", fontSize: "13px" },
+    className: "dv-card",
+    style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 10px", cursor: "pointer", borderRadius: "8px", fontSize: "13px" },
     onMouseDown: (e) => { e.preventDefault(); pick(entry); },
     title: t.insertHint,
   },
     React.createElement("span", { style: { width: "8px", height: "8px", borderRadius: "50%", background: color, flexShrink: 0 } }),
     React.createElement("span", { style: { fontWeight: 500 } }, entry.displayName || entry.tableId || entry.sourceId),
     React.createElement("span", { style: { opacity: 0.55, fontSize: "12px" } }, entry.kind === "table" ? "@" + entry.sourceId + "." + entry.tableId : "@" + entry.sourceId + ".…"),
-    (entry.tags || []).slice(0, 3).map((tag) => React.createElement("span", { key: tag, style: { fontSize: "11px", border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, tag)),
+    (entry.tags || []).slice(0, 3).map((tag) => React.createElement("span", { key: tag }, chip(tag))),
   );
 
   const rows = [];
@@ -551,22 +568,39 @@ function DataVoicePopup(props, ctx) {
 
   return React.createElement("div", {
     style: {
-      position: "fixed", bottom: "140px", left: "50%", transform: "translateX(-50%)",
-      minWidth: "320px", maxWidth: "520px", maxHeight: "280px", overflowY: "auto",
+      position: "fixed", bottom: "120px", left: "50%", transform: "translateX(-50%)",
+      minWidth: "300px", maxWidth: "480px", maxHeight: "300px", overflowY: "auto",
       background: "var(--dsh-bg, #ffffff)", color: "inherit",
-      border: "1px solid rgba(127,127,127,0.35)", borderRadius: "10px",
-      boxShadow: "0 8px 24px rgba(0,0,0,0.18)", padding: "6px", zIndex: 1000,
+      border: "1px solid rgba(127,127,127,0.3)", borderRadius: "12px",
+      boxShadow: "0 10px 30px rgba(0,0,0,0.16)", padding: "6px", zIndex: 1000,
     },
     onMouseDown: (e) => e.preventDefault(),
   },
-    React.createElement("div", { style: { fontSize: "11px", opacity: 0.6, padding: "4px 10px 0" } }, t.panelTitle + " · " + PACKAGE),
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "4px 8px 2px" } },
+      React.createElement("span", { style: { fontSize: "11px", opacity: 0.6, flex: 1 } }, t.panelTitle + " · " + t.insertHint),
+      copied ? React.createElement("span", { style: { fontSize: "11px", color: "#22c55e" } }, copied + " ✓") : null,
+    ),
+    !useInput ? React.createElement("input", {
+      className: "dv-input", style: { margin: "2px 8px 4px", width: "calc(100% - 16px)" },
+      placeholder: t.panelTitle, value: query, onChange: (e) => setQuery(e.target.value),
+    }) : null,
     body,
   );
 }
 
 function apply(ctx) {
   const t = ctx.locale.bind(NS);
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), "data-voice: dictionaries");
+  // locale.register 对重复 (ns, locale) 直接 throw（源码实证）：热重载重跑 apply 会重复注册，
+  // 抛错会中断后续 effect（@ 浮层因此消失）且字典停留在首版（「3 undefined」根因）。
+  // 解法：旧 disposer 挂 globalThis，重载时先注销再注册，字典始终与最新代码同步。
+  ctx.effect(() => {
+    const k = "__DATAVOICE_LOCALE_DISPOSER__";
+    const g = globalThis;
+    try { if (typeof g[k] === "function") g[k](); } catch { }
+    const dispose = ctx.locale.register(NS, { zh, en });
+    g[k] = dispose;
+    return () => { try { if (g[k] === dispose) { dispose(); delete g[k]; } } catch { } };
+  }, "data-voice: dictionaries");
 
   // 面板写通道（configForms）+ 组件样式（hover/按钮/输入框；主题继承 currentColor）
   const writer = createSourcesWriter(ctx);
