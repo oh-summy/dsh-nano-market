@@ -379,7 +379,9 @@ function apply(ctx) {
   }, (props) => DataVoicePanel(ctx))), "data-voice: main panel");
 
   // @ 浮层（composer input.overlay；session 级标准注入 useInput/inputActions）
+  // 注意：slots.register 的 name 必须等于被注入的槽位名（父槽 children 表声明的名字），
+  // 自造名会同步失败「slot … is not declared」（2026-12-26 真机实测）。
   ctx.effect(() => ctx.slots.inject("conversation.input.overlay", () => ctx.slots.register({
-    name: "data-voice.popup", key: PACKAGE, locale: NS,
+    name: "conversation.input.overlay", key: PACKAGE, locale: NS,
   }, (props) => DataVoicePopup(props, ctx))), "data-voice: @ popup");
 }

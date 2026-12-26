@@ -245,7 +245,7 @@ var DataVoiceStore = class {
 		this.dataDir = path.resolve(dataDir && dataDir.trim() !== "" ? dataDir : path.join(homedir(), ".datavoice"));
 		const target = this.dataDir;
 		if (!dataDir || dataDir.trim() === "") {
-			const legacy = path.join(homedir(), ".data-atlas");
+			const legacy = path.join(homedir(), ".data-voice");
 			(async () => {
 				try {
 					await stat(legacy);
