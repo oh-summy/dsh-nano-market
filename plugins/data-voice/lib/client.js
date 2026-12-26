@@ -11,7 +11,8 @@ window.__ModuleLoader__.load({
 //   client 经 ctx.remote.session.list() 找会话 → 其 cwd → ctx.remote.workspaceFiles.read(
 //   sessionId, 宿主绝对路径) 读取。remote.session/workspaceFiles 软读（ctx.get），老宿主缺失时降级。
 // 写操作（登记/删除/刷新）走 agent 工具（datavoice_add_source 等）——面板只做浏览与引导。
-const inject = ["slots", "locale", "remote"];
+const P = require("@deepseek-ai/dsh-client-ui-primitives");
+const inject = ["slots", "locale", "remote", "configForms"];
 
 const NS = "data-voice.panel";
 const PACKAGE = "@oh-summy/data-voice";
@@ -43,6 +44,28 @@ const zh = {
   noMatch: "没有匹配的表——继续输入或让 agent 执行 datavoice_list_tables 浏览全部表。",
   loadFail: "索引快照读取失败（首次使用请先让 agent 登记数据源）。",
   insertHint: "点击插入 @源.表 引用",
+  addSourceBtn: "＋ 添加数据源",
+  formTitle: "登记数据源",
+  formId: "源 ID",
+  formIdHint: "字母数字点连字符，如 local-sales；@引用的前缀",
+  formName: "显示名",
+  formKind: "类型",
+  formVisibility: "可见范围",
+  visPersonal: "个人（仅本人）",
+  visShared: "公共（团队共享）",
+  formOwner: "登记人",
+  formPathLocal: "本地路径（文件夹或 CSV/TSV/JSON/JSONL 文件）",
+  formPathSqlite: "SQLite 文件路径（.db / .sqlite）",
+  formTags: "业务标签（逗号分隔，初始键：订单/客户/财务…）",
+  submit: "登记并探查",
+  cancel: "取消",
+  saving: "保存中…",
+  saved: "已保存 ✓（正在生效…）",
+  saveFail: "保存失败：",
+  deleteSource: "删除",
+  confirmDelete: "再点一次确认删除",
+  dupId: "源 ID 已存在",
+  badId: "ID 只允许字母数字点连字符",
 };
 
 const en = {
@@ -70,6 +93,28 @@ const en = {
   noMatch: "No matching table — keep typing or ask the agent to run datavoice_list_tables.",
   loadFail: "Index snapshot unavailable (register a source first).",
   insertHint: "Click to insert a @source.table reference",
+  addSourceBtn: "＋ Add source",
+  formTitle: "Register a data source",
+  formId: "Source ID",
+  formIdHint: "letters/digits/dots/dashes, e.g. local-sales; used as @ prefix",
+  formName: "Display name",
+  formKind: "Type",
+  formVisibility: "Visibility",
+  visPersonal: "Personal",
+  visShared: "Shared",
+  formOwner: "Owner",
+  formPathLocal: "Local path (folder or CSV/TSV/JSON/JSONL file)",
+  formPathSqlite: "SQLite file path (.db / .sqlite)",
+  formTags: "Business tags (comma-separated; seed keys: orders/customers/finance…)",
+  submit: "Register & probe",
+  cancel: "Cancel",
+  saving: "Saving…",
+  saved: "Saved ✓ (taking effect…)",
+  saveFail: "Save failed: ",
+  deleteSource: "Delete",
+  confirmDelete: "Click again to confirm",
+  dupId: "Source ID already exists",
+  badId: "ID allows letters/digits/dots/dashes only",
 };
 
 // ---- 索引快照读取（宿主绝对路径 + 会话作用域）----
@@ -108,7 +153,56 @@ function DataVoiceIcon(props) {
 }
 
 // ---- 数据源面板（main 面板，key = PANEL_ID；浏览 + agent 引导，写操作走工具）----
-const KIND_LABEL = { demo: "示例", local: "本地", sqlite: "SQLite" };
+const KIND_LABEL = { demo: "示例", local: "本地", sqlite: "SQLite", bq: "BigQuery", "lark-base": "飞书多维", "lark-sheet": "飞书表格", "gws-sheet": "Google 表格" };
+const KIND_ENUM = ["demo", "local", "sqlite", "bq", "lark-base", "lark-sheet", "gws-sheet"];
+
+// ---- sources 字段定义（configForms JSON 往返：面板程序化写，用户不见原始文本）----
+function sourcesFieldDefinition(field) {
+  const base = P.settingsTextField(field.path);
+  return {
+    ...base,
+    format(value) { return JSON.stringify(Array.isArray(value) ? value : [], null, 2); },
+    parse(text) {
+      let list;
+      try { list = JSON.parse(text); } catch { return undefined; }
+      if (!Array.isArray(list)) return undefined;
+      const ok = list.every((s) => s && typeof s === "object"
+        && typeof s.id === "string" && /^[A-Za-z0-9_.-]+$/.test(s.id)
+        && typeof s.name === "string"
+        && (s.visibility === "personal" || s.visibility === "shared")
+        && typeof s.owner === "string"
+        && s.params && typeof s.params === "object" && !Array.isArray(s.params)
+        && Object.entries(s.params).every(([k, v]) => typeof k === "string" && typeof v === "string"));
+      if (!ok) return undefined;
+      return { kind: "set", value: list.map((s) => ({
+        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility, owner: s.owner,
+        params: { ...s.params }, tags: Array.isArray(s.tags) ? s.tags.map(String) : [], createdAt: String(s.createdAt || ""),
+      })) };
+    },
+  };
+}
+
+// 面板写通道：configForms get(ENTRY) → SettingsFormModel → edit+save（connect-lark 设置页同型）
+function createSourcesWriter(ctx) {
+  if (!ctx.configForms || typeof ctx.configForms.get !== "function") return null;
+  let scope;
+  try { scope = ctx.configForms.get(ENTRY); } catch { return null; }
+  if (!scope) return null;
+  const form = new P.SettingsFormModel(scope, [{ path: "sources", kind: "json" }].map(sourcesFieldDefinition));
+  return {
+    current() {
+      try {
+        const value = scope.getSnapshot().value;
+        return Array.isArray(value && value.sources) ? value.sources : [];
+      } catch { return []; }
+    },
+    async save(next) {
+      form.actions().edit("sources", JSON.stringify(next, null, 2));
+      const result = await form.actions().save();
+      if (result && result.ok === false) throw new Error(result.error && result.error.message || "save failed");
+    },
+  };
+}
 
 function fmtTime(iso) {
   if (!iso) return "—";
@@ -118,12 +212,56 @@ function fmtTime(iso) {
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
-function DataVoicePanel(ctx) {
+function DataVoicePanel(ctx, writer) {
   const t = ctx.locale.bind(NS);
   const [index, setIndex] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
   const [src, setSrc] = React.useState(null);     // 选中源 id
   const [tbl, setTbl] = React.useState(null);    // 选中表 tableId
+  const [showForm, setShowForm] = React.useState(false);
+  const [formErr, setFormErr] = React.useState("");
+  const [saveState, setSaveState] = React.useState("idle"); // idle | saving | saved
+  const [confirmId, setConfirmId] = React.useState(null);
+  const [draft, setDraft] = React.useState({ id: "", kind: "local", name: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", tags: "" });
+
+  const submitSource = async () => {
+    if (!writer) return;
+    const id = draft.id.trim();
+    if (!/^[A-Za-z0-9_.-]+$/.test(id)) { setFormErr(t.badId); return; }
+    const list = writer.current();
+    if (list.some((s) => s.id === id)) { setFormErr(t.dupId); return; }
+    const params = {};
+    if (draft.kind === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
+    if (draft.kind === "sqlite" && draft.dbPath.trim()) params.dbPath = draft.dbPath.trim();
+    const entry = {
+      id, kind: draft.kind, name: draft.name.trim() || id, visibility: draft.visibility,
+      owner: draft.owner.trim() || "current-user", params,
+      tags: draft.tags.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+      createdAt: new Date().toISOString(),
+    };
+    setSaveState("saving"); setFormErr("");
+    try {
+      await writer.save(list.concat([entry]));
+      setSaveState("saved"); setShowForm(false);
+      setDraft({ ...draft, id: "", name: "", rootPath: "", dbPath: "", tags: "" });
+      setTimeout(() => refresh(), 1200); setTimeout(() => refresh(), 4000);
+      setTimeout(() => setSaveState("idle"), 4000);
+    } catch (error) {
+      setSaveState("idle");
+      setFormErr(t.saveFail + (error && error.message ? error.message : String(error)));
+    }
+  };
+
+  const deleteSource = async (id) => {
+    if (!writer) return;
+    if (confirmId !== id) { setConfirmId(id); return; } // 两击确认，不用 window.confirm
+    setConfirmId(null);
+    try {
+      await writer.save(writer.current().filter((s) => s.id !== id));
+      if (src === id) { setSrc(null); setTbl(null); }
+      setTimeout(() => refresh(), 1200);
+    } catch { /* 保存失败：静默，下次再试 */ }
+  };
 
   const refresh = React.useCallback(() => {
     let alive = true;
@@ -159,17 +297,24 @@ function DataVoicePanel(ctx) {
     const count = tables.filter((x) => x.sourceId === s.id).length;
     const dotColor = s.probeOk === false ? "#ef4444" : (count > 0 ? "#22c55e" : "#3b82f6");
     return React.createElement("div", {
-      key: s.id, style: activeSrc && activeSrc.id === s.id ? cardActive : card,
+      key: s.id, className: "dv-card",
+      style: { ...(activeSrc && activeSrc.id === s.id ? cardActive : card), position: "relative" },
       onClick: () => { setSrc(activeSrc && activeSrc.id === s.id ? null : s.id); setTbl(null); },
     },
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", paddingRight: "64px" } },
         React.createElement("span", { style: dot(dotColor) }),
         React.createElement("span", { style: { fontWeight: 600 } }, s.name || s.id),
-        React.createElement("span", { style: small }, KIND_LABEL[s.kind] || s.kind),
+        React.createElement("span", { style: { ...small, border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, KIND_LABEL[s.kind] || s.kind),
       ),
       s.params && Object.keys(s.params).length > 0 ? React.createElement("div", { style: { ...small, marginTop: "4px", wordBreak: "break-all" } },
         Object.entries(s.params).map(([k, v]) => k + "=" + v).join("  ")) : null,
-      React.createElement("div", { style: { ...small, marginTop: "4px" } }, count + " " + t.tablesCount),
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "6px" } },
+        React.createElement("span", { style: small }, count + " " + t.tablesCount),
+        React.createElement("button", {
+          className: "dv-btn dv-btn-danger", style: { marginLeft: "auto" },
+          onClick: (e) => { e.stopPropagation(); deleteSource(s.id); },
+        }, confirmId === s.id ? t.confirmDelete : t.deleteSource),
+      ),
     );
   };
 
@@ -220,11 +365,59 @@ function DataVoicePanel(ctx) {
       activeSrc ? React.createElement("div", { style: { ...small, marginTop: "8px", color: "#3b82f6" } }, "⟳ " + t.refreshHint + "（sourceId=" + activeSrc.id + ", tableId=" + activeTbl.tableId + "）") : null,
     ) : null;
 
-  return React.createElement("div", { style: { padding: "20px 24px", maxWidth: "960px", height: "100%", overflowY: "auto" } },
-    React.createElement("div", { style: { display: "flex", alignItems: "baseline", gap: "10px", marginBottom: "4px" } },
+  // 添加数据源表单（写通道 = configForms；保存后宿主热重载，索引快照随之刷新）
+  const input = (label, key, placeholder, extra) => React.createElement("label", { key, style: { display: "block", marginTop: "8px" } },
+    React.createElement("div", { style: { ...small, marginBottom: "3px" } }, label),
+    React.createElement("input", {
+      className: "dv-input", value: draft[key] || "", placeholder: placeholder || "",
+      onChange: (e) => setDraft({ ...draft, [key]: e.target.value }),
+      ...(extra || {}),
+    }));
+  const formCard = showForm ? React.createElement("div", { className: "dv-card", style: { margin: "12px 0", cursor: "default", padding: "14px 16px" } },
+    React.createElement("div", { style: { fontWeight: 700, marginBottom: "4px" } }, t.formTitle),
+    input(t.formId, "id", "local-sales"),
+    React.createElement("div", { style: { ...small, marginTop: "2px" } }, t.formIdHint),
+    input(t.formName, "name", "销售本地文件"),
+    React.createElement("label", { style: { display: "block", marginTop: "8px" } },
+      React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t.formKind),
+      React.createElement("select", {
+        className: "dv-input", value: draft.kind,
+        onChange: (e) => setDraft({ ...draft, kind: e.target.value }),
+      }, KIND_ENUM.filter((k) => k === "demo" || k === "local" || k === "sqlite").map((k) =>
+        React.createElement("option", { key: k, value: k }, KIND_LABEL[k] || k)))),
+    React.createElement("label", { style: { display: "block", marginTop: "8px" } },
+      React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t.formVisibility),
+      React.createElement("select", {
+        className: "dv-input", value: draft.visibility,
+        onChange: (e) => setDraft({ ...draft, visibility: e.target.value }),
+      },
+        React.createElement("option", { value: "personal" }, t.visPersonal),
+        React.createElement("option", { value: "shared" }, t.visShared))),
+    draft.kind === "local" ? input(t.formPathLocal, "rootPath", "/path/to/folder-or-file.csv") : null,
+    draft.kind === "sqlite" ? input(t.formPathSqlite, "dbPath", "/path/to/db.sqlite") : null,
+    input(t.formOwner, "owner", "current-user"),
+    input(t.formTags, "tags", "订单, 财务"),
+    React.createElement("div", { style: { ...small, marginTop: "2px" } }, t.formTags),
+    formErr ? React.createElement("div", { style: { marginTop: "8px", color: "#ef4444", fontSize: "12px" } }, formErr) : null,
+    React.createElement("div", { style: { display: "flex", gap: "8px", marginTop: "12px" } },
+      React.createElement("button", { className: "dv-btn dv-btn-primary", onClick: submitSource, disabled: saveState === "saving" },
+        saveState === "saving" ? t.saving : t.submit),
+      React.createElement("button", { className: "dv-btn", onClick: () => { setShowForm(false); setFormErr(""); } }, t.cancel),
+      saveState === "saved" ? React.createElement("span", { style: { ...small, color: "#22c55e", alignSelf: "center" } }, t.saved) : null,
+    ),
+  ) : null;
+
+  return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 24px", maxWidth: "960px", height: "100%", overflowY: "auto" } },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginBottom: "4px" } },
       React.createElement("h2", { style: { margin: 0, fontSize: "18px" } }, t.panel),
       React.createElement("span", { style: small }, t.panelSubtitle),
+      React.createElement("button", {
+        className: "dv-btn dv-btn-primary", style: { marginLeft: "auto" },
+        onClick: () => { setShowForm(!showForm); setFormErr(""); }, disabled: !writer,
+      }, t.addSourceBtn),
+      saveState === "saved" ? React.createElement("span", { style: { ...small, color: "#22c55e" } }, t.saved) : null,
     ),
+    formCard,
     failed
       ? React.createElement("div", { style: { ...card, borderStyle: "dashed", margin: "12px 0" } },
           React.createElement("div", null, t.noIndex),
@@ -375,6 +568,30 @@ function apply(ctx) {
   const t = ctx.locale.bind(NS);
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "data-voice: dictionaries");
 
+  // 面板写通道（configForms）+ 组件样式（hover/按钮/输入框；主题继承 currentColor）
+  const writer = createSourcesWriter(ctx);
+  if (!writer) {
+    try { ctx.logger && ctx.logger.warn && ctx.logger.warn("[data-voice] configForms 不可用——面板添加降级为只读"); } catch { }
+  }
+  ctx.effect(() => {
+    const style = document.createElement("style");
+    style.textContent = [
+      ".dv-card{transition:background .15s ease,border-color .15s ease}",
+      ".dv-card:hover{background:rgba(127,127,127,0.08)}",
+      ".dv-input{width:100%;box-sizing:border-box;padding:6px 10px;border-radius:8px;border:1px solid rgba(127,127,127,0.35);background:transparent;color:inherit;font:inherit;font-size:13px}",
+      ".dv-input:focus{outline:none;border-color:#3b82f6}",
+      ".dv-btn{padding:5px 12px;border-radius:8px;border:1px solid rgba(127,127,127,0.35);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}",
+      ".dv-btn:hover{background:rgba(127,127,127,0.1)}",
+      ".dv-btn-primary{border-color:#3b82f6;color:#3b82f6}",
+      ".dv-btn-primary:hover{background:rgba(59,130,246,0.12)}",
+      ".dv-btn-primary:disabled{opacity:0.5;cursor:default}",
+      ".dv-btn-danger{border-color:rgba(239,68,68,0.5);color:#ef4444;padding:2px 8px;font-size:11px}",
+      ".dv-btn-danger:hover{background:rgba(239,68,68,0.12)}",
+    ].join("\n");
+    document.head.appendChild(style);
+    return () => style.remove();
+  }, "data-voice: panel styles");
+
   // 左侧栏入口（sidebar.panellist：id + order + label → 图标组件）
   ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
     name: "sidebar.panellist", id: PANEL_ID, order: 100, label: () => t("panel"), locale: NS,
@@ -383,7 +600,7 @@ function apply(ctx) {
   // 面板内容（main 槽 keyed = PANEL_ID；无 Session 绑定）
   ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
     name: "main", key: PANEL_ID, locale: NS,
-  }, (props) => DataVoicePanel(ctx))), "data-voice: main panel");
+  }, (props) => DataVoicePanel(ctx, writer))), "data-voice: main panel");
 
   // @ 浮层（composer input.overlay；session 级标准注入 useInput/inputActions）
   // 注意：slots.register 的 name 必须等于被注入的槽位名（父槽 children 表声明的名字），
