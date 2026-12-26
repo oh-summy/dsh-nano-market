@@ -37,8 +37,14 @@ function normalizeEntry(raw) {
   };
 }
 
+// 市场自身的包名：管理页列出的是「可安装的其它插件」，把市场自己列进去是重复入口——
+// 它已经在顶部页签（Plugins → Nano Market）里了。
+// 构建期守卫：scripts/build-client.mjs 会比对 package.json 的 name 与本常量，
+// 不一致直接构建失败，避免改名后这里悄悄失效。
+const SELF_PACKAGE = "@oh-summy/nano-market";
+
 function normalizeEntries(raws) {
-  return (raws || []).map(normalizeEntry);
+  return (raws || []).filter((raw) => raw && raw.name !== SELF_PACKAGE).map(normalizeEntry);
 }
 
 // 官方 Discover 的 installable() 同规则：兼容，或该精确组合已被豁免。
