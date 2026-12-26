@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <!-- 卡片底（明暗主题下均可见：白卡+浅边框） -->
+  <rect x="32" y="32" width="576" height="236" rx="16" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <!-- 左列：三类数据源磁贴（云/文件夹/数据库）+ 占位标签条 -->
+  <g transform="translate(72,72)">
+    <rect width="48" height="48" rx="12" fill="#38bdf8"/>
+    <g fill="#ffffff">
+      <circle cx="20" cy="27" r="8"/>
+      <circle cx="30" cy="23" r="10"/>
+      <rect x="12" y="26" width="32" height="8" rx="4"/>
+    </g>
+  </g>
+  <rect x="136" y="86" width="96" height="8" rx="4" fill="#e2e8f0"/>
+  <rect x="136" y="102" width="64" height="8" rx="4" fill="#eef2f7"/>
+
+  <g transform="translate(72,136)">
+    <rect width="48" height="48" rx="12" fill="#34d399"/>
+    <g fill="#ffffff">
+      <rect x="8" y="12" width="14" height="8" rx="3"/>
+      <rect x="8" y="16" width="32" height="22" rx="4"/>
+    </g>
+  </g>
+  <rect x="136" y="150" width="96" height="8" rx="4" fill="#e2e8f0"/>
+  <rect x="136" y="166" width="64" height="8" rx="4" fill="#eef2f7"/>
+
+  <g transform="translate(72,200)">
+    <rect width="48" height="48" rx="12" fill="#fbbf24"/>
+    <g fill="#ffffff">
+      <ellipse cx="24" cy="14" rx="14" ry="5"/>
+      <rect x="10" y="14" width="28" height="20" opacity="0.9"/>
+      <ellipse cx="24" cy="34" rx="14" ry="5"/>
+    </g>
+  </g>
+  <rect x="136" y="214" width="96" height="8" rx="4" fill="#e2e8f0"/>
+  <rect x="136" y="230" width="64" height="8" rx="4" fill="#eef2f7"/>
+
+  <!-- 中部流向箭头 -->
+  <g fill="none" stroke="#cbd5e1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="262,138 274,150 262,162"/>
+    <polyline points="286,138 298,150 286,162"/>
+    <polyline points="310,138 322,150 310,162" opacity="0.5"/>
+  </g>
+
+  <!-- 右：composer 输入框 + @ 引用浮层（两分组，蓝/绿圆点消解同名） -->
+  <rect x="352" y="96" width="224" height="56" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
+  <rect x="368" y="112" width="112" height="24" rx="12" fill="#dbeafe"/>
+  <circle cx="384" cy="124" r="5" fill="#3b82f6"/>
+  <rect x="394" y="120" width="72" height="8" rx="4" fill="#93c5fd"/>
+  <rect x="368" y="140" width="150" height="6" rx="3" fill="#e2e8f0"/>
+
+  <rect x="360" y="168" width="200" height="84" rx="12" fill="#f1f5f9" opacity="0.6"/>
+  <rect x="356" y="164" width="200" height="84" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <circle cx="374" cy="182" r="4" fill="#fbbf24"/>
+  <rect x="386" y="178" width="110" height="8" rx="4" fill="#e2e8f0"/>
+  <circle cx="374" cy="202" r="4" fill="#fbbf24"/>
+  <rect x="386" y="198" width="86" height="8" rx="4" fill="#e2e8f0"/>
+  <line x1="368" y1="218" x2="544" y2="218" stroke="#f1f5f9"/>
+  <circle cx="374" cy="232" r="4" fill="#34d399"/>
+  <rect x="386" y="228" width="100" height="8" rx="4" fill="#e2e8f0"/>
+
+  <!-- 顶部点缀：与 logo 同构的三递进条 + 火花 -->
+  <rect x="476" y="44" width="8" height="12" rx="3" fill="#cbd5e1"/>
+  <rect x="488" y="38" width="8" height="18" rx="3" fill="#94a3b8"/>
+  <rect x="500" y="30" width="8" height="26" rx="3" fill="#3b82f6"/>
+  <circle cx="512" cy="26" r="4" fill="#fbbf24"/>
+</svg>

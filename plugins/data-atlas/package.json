@@ -52,6 +52,7 @@
   "files": [
     "README.md",
     "DESIGN.md",
+    "docs",
     "cordis.patch.yml",
     "icon.svg",
     "lib",
