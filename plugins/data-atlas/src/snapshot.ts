@@ -12,11 +12,18 @@ export interface AtlasIndexEntry {
   sourceId: string; sourceName: string; kind: string;
   visibility: 'personal' | 'shared'; owner: string;
   tableId: string; displayName: string; tags: string[]; probedAt: string;
+  /** 面板档案视图所需：schema 快照列（name/type/nullable/sample） */
+  columns?: { name: string; type: string; nullable: boolean; sample?: string }[];
 }
 
 export interface AtlasIndexSnapshot {
   schema: 1; generatedAt: string;
-  sources: Array<{ id: string; name: string; kind: string; visibility: 'personal' | 'shared'; owner: string }>; 
+  sources: Array<{
+    id: string; name: string; kind: string; visibility: 'personal' | 'shared'; owner: string;
+    /** 非敏感连接参数（路径等），面板展示用 */
+    params: Record<string, string>;
+    lastProbe?: string; probeOk?: boolean;
+  }>;
   tables: AtlasIndexEntry[];
 }
 
@@ -37,6 +44,7 @@ async function readAllProfiles(store: AtlasStore, tenant: string, sources: Sourc
         visibility: cfg.visibility, owner: cfg.owner,
         tableId, displayName: doc.table === tableId ? tableId : doc.table,
         tags: doc.tags, probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
+        columns: doc.schemaSnapshot?.columns,
       });
     }
   }
@@ -49,7 +57,12 @@ export async function buildIndexSnapshot(store: AtlasStore, tenant: string): Pro
   return {
     schema: 1,
     generatedAt: new Date().toISOString(),
-    sources: sources.map((s) => ({ id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner })),
+    sources: sources.map((s) => ({
+      id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
+      params: s.params ?? {},
+      ...(s.lastProbe !== undefined ? { lastProbe: s.lastProbe } : {}),
+      ...(s.probeOk !== undefined ? { probeOk: s.probeOk } : {}),
+    })),
     tables,
   };
 }

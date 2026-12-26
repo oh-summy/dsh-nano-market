@@ -1166,7 +1166,8 @@ async function readAllProfiles(store, tenant, sources) {
 				tableId,
 				displayName: doc.table === tableId ? tableId : doc.table,
 				tags: doc.tags,
-				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt
+				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
+				columns: doc.schemaSnapshot?.columns
 			});
 		}
 	}
@@ -1183,7 +1184,10 @@ async function buildIndexSnapshot(store, tenant) {
 			name: s.name,
 			kind: s.kind,
 			visibility: s.visibility,
-			owner: s.owner
+			owner: s.owner,
+			params: s.params ?? {},
+			...s.lastProbe !== void 0 ? { lastProbe: s.lastProbe } : {},
+			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {}
 		})),
 		tables
 	};
