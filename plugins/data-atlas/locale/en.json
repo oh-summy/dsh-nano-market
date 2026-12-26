@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "data-atlas",
-    "description": "Data-analysis workspace for DSH: register local files, SQLite, and (phase 2) BigQuery/Feishu/Google Sheets as data sources; reference any table inline with @source.table; the agent reads each table's self-evolving profile (schema snapshot, tags, business rules) and pulls data on demand to analyze.",
-    "detail": "docs/DETAIL.md"
-  }
-}
