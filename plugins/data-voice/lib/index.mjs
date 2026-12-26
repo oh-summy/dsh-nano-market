@@ -241,8 +241,13 @@ var DataVoiceStore = class {
 	dataDir;
 	/** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
 	writeChain;
-	constructor(dataDir) {
+	/** config 驱动模式（v2）：注册表 = config.sources，写操作经 onPersist 回调落到 configEditor。 */
+	sourcesOverride;
+	onPersist;
+	constructor(dataDir, options) {
 		this.dataDir = path.resolve(dataDir && dataDir.trim() !== "" ? dataDir : path.join(homedir(), ".datavoice"));
+		this.sourcesOverride = Array.isArray(options?.sources) ? options.sources.map((s) => ({ ...s })) : null;
+		this.onPersist = typeof options?.onPersist === "function" ? options.onPersist : null;
 		const target = this.dataDir;
 		if (!dataDir || dataDir.trim() === "") {
 			const legacy = path.join(homedir(), ".data-voice");
@@ -275,6 +280,7 @@ var DataVoiceStore = class {
 	}
 	listSources() {
 		return this.chain(async () => {
+			if (this.sourcesOverride) return this.sourcesOverride.map((s) => ({ ...s }));
 			return readRegistry(this.dataDir);
 		});
 	}
@@ -304,6 +310,12 @@ var DataVoiceStore = class {
 			...cfg.probeOk !== void 0 ? { probeOk: Boolean(cfg.probeOk) } : {}
 		};
 		return this.chain(async () => {
+			if (this.sourcesOverride) {
+				if (this.sourcesOverride.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
+				this.sourcesOverride.push(entry);
+				await this.onPersist?.(this.sourcesOverride);
+				return entry;
+			}
 			const sources = await readRegistry(this.dataDir);
 			if (sources.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
 			sources.push(entry);
@@ -314,6 +326,14 @@ var DataVoiceStore = class {
 	async removeSource(id) {
 		const safe = checkId(id, "sourceId");
 		return this.chain(async () => {
+			if (this.sourcesOverride) {
+				const next = this.sourcesOverride.filter((s) => s.id !== safe);
+				if (next.length === this.sourcesOverride.length) return;
+				this.sourcesOverride.length = 0;
+				this.sourcesOverride.push(...next);
+				await this.onPersist?.(this.sourcesOverride);
+				return;
+			}
 			const sources = await readRegistry(this.dataDir);
 			const next = sources.filter((s) => s.id !== safe);
 			if (next.length === sources.length) return;
@@ -1226,22 +1246,79 @@ const inject = ["tools", "workspaceRegistry"];
 const Config = z.object({
 	enabled: z.boolean().default(true),
 	dataDir: z.string().default(""),
-	activeTenant: z.string().default("default")
+	activeTenant: z.string().default("default"),
+	sources: z.array(z.object({
+		id: z.string(),
+		kind: z.union([
+			"demo",
+			"local",
+			"sqlite",
+			"bq",
+			"lark-base",
+			"lark-sheet",
+			"gws-sheet"
+		]),
+		name: z.string(),
+		visibility: z.union(["personal", "shared"]),
+		owner: z.string(),
+		params: z.any(),
+		tags: z.array(z.string()).default([]),
+		createdAt: z.string()
+	})).default([])
 });
 function plainConfig(config) {
 	const out = {};
 	const src = config && typeof config === "object" ? config : {};
 	for (const [k, v] of Object.entries(src)) out[k] = isVolatile(v) ? v.get() : v;
+	const sources = (Array.isArray(out.sources) ? out.sources : []).filter((s) => !!s && typeof s === "object").map((s) => ({
+		...s,
+		params: s.params && typeof s.params === "object" && !Array.isArray(s.params) ? Object.fromEntries(Object.entries(s.params).map(([k, v]) => [k, String(v)])) : {},
+		tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t)) : []
+	}));
 	return {
 		enabled: out.enabled === void 0 ? true : Boolean(out.enabled),
 		dataDir: typeof out.dataDir === "string" ? out.dataDir : "",
-		activeTenant: typeof out.activeTenant === "string" && out.activeTenant.trim() !== "" ? out.activeTenant : "default"
+		activeTenant: typeof out.activeTenant === "string" && out.activeTenant.trim() !== "" ? out.activeTenant : "default",
+		sources
 	};
 }
 function apply(ctx, config = {}) {
 	const plain = plainConfig(config);
 	if (!plain.enabled) return () => {};
-	const store = new DataVoiceStore(plain.dataDir);
+	let entryId = void 0;
+	try {
+		entryId = ctx.configEditor?.entries?.().find?.((e) => e.name === "@oh-summy/data-voice");
+	} catch {
+		entryId = void 0;
+	}
+	const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
+	let storeOptions;
+	if (configEditorReady) {
+		if (plain.sources.length === 0) (async () => {
+			try {
+				const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
+				const raw = JSON.parse(await readFile(legacyPath, "utf8"));
+				const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
+				if (legacy.length > 0) {
+					await ctx.configEditor.edit(entryId, (current) => ({
+						...current,
+						sources: legacy
+					}));
+					await rename(legacyPath, legacyPath + ".migrated");
+				}
+			} catch {}
+		})();
+		else storeOptions = {
+			sources: plain.sources,
+			onPersist: async (next) => {
+				await ctx.configEditor.edit(entryId, (current) => ({
+					...current,
+					sources: next
+				}));
+			}
+		};
+	} else ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
+	const store = new DataVoiceStore(plain.dataDir, storeOptions);
 	try {
 		ctx.dataVoice = {
 			store,

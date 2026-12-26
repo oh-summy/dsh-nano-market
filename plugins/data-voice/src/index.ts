@@ -6,6 +6,9 @@
 // 不做装配 runtime、不做审批；schema 漂移本地零动作（快照仅上下文缓存，§15）。
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
+import { readFile, rename } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 import { DataVoiceStore } from "./store.js";
 import { probeSource } from "./probes.js";
 import { registerDataVoiceTools } from "./tools.js";
@@ -19,17 +22,40 @@ export const Config = z.object({
   dataDir: z.string().default(""),
   // 一期恒 default；字段保留给租户体系
   activeTenant: z.string().default("default"),
+  // 源注册表（v2 单一事实源）：面板 configForms 与 agent 工具都写这里
+  sources: z.array(z.object({
+    id: z.string(),
+    kind: z.union(["demo", "local", "sqlite", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
+    name: z.string(),
+    visibility: z.union(["personal", "shared"]),
+    owner: z.string(),
+    // 结构校验在 store 层做（schemastery 本版本无 z.record）
+    params: z.any(),
+    tags: z.array(z.string()).default([]),
+    createdAt: z.string(),
+  })).default([]),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
-function plainConfig(config: unknown): { enabled: boolean; dataDir: string; activeTenant: string } {
+function plainConfig(config: unknown): { enabled: boolean; dataDir: string; activeTenant: string; sources: Array<Record<string, unknown>> } {
   const out: Record<string, unknown> = {};
   const src = config && typeof config === "object" ? (config as Record<string, unknown>) : {};
   for (const [k, v] of Object.entries(src)) out[k] = isVolatile(v) ? (v as { get(): unknown }).get() : v;
+  const sourcesRaw = Array.isArray(out.sources) ? out.sources : [];
+  const sources = sourcesRaw
+    .filter((s): s is Record<string, unknown> => !!s && typeof s === "object")
+    .map((s) => ({
+      ...s,
+      params: s.params && typeof s.params === "object" && !Array.isArray(s.params)
+        ? Object.fromEntries(Object.entries(s.params as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+        : {},
+      tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t)) : [],
+    }));
   return {
     enabled: out.enabled === undefined ? true : Boolean(out.enabled),
     dataDir: typeof out.dataDir === "string" ? out.dataDir : "",
     activeTenant: typeof out.activeTenant === "string" && out.activeTenant.trim() !== "" ? out.activeTenant : "default",
+    sources,
   };
 }
 
@@ -53,7 +79,44 @@ export function apply(ctx: any, config: any = {}) {
   const plain = plainConfig(config);
   if (!plain.enabled) return () => {};
 
-  const store = new DataVoiceStore(plain.dataDir);
+  // v2 源注册表：config.sources 单一事实源。store 走 override 模式，写操作经 configEditor 落回
+  // 配置（宿主 reconcile + 插件重跑）；config.sources 为空且旧 sources.json 有数据时一次性迁移
+  // （旧文件改名 .migrated，幂等）。configEditor 缺席 → 降级文件模式（工具可用，面板添加不可用）。
+  let entryId: unknown = undefined;
+  try {
+    entryId = ctx.configEditor?.entries?.().find?.((e: { name?: string }) => e.name === "@oh-summy/data-voice");
+  } catch { entryId = undefined; }
+  const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
+  let storeOptions: { sources?: Array<Record<string, unknown>>; onPersist?: (s: Array<Record<string, unknown>>) => Promise<void> } | undefined;
+  if (configEditorReady) {
+    if (plain.sources.length === 0) {
+      // 一次性迁移：旧 sources.json 有数据 → 写入 config + 旧文件改名（幂等）。
+      // 迁移是异步的（apply 同步）：本次装配保持文件模式，config 写入触发重跑后切换 config 模式。
+      void (async () => {
+        try {
+          const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
+          const raw = JSON.parse(await readFile(legacyPath, "utf8"));
+          const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
+          if (legacy.length > 0) {
+            await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: legacy }));
+            await rename(legacyPath, legacyPath + ".migrated");
+          }
+        } catch { /* 无旧文件或读失败：跳过迁移 */ }
+      })();
+    } else {
+      storeOptions = {
+        sources: plain.sources as Array<Record<string, unknown>>,
+        onPersist: async (next: Array<Record<string, unknown>>) => {
+          await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
+        },
+      };
+    }
+  } else {
+    ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
+  }
+
+  // plain.sources 来自宿主 config（宽松 Record），store 构造器内再做 SourceConfig 级校验
+  const store = new DataVoiceStore(plain.dataDir, storeOptions as never);
 
   // 服务注册：client 面板（Task 6/7）与后续任务经 ctx.dataVoice 消费；
   // ctx 被宿主冻结时降级（工具与 store 不受影响——装配闭包持有引用）。
