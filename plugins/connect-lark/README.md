@@ -29,7 +29,7 @@
 | `domain` | `feishu` | 国内飞书或海外 Lark |
 | `provider` / `model` | `""` | 留空跟随 DSH 当前模型 |
 | `reasoningEffort` | `""` | 留空跟随所选模型的默认思考强度 |
-| `permissionPreset` | `""` | 留空跟随 DSH；可选仅可查看、工作区内修改、完全权限、自动审查 |
+| `permissionPreset` | `""`（安全收窄） | **0.4.0 安全行为变更**：留空在插件自有会话（`owned-per-chat`）上默认收窄为 `workspace-write`（工作区内修改），不再静默继承宿主可能的 `danger-full-access`；显式 `follow-dsh` 才是「不覆盖会话权限」逃生门（新会话用宿主默认，已有会话保留自身权限，若实际为 `danger-full-access` 卡片切换需二次确认）；其它显式值（`read-only`/`workspace-write`/`auto`/`danger-full-access`）严格设置对应预设，宿主未注册时立即报错，绝不回退为完全权限 |
 | `agentOwnership` | `owned-per-chat` | 默认每个聊天独立 Agent；`attach-gui` 仅高级场景使用 |
 | `accessMode` | `app` | 访问模式：`app` 跟随飞书应用的可用范围（默认，不额外限制）；`list` 只允许授权名单与租户管理员 |
 | `requireMention` | `true` | 群聊需要 @ 机器人 |
@@ -64,7 +64,8 @@
 - 无需配置任何请求地址（长连接模式下回调经 WebSocket 直达插件）；「链接预览」「自定义名片页」等其他回调与本插件无关，按需添加即可。
 - 配置变更若要求发布版本，发布后才在所有客户端生效。
 
-> **安全提示**：机器人运行在本机进程内，可执行文件操作。默认 `accessMode: app` 跟随飞书应用的可用范围；收紧到 `list` 后空名单会拒绝所有聊天，请显式授权或设置 `openId`；仅个人私有场景可设 `open`。不要在可被他人私聊的飞书应用上使用 `open`。
+> **安全提示**：机器人运行在本机进程内，可执行文件操作。**权限默认变更（0.4.0，0.x 安全收窄）**：从 0.3.x 及更早版本升级时，若 `permissionPreset` 原先留空，插件自有的 `owned-per-chat` 会话会从「跟随宿主默认」自动收窄为 `workspace-write`；`attach-gui` 共享你自己的 GUI 会话，永不覆盖其权限。需要旧行为请在设置页/卡片显式选择「跟随 DSH（不覆盖会话权限）」（`follow-dsh`），或指定具体权限档。默认 `accessMode: app` 跟随飞书应用的可用范围（可用范围内任何成员均可私聊，插件无第二道门——如需仅授权人员使用请切到 `list` 并在飞书后台核对「可用范围」）；收紧到 `list` 后空名单会拒绝所有聊天，请显式授权或设置 `openId`；仅个人私有场景可设 `open`。不要在可被他人私聊的飞书应用上使用 `open`。
+> 补充约定：`follow-dsh` 是插件保留哨兵值（不要把宿主自定义权限预设命名为 `follow-dsh`）；宿主默认只注册 `workspace-write` 与 `danger-full-access` 两个权限预设（`auto` 需 auto-review 扩展注入，`read-only` 是沙箱模式而非默认预设名），因此 Web 权限下拉默认只展示这两项安全预设与 `follow-dsh`——如果通过配置文件写入了其它预设名，下拉会原样回显该配置值，但请确认它已在宿主注册（未注册时插件会明确报错并列出可用预设名）。
 
 ## 致谢与参考
 

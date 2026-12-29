@@ -79,6 +79,8 @@ const workspaces = [{ id: "ws-a", title: "项目A", path: "/tmp/a" }, { id: "ws-
 const permissions = [
   { value: "read-only", name: "仅可查看" },
   { value: "workspace-write", name: "工作区内修改" },
+  { value: "danger-full-access", name: "完全权限" },
+  { value: "auto", name: "自动审查" },
 ];
 
 test("settingsStatusLine: empty, configured, attach-gui", () => {
@@ -131,7 +133,7 @@ test("buildSettingsPanel: five named select_static elements with grouped layout"
   assert.ok(model.options.some((o) => o.value === "kimi:k3.1-pro"), "model value = provider:model");
   assert.ok(model.options[0].value === "__default__", "model list starts with 跟随 DSH 默认");
   assert.ok(effort.options.some((o) => o.value === "high"), "effort options follow the model");
-  assert.ok(permission.options.some((o) => o.value === "__default__"), "default-preset option offered");
+  assert.ok(permission.options.some((o) => o.value === "follow-dsh"), "explicit follow-dsh option offered");
 });
 
 test("buildSettingsPanel: current values become initial_option", () => {
@@ -233,10 +235,14 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
       create: async (opts) => { calls.creates.push(opts); if (failAgentCreate && calls.creates.length >= failCreatesFrom) throw new Error("simulated session-create failure"); liveAgents.set(opts.sessionId, agent); return { agent, dispose: createHandle.dispose }; },
       resume: async (opts) => { calls.creates.push(opts); if (failAgentCreate && calls.creates.length >= failCreatesFrom) throw new Error("simulated session-resume failure"); liveAgents.set(opts.resumeSessionId, agent); return { agent, dispose: createHandle.dispose }; },
     },
-    permissionPresets: {
-      set(session, name) { calls.presetSets.push({ session, name }); },
-      catalog: () => ({ options: permissions, defaultPreset: defaultPermission }),
-    },
+    permissionPresets: (() => {
+      const perSession = new Map();
+      return {
+        set(session, name) { calls.presetSets.push({ session, name }); perSession.set(session, name); },
+        current(session) { return perSession.get(session) || defaultPermission; },
+        catalog: () => ({ options: permissions, defaultPreset: defaultPermission }),
+      };
+    })(),
     attachments: { saveImages: async () => [{ id: "img-1" }] },
     llm: { resolveModelInfo: async () => ({ inputModalities: ["text"], reasoning: { efforts: [{ id: "low", name: "低" }, { id: "high", name: "高" }], defaultEffort: "low" } }) },
     // 一等公民改造后：configEditor 只用于断言「插件确实没碰配置」——真调 edit 就计数 + 抛错
@@ -320,7 +326,8 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
     await settle();
   };
   return {
-    calls, agent,
+    calls, agent, config,
+    clearLiveAgents: () => { liveAgents.clear(); },
     reloadPlugin,
     // 等 per-chat 状态文件落地（applyDimState 同步写，但保险起见轮询）
     async waitForState(match) {
@@ -556,20 +563,97 @@ test("apply: selecting a normal permission cancels a pending high-permission con
   } finally { await h.dispose(); }
 });
 
-test("apply: permission __default__ resolves to the DSH default preset", async () => {
+test("apply: explicit follow-dsh saves follow-dsh and does not override an existing session permission", async () => {
   const h = await makeSettingsHarness();
   try {
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m0", content: "warm up" });
-    await h.endTurn(); // onComplete 刷新 settingsData（defaultPermission 就位）
-    await h.cardAction({ chatId: "oc-1", messageId: "card-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "__default__" } });
+    await h.endTurn();
+    h.calls.presetSets.length = 0;
+    await h.cardAction({ chatId: "oc-1", messageId: "card-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
     await settle();
     const mutation = h.calls.configMutations.at(-1);
-    assert.ok(mutation, "default preset written to the plugin config");
-    assert.deepEqual(mutation.ops, [{ op: "set", path: ["permissionPreset"], value: "workspace-write" }], "__default__ resolves to the catalog defaultPreset");
+    assert.ok(mutation, "follow-dsh written to the plugin config");
+    assert.deepEqual(mutation.ops, [{ op: "set", path: ["permissionPreset"], value: "follow-dsh" }], "follow-dsh is an explicit sentinel, not catalog default");
+    assert.equal(h.calls.presetSets.length, 0, "follow-dsh never calls permissionPresets.set on an existing live session");
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "go" });
     await h.endTurn();
-    assert.ok(h.calls.presetSets.length >= 1);
-    assert.equal(h.calls.presetSets.at(-1).name, "workspace-write", "defaultPreset from the catalog is applied");
+    assert.equal(h.calls.presetSets.length, 0, "subsequent turns under follow-dsh also leave session permission untouched");
+  } finally { await h.dispose(); }
+});
+
+test("P2-3 review: follow-dsh on a bound non-live session whose permission cannot be verified asks for confirmation", async () => {
+  const sid = "persisted-cold-session";
+  const h = await makeSettingsHarness({
+    defaultPermission: "workspace-write",
+    historySessions: [{ sessionId: sid, title: "冷持久会话", cwd: process.cwd(), updatedAt: Date.now(), blank: false }],
+  });
+  try {
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m0", content: "warm up" });
+    await h.endTurn();
+    // 通过「对话」下拉绑定到一个已持久化、但当前未在运行（无 live agent）的会话
+    await h.cardAction({ chatId: "oc-1", messageId: "card-cold", operator: { openId: "ou-1" }, action: { name: "conversation", option: sid } });
+    await settle();
+    assert.match(h.readState(), new RegExp(sid), "chat state bound to cold persisted session id");
+    h.calls.configMutations.length = 0;
+
+    // 直接选 follow-dsh：因无法确认该非运行会话的真实权限（不能用 catalog 默认冒充），必须走确认
+    const resp = await h.cardAction({ chatId: "oc-1", messageId: "card-cold-2", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
+    assert.equal(resp.toast.type, "warning", "unverifiable cold session permission cannot silently bypass confirmation");
+    assert.equal(h.calls.configMutations.length, 0, "not applied before confirmation");
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m-confirm", content: "确认" });
+    await settle();
+    assert.ok(h.calls.configMutations.some((m) => m.ops.some((op) => op.path[0] === "permissionPreset" && op.value === "follow-dsh")), "initiator confirm writes follow-dsh");
+  } finally { await h.dispose(); }
+});
+
+test("P2-3 default deterministic session (no explicit chatState.sessionId): follow-dsh without live agent still confirms", async () => {
+  const h = await makeSettingsHarness({ configOverride: { permissionPreset: "workspace-write" } });
+  try {
+    await h.message({ chatId: "oc-default-cold", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hi" });
+    await h.endTurn();
+    // 模拟宿主重启/slot 淘汰后：清空内存 slot 与 agent 注册表，但默认会话在宿主已持久化（未显式写 chatState.sessionId）
+    h.calls.disposes.length = 0;
+    h.clearLiveAgents(); // 宿主重启后内存 AgentRegistry 为空
+    await h.reloadPlugin();
+    assert.doesNotMatch(h.readState(), /"sessionId"/, "默认确定性会话不在 chatState 中显式记录 sessionId");
+    h.calls.configMutations.length = 0;
+
+    const resp = await h.cardAction({ chatId: "oc-default-cold", messageId: "card-def-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
+    assert.equal(resp.toast.type, "warning", "默认确定性会话在无 live 权限读数时选 follow-dsh 也须确认，不能拿 catalog 默认冒充");
+    assert.equal(h.calls.configMutations.length, 0, "未确认前不改配置");
+  } finally { await h.dispose(); }
+});
+
+test("P1-1 regression: Web hot-changed permission applies on live slot fast-path reuse (#34)", async () => {
+  // 宿主默认 danger-full-access + 插件 follow-dsh：会话真实权限是 danger（最危险起始态）
+  const h = await makeSettingsHarness({ defaultPermission: "danger-full-access", configOverride: { permissionPreset: "follow-dsh" } });
+  try {
+    // 第 1 回合：follow-dsh 下建立 live slot，不调用 set
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "first" });
+    await h.endTurn();
+    assert.equal(h.calls.presetSets.length, 0, "follow-dsh first turn never overrides permission");
+    const resolveCountBefore = h.calls.resolveSessions.length;
+    h.calls.presetSets.length = 0;
+
+    // 模拟用户在 Web 设置页把权限改为安全默认（""，而非卡片点击）→ 触发 loader/volatile-update 热更新
+    delete h.config.permissionPreset;
+    h.emit("loader/volatile-update", [["permissionPreset"]]);
+    await settle();
+
+    // 第 2 回合：slot 仍活着，走快路径复用 existing.agent（不经过 createOrResumeAgent）
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m2", content: "second" });
+    await h.endTurn();
+    assert.equal(h.calls.resolveSessions.length, resolveCountBefore, "确实走的是 live slot 快路径而非重建会话");
+    assert.ok(h.calls.presetSets.some((p) => p.name === "workspace-write"), "live slot 快路径同样把会话收窄到 workspace-write");
+
+    // 再改回显式 follow-dsh：快路径同样尊重「不覆盖会话权限」
+    h.config.permissionPreset = "follow-dsh";
+    h.emit("loader/volatile-update", [["permissionPreset"]]);
+    await settle();
+    h.calls.presetSets.length = 0;
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m3", content: "third" });
+    await h.endTurn();
+    assert.equal(h.calls.presetSets.length, 0, "follow-dsh 下 live slot 快路径也不覆盖会话权限");
   } finally { await h.dispose(); }
 });
 
@@ -613,16 +697,24 @@ test("apply: effort not supported by the current model is rejected", async () =>
   } finally { await h.dispose(); }
 });
 
-test("apply: high permission cannot be reached via the DSH default preset (P0-2)", async () => {
-  const h = await makeSettingsHarness({ defaultPermission: "danger-full-access" });
+test("apply: follow-dsh still requires confirmation when current(session) is danger even if catalog default is safe (#34)", async () => {
+  const h = await makeSettingsHarness({ defaultPermission: "workspace-write", configOverride: { permissionPreset: "danger-full-access" } });
   try {
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hello" });
     await h.endTurn();
-    // 选「设为 DSH 默认预设」→ 默认预设本身是 danger-full-access → 必须走二次确认
-    const resp = await h.cardAction({ chatId: "oc-1", messageId: "card-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "__default__" } });
-    assert.equal(resp.toast.type, "warning", "default preset that resolves to a high-permission preset still needs confirmation");
+    h.calls.presetSets.length = 0;
+    // 当前会话实际是 danger-full-access（来自既有配置），选 follow-dsh 不能因为「跟随」就绕过二次确认
+    const resp = await h.cardAction({ chatId: "oc-1", messageId: "card-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
+    assert.equal(resp.toast.type, "warning", "follow-dsh resolving to current(session)=danger needs confirmation");
     assert.match(resp.toast.content, /确认/);
-    assert.doesNotMatch(h.readState(), /"permissionPreset": "danger-full-access"/, "not applied to the session before confirmation");
+    // 他人回复「确认」不生效
+    await h.message({ chatId: "oc-1", senderId: "ou-other", chatType: "p2p", messageId: "m2", content: "确认" });
+    await settle();
+    assert.equal(h.calls.configMutations.filter((m) => m.ops.some((op) => op.path[0] === "permissionPreset" && op.value === "follow-dsh")).length, 0);
+    // 发起人确认后才写入 follow-dsh
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m3", content: "确认" });
+    await settle();
+    assert.ok(h.calls.configMutations.some((m) => m.ops.some((op) => op.path[0] === "permissionPreset" && op.value === "follow-dsh")), "initiator confirm persists follow-dsh");
   } finally { await h.dispose(); }
 });
 
@@ -643,7 +735,7 @@ test("apply: a failed session projection is reported as saved-config + failed-sw
     // 配置保存成功 + 会话投影失败：必须如实区分，不能笼统说「设置未生效」
     // （真机实证：权限切换被宿主拒绝时配置其实已落盘——持久终端开着不能改 sandbox 模式）。
     const notified = h.calls.sends.some((s) => s.input && typeof s.input.markdown === "string"
-      && /已保存到插件配置/.test(s.input.markdown) && /未能立即切换/.test(s.input.markdown));
+      && /已保存到插件配置/.test(s.input.markdown) && /未切换/.test(s.input.markdown));
     assert.ok(notified, "the user is told the config was saved but the live switch failed");
     // 配置本身已写入（settings.mutate 被调用）
     assert.ok(h.calls.configMutations.length > 0, "the config mutation was recorded");

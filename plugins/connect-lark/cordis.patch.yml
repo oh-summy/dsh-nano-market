@@ -21,7 +21,7 @@
         provider: ''
         model: ''
         reasoningEffort: ''
-        # Empty inherits DSH; also supports read-only, workspace-write, danger-full-access, auto.
+        # Empty = safe default (narrows owned plugin sessions to workspace-write); set follow-dsh to keep session permission unchanged, or an explicit host-registered preset name.
         permissionPreset: ''
         # restricted = only explicitly granted chats (recommended for a bot that can run code);
         # open = allow every chat (personal/private use).

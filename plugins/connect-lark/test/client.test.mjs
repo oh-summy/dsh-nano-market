@@ -458,3 +458,72 @@ test("client grants access by appending to the list as text", () => {
   // An empty list starts fresh.
   assert.equal(exports.grantToList("", "ou_a"), "ou_a");
 });
+
+function renderTreeWithPermissionPreset(permissionPreset) {
+  const { exports } = loadClient();
+  let injected;
+  const ctx = {
+    remote: {
+      session: { modelCatalog: async () => ({ ok: true, value: { groups: [], failures: [] } }) },
+      directoryPicker: { list: async () => ({ ok: true, value: { path: "/tmp" } }) },
+      credentials: { set: async () => ({ ok: true }) },
+    },
+    workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+    locale: { bind: () => (key) => key, register: () => () => {} },
+    configForms: {
+      get: () => ({ getSnapshot: () => ({ value: { permissionPreset } }) }),
+      whileServed: (ids, register) => register(new Set(ids)),
+    },
+    slots: {
+      inject: (name, register) => { injected = register(); return () => {}; },
+      register: (options, component) => ({ options, component }),
+    },
+    effect: (fn) => fn(),
+    get(name) { return name === "workspaces" ? this.workspaces : undefined; },
+  };
+  exports.apply(ctx);
+  const actions = injected.options.inject();
+  const state = actions.hooks.larkSettings.getSnapshot();
+  const tree = renderElement(injected.component({
+    ...actions,
+    useLarkSettings: (selector) => selector(state),
+    t: (key) => key,
+  }));
+  // 权限选择器触发器按钮文本 = current.label
+  const buttons = collectButtons(tree);
+  const trigger = buttons.find((b) => b.props["aria-label"] === "permissionLabel" || b.props["aria-label"] === "权限模式");
+  return { triggerTitle: trigger ? collectText(trigger).join(" ") : "", allText: collectText(tree).join(" ") };
+}
+
+test("Web PermissionPicker: safe default, explicit follow-dsh, custom preset and trimmed danger display truthfully (#34 review)", () => {
+  const safe = renderTreeWithPermissionPreset("");
+  assert.match(safe.triggerTitle, /permissionSafeDefault/, "空配置回显安全默认");
+  assert.doesNotMatch(safe.allText, /permissionFullAccessDesc/, "安全默认不显示高危警告");
+
+  const follow = renderTreeWithPermissionPreset("follow-dsh");
+  assert.match(follow.triggerTitle, /permissionFollow/, "follow-dsh 回显跟随 DSH 而非安全默认");
+  assert.match(follow.allText, /permissionFollowDesc/, "follow-dsh 展示保留现有权限的说明");
+
+  const custom = renderTreeWithPermissionPreset("auto");
+  assert.match(custom.triggerTitle, /permissionPresetConfigured/, "配置中的宿主自定义预设原样回显，不回落成安全默认");
+  assert.match(custom.triggerTitle, /auto/, "回显包含原预设名 auto");
+
+  const dangerSpaced = renderTreeWithPermissionPreset(" danger-full-access ");
+  assert.match(dangerSpaced.triggerTitle, /permissionFullAccess/, "带首尾空白的 danger 配置经 trim 后正确回显完全权限");
+  assert.match(dangerSpaced.allText, /permissionFullAccessDesc/, "首尾空白配置不得隐藏完全权限的高危警告");
+});
+
+test("Web permissionOptions defaults match host-registered presets (no read-only/auto hardcoded) in both src and lib", () => {
+  for (const file of ["client-src/client.js", "lib/client.js"]) {
+    const src = readFileSync(join(pkgDir, file), "utf8");
+    const m = src.match(/function permissionOptions\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(m, file + " contains permissionOptions");
+    const fnBody = m[0];
+    for (const expected of ["permissionSafeDefault", "permissionFollow", "permissionWorkspaceWrite", "permissionFullAccess"]) {
+      assert.ok(fnBody.includes(expected), file + " default options include " + expected);
+    }
+    assert.ok(!fnBody.includes("permissionReadOnly"), file + " must not statically offer unregistered read-only preset");
+    assert.ok(!fnBody.includes("permissionAuto"), file + " must not statically offer unregistered auto preset");
+  }
+});
+

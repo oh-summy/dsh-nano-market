@@ -151,7 +151,7 @@ export const Config = z.object({
   groupAllowlist: z.array(z.string()).default([]).volatile().comment("群聊限制；restricted 模式下为空则拒绝所有群聊"),
   thinkingPolicy: z.union(["cot-visible", "cot-discard", "stream-only"]).default("cot-visible").volatile().comment("思考展示：cot-visible=在卡片中显示思考过程；cot-discard/stream-only=不显示"),
   reasoningEffort: z.string().default("").volatile().comment("思考强度；留空跟随 DSH 当前模型默认配置"),
-  permissionPreset: z.string().default("").volatile().comment("权限模式；留空跟随 DSH 默认，支持 read-only/workspace-write/danger-full-access/auto"),
+  permissionPreset: z.string().default("").volatile().comment("权限模式；留空=安全默认收窄至 workspace-write（owned 会话），follow-dsh=不覆盖会话现有权限，其它填宿主已注册预设名"),
 });
 
 type AnyCtx = any;
@@ -237,6 +237,48 @@ export function buildUserMessage(
 }
 
 // ---- Optional per-chat-kind access restrictions ----
+
+export type PermissionAction = { kind: "set"; preset: string } | { kind: "follow-dsh" };
+
+/**
+ * Issue #34 权限动作矩阵（执行链与 UI 共用纯函数）：
+ * - ""（历史默认空串）：owned-per-chat 会话安全收窄到 "workspace-write"，绝不静默继承宿主 danger-full-access；
+ * - "follow-dsh"（显式逃生门）：fresh 由宿主 pin 默认、不调用 set；resume/live 也不调用 set，保留会话自身权限；
+ * - 其它显式值（read-only / workspace-write / danger-full-access / auto / 自定义已注册预设）：设置该值，不改写。
+ */
+export function resolvePermissionAction(configured?: string | null): PermissionAction {
+  const v = String(configured ?? "").trim();
+  if (v === "") return { kind: "set", preset: "workspace-write" };
+  if (v === "follow-dsh") return { kind: "follow-dsh" };
+  return { kind: "set", preset: v };
+}
+
+/**
+ * 把解析后的权限动作应用到 owned-per-chat 会话：
+ * - follow-dsh 直接 return（绝不调用 set）；
+ * - set：若宿主 catalog 非空且不含目标预设立即 fail loud（不回退 danger）；随后调用宿主 set（宿主自身也会拒绝未知预设）。
+ */
+export function applyOwnedPermissionToAgent(ctx: AnyCtx, agent: any, configured: string | undefined, mode: "fresh" | "existing"): void {
+  const action = resolvePermissionAction(configured);
+  if (action.kind === "follow-dsh") return; // fresh 由宿主 pin 默认、existing 保留会话自身权限，均不调用 set
+  void mode;
+  const preset = action.preset;
+  const cat = ctx.permissionPresets?.catalog?.();
+  const opts = Array.isArray(cat?.options) ? cat.options : null;
+  if (opts && opts.length > 0 && !opts.some((o: any) => o?.value === preset)) {
+    throw new Error("宿主未注册权限预设「" + preset + "」（可用：" + opts.map((o: any) => o?.value).filter(Boolean).join(", ") + "）");
+  }
+  if (!ctx.permissionPresets || typeof ctx.permissionPresets.set !== "function") {
+    throw new Error("宿主 permissionPresets.set 不可用，无法设置权限预设「" + preset + "」");
+  }
+  // 幂等：若当前会话已是目标预设，不重复向会话日志写 permission/preset 事件
+  if (typeof ctx.permissionPresets.current === "function") {
+    try {
+      if (String(ctx.permissionPresets.current(agent.session) || "") === preset) return;
+    } catch { /* 投影未就绪时照常执行 set */ }
+  }
+  ctx.permissionPresets.set(agent.session, preset);
+}
 
 export function passesWhitelist(
   plain: ResolvedConfig,
@@ -447,9 +489,10 @@ async function listSessions(ctx: AnyCtx, limit: number = HISTORY_LIMIT, cwdFilte
 }
 
 /** Create a per-chat agent, reusing live agents and resuming persisted sessions. */
-export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: { cwd?: string }, agentOptions: unknown, permissionPreset = ""): Promise<{ agent: any; sessionId: string; handle: any }> {
-  const applyPreset = (agent: any) => {
-    if (permissionPreset) ctx.permissionPresets.set(agent.session, permissionPreset);
+export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: { cwd?: string }, agentOptions: unknown, permissionPreset: string | undefined = "", ownership: "owned-per-chat" | "attach-gui" = "owned-per-chat"): Promise<{ agent: any; sessionId: string; handle: any }> {
+  const applyPreset = (agent: any, mode: "fresh" | "existing") => {
+    // attach-gui 共享用户自己的 GUI 会话，绝不覆盖权限（Issue #34）
+    if (ownership !== "attach-gui") applyOwnedPermissionToAgent(ctx, agent, permissionPreset, mode);
     // 模型/强度：插件配置显式设了模型时，用配置覆盖会话里持久化的旧模型投影
     // （会话投影在 resume 时优先于 agentOptions，会让卡片切换的新模型不生效——
     //  真机实证 2026-11-14：配置已是 minimax，请求头仍是 agnes）。
@@ -471,7 +514,7 @@ export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: 
     try {
       const resolved = await ctx.sessionController.resolveAgent(sessionId);
       if (resolved?.agent) {
-        applyPreset(resolved.agent);
+        applyPreset(resolved.agent, "existing");
         return { agent: resolved.agent, sessionId, handle: null };
       }
     } catch (error) {
@@ -481,12 +524,12 @@ export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: 
   for (let attempt = 0; attempt < 4; attempt++) {
     const live = ctx.agents.get(sessionId);
     if (live) {
-      applyPreset(live);
+      applyPreset(live, "existing");
       return { agent: live, sessionId, handle: null };
     }
     try {
       const handle = await ctx.agents.create({ sessionId, meta, agentOptions });
-      applyPreset(handle.agent);
+      applyPreset(handle.agent, "fresh");
       return { agent: handle.agent, sessionId, handle };
     } catch (error) {
       if (!/already exists|already registered|active write handle/i.test((error as Error).message)) throw error;
@@ -496,7 +539,7 @@ export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: 
       }
       try {
         const handle = await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions });
-        applyPreset(handle.agent);
+        applyPreset(handle.agent, "existing");
         return { agent: handle.agent, sessionId, handle };
       } catch (resumeError) {
         if (!/active write handle|writer-held/i.test((resumeError as Error).message)) throw resumeError;
@@ -504,7 +547,7 @@ export async function createOrResumeAgent(ctx: AnyCtx, sessionId: string, meta: 
         // bot. Start a fresh per-chat session instead of failing the turn.
         const fallbackSessionId = sessionId + ":" + Date.now();
         const handle = await ctx.agents.create({ sessionId: fallbackSessionId, meta, agentOptions });
-        applyPreset(handle.agent);
+        applyPreset(handle.agent, "fresh");
         return { agent: handle.agent, sessionId: fallbackSessionId, handle };
       }
     }
@@ -813,6 +856,41 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
     }
   };
 
+  /** 读取 chat 当前已运行会话的真实权限档（permissionPresets.current），没有活跃会话时读新建会话的宿主默认 */
+  const liveSessionPermission = (chatId: string): string => {
+    try {
+      if (plain.agentOwnership === "attach-gui") return "";
+      const st = chatState(chatId);
+      const wsPath = st.cwd || plain.defaultPath || process.cwd();
+      const sid = st.sessionId || deterministicSessionId(chatId, wsPath);
+      if (ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") {
+        const live = ctx.agents?.get?.(sid);
+        if (live) return String(ctx.permissionPresets.current(live.session) || "");
+        // 非 live 的持久会话：尝试从 SessionStore 取持久 Session 对象读投影（部分宿主版本支持），失败静默降级
+        const sessionsSvc = ctx.get?.("sessions") || ctx.sessions; // sessions 不在 inject 列表，用 ctx.get 软读防 Cordis access error
+        const persisted = sessionsSvc?.get?.(sid);
+        if (persisted) return String(ctx.permissionPresets.current(persisted) || "");
+      }
+    } catch { /* 读不到时降级 */ }
+    return "";
+  };
+
+  /** 实际生效权限预估（供二次确认、UI 展示实际有效值使用） */
+  const effectivePermissionOf = (chatId: string, configuredOverride?: string): string => {
+    const configured = configuredOverride !== undefined ? configuredOverride : plain.permissionPreset;
+    const action = resolvePermissionAction(configured);
+    if (action.kind === "set") return action.preset;
+    return liveSessionPermission(chatId) || settingsData?.defaultPermission || "";
+  };
+
+  const permissionLabelOf = (presetId: string): string => {
+    if (!presetId) return "跟随 DSH";
+    if (presetId === "follow-dsh") return "跟随 DSH";
+    if (presetId === "custom") return "自定义权限（非单一预设组合）";
+    const found = (settingsData?.permissions ?? []).find((p) => p.value === presetId);
+    return found?.name ?? presetId;
+  };
+
   const settingsCardArgs = (chatId: string, overrides?: { provider?: string; model?: string; reasoningEffort?: string }): SettingsCardOptions => {
     // 唯一事实源 = 插件配置（cordis.patch.yml 的 connect-lark 条目）。
     // 卡片与 Web 设置页读写的是同一份配置，因此这里显示的就是 Web 页面上看到的值。
@@ -854,7 +932,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         provider: hasModel ? provider : undefined,
         model: hasModel ? model : undefined,
         reasoningEffort: effort || undefined,
-        permission: plain.permissionPreset || undefined,
+        permission: (() => {
+          const eff = effectivePermissionOf(chatId);
+          // 下拉 initial_option 必须存在于选项列表：follow-dsh 且有效值有目录项时仍展示 follow-dsh 标识由 label 体现？
+          // selectStatic 用 value 匹配 initial_option：普通模式用具体预设值；follow-dsh 明确选中 follow-dsh 项。
+          return plain.permissionPreset === "follow-dsh" ? "follow-dsh" : (eff || "workspace-write");
+        })(),
       },
       hasPendingPermission: pendingConfirms.has(chatId), // 只提示本 chat 的待确认（P2-5）
       defaultWorkspaceTitle: defaultTitle,
@@ -892,9 +975,13 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       return eff?.name ?? partial.reasoningEffort;
     }
     if (field === "permission") {
-      if (!partial.permissionPreset) return "跟随 DSH 默认";
-      const opt = settingsData?.permissions.find((x) => x.value === partial.permissionPreset);
-      return opt?.name ?? partial.permissionPreset;
+      const eff = partial.permissionPreset === "follow-dsh"
+        ? effectivePermissionOf("", "follow-dsh")
+        : resolvePermissionAction(partial.permissionPreset).kind === "set"
+          ? (resolvePermissionAction(partial.permissionPreset) as { kind: "set"; preset: string }).preset
+          : "";
+      const baseLabel = permissionLabelOf(eff);
+      return partial.permissionPreset === "follow-dsh" ? ("跟随 DSH（当前：" + baseLabel + "）") : baseLabel;
     }
     return "已设置";
   };
@@ -930,11 +1017,14 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       return { partial: { reasoningEffort: option } };
     }
     if (name === "permission") {
-      // 先解析最终落盘值，再判高危——「设为 DSH 默认预设」解析出的默认预设本身可能是
-      // danger-full-access，不能绕过二次确认（独立审查 P0-2）。
-      const value = option === DEFAULT_OPTION_VALUE ? (settingsData?.defaultPermission ?? "") : option;
-      if (isHighPermission(value)) {
-        // 先清理过期的未决确认（防残留）
+      // 旧卡片缓存的 __default__ 语义映射为显式 follow-dsh；新卡片直接给 "follow-dsh" 选项。
+      // 高危判定看「实际将要生效的权限」：follow-dsh 时读当前会话真实权限（或新会话宿主默认），若是 danger 同样要确认！
+      const value = option === DEFAULT_OPTION_VALUE ? "follow-dsh" : option;
+      const effectiveForCheck = effectivePermissionOf(chatId, value);
+      // follow-dsh 额外保护：只要当前读不到该会话的真实权限（未运行/冷恢复，包括默认确定性会话），
+      // 就不能拿 catalog 默认值冒充它的权限——统一走一次确认，彻底防冷持久 danger 会话静默保留高危权限。
+      const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId);
+      if (isHighPermission(value) || (value === "follow-dsh" && isHighPermission(effectiveForCheck)) || unknownPersistedPerm) {
         const now = Date.now();
         for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
         pendingConfirms.set(chatId, { openId, permission: value, expiresAt: now + CONFIRM_TTL_MS });
@@ -1032,20 +1122,19 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         // 「跟随 DSH 默认」（partial 全空）跳过投影：保留会话现有投影即可——
         // 把 catalog.default select 进投影会把会话钉死在当时的默认上，
         // DSH 默认日后变化该会话不跟随（审查 P2）。新会话由 agentOptions 兜底。
-        const allEmpty = Object.values(partial).every((v) => v === "" || v === undefined);
+        // 权限维度显式处理：不再依赖异步 HMR 更新 plain 快照，直接传入本次目标值；
+        // follow-dsh 时不调用 set 保留当前会话权限（由 createOrResumeAgent 的 follow-dsh 分支保证）。
+        const permTarget = controlName === "permission" ? (partial.permissionPreset ?? "") : plain.permissionPreset;
+        const allEmpty = controlName !== "permission" && Object.values(partial).every((v) => v === "" || v === undefined);
         if (allEmpty) {
           ctx.logger?.info?.("[connect-lark] dimension set to follow DSH default; skip session projection");
           return;
         }
         await ensureFirstClass(ctx, id, cwd);
-        const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, plain.permissionPreset);
+        const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, permTarget, "owned-per-chat");
         if (controlName === "model" || controlName === "effort") {
           const sel = resolveAgentModelOptions(plain, await fetchModelCatalog(ctx));
           agent.model?.select?.(sel);
-        }
-        if (controlName === "permission") {
-          const p = plain.permissionPreset || (settingsData?.defaultPermission ?? "");
-          if (p) ctx.permissionPresets?.set?.(agent.session, p);
         }
       } catch (e) {
         ctx.logger?.warn?.("[connect-lark] config saved but session projection failed: " + (e as Error).message);
@@ -1056,7 +1145,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         // 的动作，不能被 60s dedup 静默吞掉（审查 P2-3）
         if (dedupKey) dedupTable.delete(dedupKey);
         void Promise.resolve(chan.send(chatId, {
-          markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 当前会话未能立即切换：" + (e as Error).message + "\n新对话（或关闭持久终端后）会按新配置生效",
+          markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 配置已保存但当前会话未切换" + (controlName === "permission" ? "权限" : "") + "：" + (e as Error).message + "\n新对话（或宿主开放该权限档后）会按新配置生效",
         })).catch(() => {});
       }
     } catch (e) {
@@ -1090,9 +1179,13 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       const e = m?.reasoning?.efforts?.find((x) => x.id === plain.reasoningEffort);
       d.effort = e?.name ?? plain.reasoningEffort;
     }
-    if (plain.permissionPreset) {
-      const p = settingsData?.permissions.find((x) => x.value === plain.permissionPreset);
-      d.permission = p?.name ?? plain.permissionPreset;
+    {
+      const livePerm = chatId ? liveSessionPermission(chatId) : "";
+      const effPerm = livePerm || effectivePermissionOf(chatId ?? "");
+      if (effPerm) {
+        const label = permissionLabelOf(effPerm);
+        d.permission = plain.permissionPreset === "follow-dsh" ? ("跟随 DSH（" + label + "）") : label;
+      }
     }
     return d;
   };
@@ -1254,6 +1347,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           // 快路径：同一会话 id 且 agent 还活着 → 直接复用。
           // 模型/强度/权限是【会话投影】（applyDimension 已写），不再因配置指纹变化而重建会话。
           if (existing?.agent && existing.sessionId === expectedSessionId) {
+            // 安全修复（Issue #34 复审 P1-1）：Web 热改权限不会重建 slot，快路径也必须按当前配置核对权限。
+            // follow-dsh 不覆盖；目标预设未注册或宿主拒绝切换时 fail loud 冒泡——绝不在「界面以为已安全收窄」下带 danger 运行。
+            applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
             registerMediaTool(existing.agent, chatId, existing.sessionId);
             await present(existing.sessionId);
             return { agent: existing.agent, sessionId: existing.sessionId, handle: existing.handle };
@@ -1266,7 +1362,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             existing.sessionId = "";
           }
           // 新建/恢复会话时带上**插件配置里的模型与权限**（与 Web 设置页同一份配置）：
-          // provider/model 留空 = 跟随 DSH 新会话默认；permissionPreset 留空 = 跟随 DSH 权限。
+          // provider/model 留空 = 跟随 DSH 新会话默认；permissionPreset 留空 = 安全收窄至 workspace-write（follow-dsh 才不覆盖）。
           const catalog = await fetchModelCatalog(ctx);
           const agentOptions = resolveAgentModelOptions(plain, catalog);
           const { agent, sessionId: resolvedSessionId, handle } = await createOrResumeAgent(
@@ -1444,7 +1540,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             pendingConfirms.delete(msg.chatId);
             // 确认 → 写会话投影（一等公民；与卡片下拉同一语义，不写配置/patch/HMR）
             await applyDimension(chan, msg.chatId, "permission", { permissionPreset: pending.permission });
-            const permName = (settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission;
+            const permName = pending.permission === "follow-dsh" ? "跟随 DSH（保留会话当前权限）" : ((settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission);
             void Promise.resolve(chan.send(msg.chatId, { markdown: "✅ 已应用权限：" + (permName || "跟随 DSH 默认") })).catch(
               (e) => ctx.logger?.warn?.("[connect-lark] confirm reply failed: " + (e as Error).message));
           } else {
@@ -1625,7 +1721,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             // 切换记录（含新工作区对话下拉的可交互卡片）由 applyDimension 发送，此处不再重复
           }
           if (result.pendingHigh) {
-            return { toast: { type: "warning", content: "已选择高权限档，回复「确认」以应用（仅发起人，30s 内）" } };
+            return { toast: { type: "warning", content: "所选权限需二次确认（高权限档或保留会话现有权限），回复「确认」以应用（仅发起人，30s 内）" } };
           }
           if (!result.partial) return;
           // 强度校验：档位必须属于当前模型，否则 DSH 会拒绝（真机实证：
