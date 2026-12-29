@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import fs from "node:fs";
@@ -18,12 +18,19 @@ registerHooks({
   },
 });
 
-// 动态 import：必须在 registerHooks 之后，channel stub 才生效
-const lib = await import("../lib/index.mjs");
-const {
-  cwdTag, buildSettingsPanel, buildApprovalCard, buildApprovalFinalCard,
-  settingsStatusLine, modelOptions, effortOptions, currentModelValue,
-} = lib;
+// 动态 import：必须在 registerHooks 之后，channel stub 才生效。
+// 注意：必须放在 before() 测试调度阶段执行，而非模块顶层 TLA（top-level await）——
+// Node 24.24 的 ESM loader 中，registerHooks 拦截 data: URL 后再做顶层 TLA import 存在跨线程加载死锁竞态
+// （CI 曾连续卡在模块求值阶段 8~14 分钟、第一条测试都无法输出）；移到 before() 后与 apply.test.mjs 一致。
+let cwdTag, buildSettingsPanel, buildApprovalCard, buildApprovalFinalCard;
+let settingsStatusLine, modelOptions, effortOptions, currentModelValue;
+before(async () => {
+  const lib = await import("../lib/index.mjs");
+  ({
+    cwdTag, buildSettingsPanel, buildApprovalCard, buildApprovalFinalCard,
+    settingsStatusLine, modelOptions, effortOptions, currentModelValue,
+  } = lib);
+});
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
