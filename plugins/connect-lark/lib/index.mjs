@@ -1466,6 +1466,9 @@ function applyOwnedPermissionToAgent(ctx, agent, configured, mode) {
 	const opts = Array.isArray(cat?.options) ? cat.options : null;
 	if (opts && opts.length > 0 && !opts.some((o) => o?.value === preset)) throw new Error("宿主未注册权限预设「" + preset + "」（可用：" + opts.map((o) => o?.value).filter(Boolean).join(", ") + "）");
 	if (!ctx.permissionPresets || typeof ctx.permissionPresets.set !== "function") throw new Error("宿主 permissionPresets.set 不可用，无法设置权限预设「" + preset + "」");
+	if (typeof ctx.permissionPresets.current === "function") try {
+		if (String(ctx.permissionPresets.current(agent.session) || "") === preset) return;
+	} catch {}
 	ctx.permissionPresets.set(agent.session, preset);
 }
 function passesWhitelist(plain, chatId, senderId, chatType = "p2p", managerOpenId = "") {
@@ -2018,8 +2021,12 @@ function apply(ctx, config = {}) {
 			const st = chatState(chatId);
 			const wsPath = st.cwd || plain.defaultPath || process.cwd();
 			const sid = st.sessionId || deterministicSessionId(chatId, wsPath);
-			const live = ctx.agents?.get?.(sid);
-			if (live && ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") return String(ctx.permissionPresets.current(live.session) || "");
+			if (ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") {
+				const live = ctx.agents?.get?.(sid);
+				if (live) return String(ctx.permissionPresets.current(live.session) || "");
+				const persisted = ctx.sessions?.get?.(sid);
+				if (persisted) return String(ctx.permissionPresets.current(persisted) || "");
+			}
 		} catch {}
 		return "";
 	};
@@ -2143,7 +2150,8 @@ function apply(ctx, config = {}) {
 		if (name === "permission") {
 			const value = option === "__default__" ? "follow-dsh" : option;
 			const effectiveForCheck = effectivePermissionOf(chatId, value);
-			if (isHighPermission(value) || value === "follow-dsh" && isHighPermission(effectiveForCheck)) {
+			const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId) && Boolean(chatState(chatId).sessionId);
+			if (isHighPermission(value) || value === "follow-dsh" && isHighPermission(effectiveForCheck) || unknownPersistedPerm) {
 				const now = Date.now();
 				for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
 				pendingConfirms.set(chatId, {
@@ -2271,7 +2279,7 @@ function apply(ctx, config = {}) {
 		}
 		if (plain.reasoningEffort) d.effort = (((settingsData?.catalog?.groups ?? []).find((g) => g.id === plain.provider)?.models?.find((mm) => mm.id === plain.model))?.reasoning?.efforts?.find((x) => x.id === plain.reasoningEffort))?.name ?? plain.reasoningEffort;
 		{
-			const effPerm = effectivePermissionOf(chatId ?? "");
+			const effPerm = (chatId ? liveSessionPermission(chatId) : "") || effectivePermissionOf(chatId ?? "");
 			if (effPerm) {
 				const label = permissionLabelOf(effPerm);
 				d.permission = plain.permissionPreset === "follow-dsh" ? "跟随 DSH（" + label + "）" : label;
@@ -2418,6 +2426,7 @@ function apply(ctx, config = {}) {
 						}
 					};
 					if (existing?.agent && existing.sessionId === expectedSessionId) {
+						applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
 						registerMediaTool(existing.agent, chatId, existing.sessionId);
 						await present(existing.sessionId);
 						return {

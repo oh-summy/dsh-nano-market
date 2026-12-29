@@ -326,7 +326,7 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
     await settle();
   };
   return {
-    calls, agent,
+    calls, agent, config,
     reloadPlugin,
     // 等 per-chat 状态文件落地（applyDimState 同步写，但保险起见轮询）
     async waitForState(match) {
@@ -577,6 +577,64 @@ test("apply: explicit follow-dsh saves follow-dsh and does not override an exist
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "go" });
     await h.endTurn();
     assert.equal(h.calls.presetSets.length, 0, "subsequent turns under follow-dsh also leave session permission untouched");
+  } finally { await h.dispose(); }
+});
+
+test("P2-3 review: follow-dsh on a bound non-live session whose permission cannot be verified asks for confirmation", async () => {
+  const sid = "persisted-cold-session";
+  const h = await makeSettingsHarness({
+    defaultPermission: "workspace-write",
+    historySessions: [{ sessionId: sid, title: "冷持久会话", cwd: process.cwd(), updatedAt: Date.now(), blank: false }],
+  });
+  try {
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m0", content: "warm up" });
+    await h.endTurn();
+    // 通过「对话」下拉绑定到一个已持久化、但当前未在运行（无 live agent）的会话
+    await h.cardAction({ chatId: "oc-1", messageId: "card-cold", operator: { openId: "ou-1" }, action: { name: "conversation", option: sid } });
+    await settle();
+    assert.match(h.readState(), new RegExp(sid), "chat state bound to cold persisted session id");
+    h.calls.configMutations.length = 0;
+
+    // 直接选 follow-dsh：因无法确认该非运行会话的真实权限（不能用 catalog 默认冒充），必须走确认
+    const resp = await h.cardAction({ chatId: "oc-1", messageId: "card-cold-2", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
+    assert.equal(resp.toast.type, "warning", "unverifiable cold session permission cannot silently bypass confirmation");
+    assert.equal(h.calls.configMutations.length, 0, "not applied before confirmation");
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m-confirm", content: "确认" });
+    await settle();
+    assert.ok(h.calls.configMutations.some((m) => m.ops.some((op) => op.path[0] === "permissionPreset" && op.value === "follow-dsh")), "initiator confirm writes follow-dsh");
+  } finally { await h.dispose(); }
+});
+
+test("P1-1 regression: Web hot-changed permission applies on live slot fast-path reuse (#34)", async () => {
+  // 宿主默认 danger-full-access + 插件 follow-dsh：会话真实权限是 danger（最危险起始态）
+  const h = await makeSettingsHarness({ defaultPermission: "danger-full-access", configOverride: { permissionPreset: "follow-dsh" } });
+  try {
+    // 第 1 回合：follow-dsh 下建立 live slot，不调用 set
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "first" });
+    await h.endTurn();
+    assert.equal(h.calls.presetSets.length, 0, "follow-dsh first turn never overrides permission");
+    const resolveCountBefore = h.calls.resolveSessions.length;
+    h.calls.presetSets.length = 0;
+
+    // 模拟用户在 Web 设置页把权限改为安全默认（""，而非卡片点击）→ 触发 loader/volatile-update 热更新
+    delete h.config.permissionPreset;
+    h.emit("loader/volatile-update", [["permissionPreset"]]);
+    await settle();
+
+    // 第 2 回合：slot 仍活着，走快路径复用 existing.agent（不经过 createOrResumeAgent）
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m2", content: "second" });
+    await h.endTurn();
+    assert.equal(h.calls.resolveSessions.length, resolveCountBefore, "确实走的是 live slot 快路径而非重建会话");
+    assert.ok(h.calls.presetSets.some((p) => p.name === "workspace-write"), "live slot 快路径同样把会话收窄到 workspace-write");
+
+    // 再改回显式 follow-dsh：快路径同样尊重「不覆盖会话权限」
+    h.config.permissionPreset = "follow-dsh";
+    h.emit("loader/volatile-update", [["permissionPreset"]]);
+    await settle();
+    h.calls.presetSets.length = 0;
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m3", content: "third" });
+    await h.endTurn();
+    assert.equal(h.calls.presetSets.length, 0, "follow-dsh 下 live slot 快路径也不覆盖会话权限");
   } finally { await h.dispose(); }
 });
 

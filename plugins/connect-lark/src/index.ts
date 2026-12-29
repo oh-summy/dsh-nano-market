@@ -271,6 +271,12 @@ export function applyOwnedPermissionToAgent(ctx: AnyCtx, agent: any, configured:
   if (!ctx.permissionPresets || typeof ctx.permissionPresets.set !== "function") {
     throw new Error("宿主 permissionPresets.set 不可用，无法设置权限预设「" + preset + "」");
   }
+  // 幂等：若当前会话已是目标预设，不重复向会话日志写 permission/preset 事件
+  if (typeof ctx.permissionPresets.current === "function") {
+    try {
+      if (String(ctx.permissionPresets.current(agent.session) || "") === preset) return;
+    } catch { /* 投影未就绪时照常执行 set */ }
+  }
   ctx.permissionPresets.set(agent.session, preset);
 }
 
@@ -857,9 +863,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       const st = chatState(chatId);
       const wsPath = st.cwd || plain.defaultPath || process.cwd();
       const sid = st.sessionId || deterministicSessionId(chatId, wsPath);
-      const live = ctx.agents?.get?.(sid);
-      if (live && ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") {
-        return String(ctx.permissionPresets.current(live.session) || "");
+      if (ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") {
+        const live = ctx.agents?.get?.(sid);
+        if (live) return String(ctx.permissionPresets.current(live.session) || "");
+        // 非 live 的持久会话：尝试从 SessionStore 取持久 Session 对象读投影（部分宿主版本支持），失败静默降级
+        const persisted = ctx.sessions?.get?.(sid);
+        if (persisted) return String(ctx.permissionPresets.current(persisted) || "");
       }
     } catch { /* 读不到时降级 */ }
     return "";
@@ -1011,7 +1020,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       // 高危判定看「实际将要生效的权限」：follow-dsh 时读当前会话真实权限（或新会话宿主默认），若是 danger 同样要确认！
       const value = option === DEFAULT_OPTION_VALUE ? "follow-dsh" : option;
       const effectiveForCheck = effectivePermissionOf(chatId, value);
-      if (isHighPermission(value) || (value === "follow-dsh" && isHighPermission(effectiveForCheck))) {
+      // follow-dsh 额外保护：若该聊天已有持久会话绑定（非全新会话），但当前读不到会话真实权限（未运行且投影不可读），
+      // 不能拿 catalog 默认值冒充它的权限——也走一次确认，防冷持久 danger 会话静默保留高危权限。
+      const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId) && Boolean(chatState(chatId).sessionId);
+      if (isHighPermission(value) || (value === "follow-dsh" && isHighPermission(effectiveForCheck)) || unknownPersistedPerm) {
         const now = Date.now();
         for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
         pendingConfirms.set(chatId, { openId, permission: value, expiresAt: now + CONFIRM_TTL_MS });
@@ -1167,7 +1179,8 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       d.effort = e?.name ?? plain.reasoningEffort;
     }
     {
-      const effPerm = effectivePermissionOf(chatId ?? "");
+      const livePerm = chatId ? liveSessionPermission(chatId) : "";
+      const effPerm = livePerm || effectivePermissionOf(chatId ?? "");
       if (effPerm) {
         const label = permissionLabelOf(effPerm);
         d.permission = plain.permissionPreset === "follow-dsh" ? ("跟随 DSH（" + label + "）") : label;
@@ -1333,6 +1346,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           // 快路径：同一会话 id 且 agent 还活着 → 直接复用。
           // 模型/强度/权限是【会话投影】（applyDimension 已写），不再因配置指纹变化而重建会话。
           if (existing?.agent && existing.sessionId === expectedSessionId) {
+            // 安全修复（Issue #34 复审 P1-1）：Web 热改权限不会重建 slot，快路径也必须按当前配置核对权限。
+            // follow-dsh 不覆盖；目标预设未注册或宿主拒绝切换时 fail loud 冒泡——绝不在「界面以为已安全收窄」下带 danger 运行。
+            applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
             registerMediaTool(existing.agent, chatId, existing.sessionId);
             await present(existing.sessionId);
             return { agent: existing.agent, sessionId: existing.sessionId, handle: existing.handle };

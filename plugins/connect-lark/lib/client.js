@@ -786,7 +786,8 @@ function permissionOptions(t, rawConfigured) {
 }
 
 function PermissionPicker({ value, onEdit, disabled, open, setOpen, t }) {
-  const raw = value.text || "";
+  // 与后端 resolvePermissionAction 保持一致 trim：配置含首尾空白时也能正确回显与提示风险
+  const raw = String(value.text || "").trim();
   const options = permissionOptions(t, raw);
   const current = options.find((option) => option.value === raw) || options[0];
   const isRisky = raw === "danger-full-access" || raw === "follow-dsh";
@@ -795,7 +796,7 @@ function PermissionPicker({ value, onEdit, disabled, open, setOpen, t }) {
   const close = () => setOpen(null);
   return jsxs("div", { className: "cl-picker", children: [
     jsx("span", { className: "cl-label", children: t("permissionLabel") }),
-    jsxs("button", { type: "button", className: "cl-picker-trigger", disabled, onClick: () => setOpen(isOpen ? null : "permission"), children: [
+    jsxs("button", { type: "button", className: "cl-picker-trigger", "aria-label": t("permissionLabel"), disabled, onClick: () => setOpen(isOpen ? null : "permission"), children: [
       // 触发器只放选项名：描述在窄列里必然截断，完整说明保留在菜单项与下方 hint。
       jsx("span", { className: "cl-picker-text", children:
         jsx("span", { className: "cl-picker-title", children: current.label }),

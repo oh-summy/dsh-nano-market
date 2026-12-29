@@ -55,7 +55,12 @@ test("宿主默认 danger-full-access + 空配置：fresh 创建 / resume 恢复
   // resume 恢复（绕过 get，模拟持久会话恢复路径）
   const r2 = await createOrResumeAgent(ctx, "s-resume", { cwd: "/tmp" }, {}, "");
   assert.equal(presetStore.get(r2.agent.session), "workspace-write");
-  assert.ok(calls.length >= 3 && calls.every((p) => p === "workspace-write"));
+  assert.ok(calls.every((p) => p === "workspace-write"), "所有权限写入都只写 workspace-write");
+  assert.ok(presetStore.get(r1.agent.session) === "workspace-write");
+  // 幂等：当前已是 workspace-write 时再复用不重复写 set
+  const beforeCount = calls.length;
+  await createOrResumeAgent(ctx, "s-fresh", { cwd: "/tmp" }, {}, "");
+  assert.equal(calls.length, beforeCount, "当前已是目标预设时不重复写 set 事件");
 });
 
 test("follow-dsh 逃生门：fresh 不调用 set（宿主 pin 默认）；resume/live 既有会话保留自身权限，两种正反组合都不改写", async () => {
