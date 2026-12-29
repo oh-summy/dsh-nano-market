@@ -149,12 +149,15 @@ Browser ──HTTPS──▶ Cloudflare edge
 
 Credentials never land in configuration files — they go through DSH's credential seam (`~/.dsh/.credentials.yaml`), and the page shows masked values only.
 
-Two channels (pick on the plugin page; credentials live in DSH's credential seam, never in config files):
+- **Bot DM (direct message):** Feishu app id + app secret + your `open_id` (`ou_…`) from the **same app** configured as `notifyAppId`. An `open_id` is app-scoped: a value copied from another app (including a test app) is rejected. The app needs the `im:message` send permission and must be able to DM you.
+- **Group chat via app (recommended):** pick a `chat_id` via the page's "Fetch group chats" action under the `notifyAppId` app identity (needs `im:chat` and the bot already in the group and allowed to post).
+- **Group custom-bot webhook (fallback only):** works without `App ID`. Webhook is used **only when no `chat_id` group is selected in `group` mode** — never as a silent fallback after an app send fails. Delivery checks the webhook business response (`code`/`StatusCode`), so an invalid token, bad signature, or IP allowlist block reports a real error instead of a false "sent".
+- **Strict channel routing (Issue #38):** messages go only to the channel currently selected on the page. Switching from group to DM never uses a leftover `chat_id` (cards with the password cannot leak into the old group); switching to `group` without a `chat_id` never falls back to your DM `open_id`. Drafts of other channels are kept but unused until selected.
+- **`union_id` (`on_…`):** shared only among apps owned by the **same developer account**, not across arbitrary developers; when in doubt, prefer `open_id` from the `notifyAppId` app.
+- **Credentials OK ≠ recipient reachable:** a green credential check only proves App ID/Secret can mint a tenant token — it does not guarantee the `open_id` belongs to this app, the user is within availability scope, or the bot is still in the group.
+- **Actionable errors (`code`/`msg`/`log_id` preserved):** send errors keep the original identifiers (`log_id` read from `error.log_id` with top-level fallback) plus next steps for `99992361` (open_id belongs to another app), `230002` (bot not in target group), `230013` (recipient out of scope, permission disabled, or user deactivated), and `230018` (posting restricted by group rules, mute, or bot removal). Unknown codes are left untranslated.
 
-- **Bot DM (私聊):** Feishu app id + app secret + your open id (`ou_…`). The app needs the `im:message` send permission.
-- **Group (群聊):** pick a chat via the page's "拉取群列表" (app identity, needs `im:chat` + bot in the group), **or** paste a group custom-bot webhook URL — the page's health check (`应用体检`) verifies both permission kinds.
-
-> The page's `测试通知` button sends a real card so you can verify delivery before relying on it.
+> Use the `测试通知` button on the page to verify real delivery before relying on it. 中文要点：私聊 `open_id` 必须取自当前通知应用（测试与正式应用不混用）；切换群/私聊只影响当前生效通道，不会把私聊误发进旧群，也不会在未选群时擅自发给个人；webhook 返回业务错误会如实报错。
 
 ### 通知节奏（v0.6.0 起，不再刷屏）
 
