@@ -115,9 +115,11 @@ const zh = {
   browserHideHidden: "隐藏系统文件",
   browserTruncated: "文件夹过多，仅显示开头部分。",
   permissionLabel: "权限模式",
-  permissionHint: "插件自有会话的权限边界。默认安全收窄到「工作区内修改」，避免远程会话继承宿主完全权限。",
+  permissionHint: "可选预设以宿主已注册为准（默认宿主注册工作区内修改与完全权限）。若配置了宿主未注册的预设，消息回复会报错并列出可用预设名。",
   permissionSafeDefault: "安全默认（工作区内修改）",
-  permissionSafeDefaultDesc: "推荐。插件自有的飞书会话统一收窄到工作区内修改，敏感操作仍需确认。",
+  permissionSafeDefaultDesc: "推荐。对下一回合/新会话统一收窄为工作区内修改；当前已运行会话的实际档位以飞书卡片状态行为准。",
+  permissionPresetConfigured: "已配置的宿主预设",
+  permissionPresetConfiguredDesc: "来自当前插件配置的预设名，需宿主已注册该预设才会生效。",
   permissionFollow: "跟随 DSH（不覆盖会话权限）",
   permissionFollowDesc: "不调用权限覆盖：新会话用宿主默认，已有会话保留它自己的权限（若原本为完全权限会保留）。",
   permissionReadOnly: "仅可查看",
@@ -222,9 +224,13 @@ const en = {
   browserHideHidden: "Hide hidden files",
   browserTruncated: "Too many folders; only the beginning is shown.",
   permissionLabel: "Permission mode",
-  permissionHint: "Permission boundary for plugin-owned sessions. Defaults safely to Workspace write instead of inheriting full access.",
+  permissionHint: "Options depend on host-registered presets (default host registers workspace-write and danger-full-access). Unregistered presets fail loud with the available list in replies.",
+  permissionSafeDefault: "Safe default (Workspace write)",
+  permissionSafeDefaultDesc: "Recommended. Applies from the next turn/new session to workspace-write; current live session level is shown on the Feishu card status line.",
   permissionFollow: "Follow DSH (do not override)",
-  permissionFollowDesc: "Uses DSH's current permission settings without an override.",
+  permissionFollowDesc: "Never overrides session permission: new sessions use host default, existing sessions keep their own preset (even if full access).",
+  permissionPresetConfigured: "Configured host preset",
+  permissionPresetConfiguredDesc: "Preset name from plugin config; must be registered on the host to take effect.",
   permissionReadOnly: "Read-only",
   permissionReadOnlyDesc: "Reads and analyzes only; no file changes or write operations.",
   permissionWorkspaceWrite: "Workspace writes",
@@ -757,20 +763,24 @@ function EffortPicker({ state, value, edit, t, disabled, open, setOpen }) {
   ] });
 }
 
-function permissionOptions(t) {
-  return [
+function permissionOptions(t, rawConfigured) {
+  const base = [
     { value: "", label: t("permissionSafeDefault"), description: t("permissionSafeDefaultDesc") },
     { value: "follow-dsh", label: t("permissionFollow"), description: t("permissionFollowDesc") },
-    { value: "read-only", label: t("permissionReadOnly"), description: t("permissionReadOnlyDesc") },
     { value: "workspace-write", label: t("permissionWorkspaceWrite"), description: t("permissionWorkspaceWriteDesc") },
     { value: "danger-full-access", label: t("permissionFullAccess"), description: t("permissionFullAccessDesc") },
-    { value: "auto", label: t("permissionAuto"), description: t("permissionAutoDesc") },
   ];
+  // 若用户在配置文件中写入了其它宿主预设名（如 auto 或自定义预设），原样追加显示，避免误回显成安全默认
+  const raw = String(rawConfigured || "").trim();
+  if (raw && !base.some((o) => o.value === raw)) {
+    base.push({ value: raw, label: t("permissionPresetConfigured") + "（" + raw + "）", description: t("permissionPresetConfiguredDesc") });
+  }
+  return base;
 }
 
 function PermissionPicker({ value, onEdit, disabled, open, setOpen, t }) {
-  const options = permissionOptions(t);
   const raw = value.text || "";
+  const options = permissionOptions(t, raw);
   const current = options.find((option) => option.value === raw) || options[0];
   const isRisky = raw === "danger-full-access" || raw === "follow-dsh";
   const hintKey = "permissionHint";
