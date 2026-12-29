@@ -327,6 +327,7 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
   };
   return {
     calls, agent, config,
+    clearLiveAgents: () => { liveAgents.clear(); },
     reloadPlugin,
     // 等 per-chat 状态文件落地（applyDimState 同步写，但保险起见轮询）
     async waitForState(match) {
@@ -602,6 +603,24 @@ test("P2-3 review: follow-dsh on a bound non-live session whose permission canno
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m-confirm", content: "确认" });
     await settle();
     assert.ok(h.calls.configMutations.some((m) => m.ops.some((op) => op.path[0] === "permissionPreset" && op.value === "follow-dsh")), "initiator confirm writes follow-dsh");
+  } finally { await h.dispose(); }
+});
+
+test("P2-3 default deterministic session (no explicit chatState.sessionId): follow-dsh without live agent still confirms", async () => {
+  const h = await makeSettingsHarness({ configOverride: { permissionPreset: "workspace-write" } });
+  try {
+    await h.message({ chatId: "oc-default-cold", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hi" });
+    await h.endTurn();
+    // 模拟宿主重启/slot 淘汰后：清空内存 slot 与 agent 注册表，但默认会话在宿主已持久化（未显式写 chatState.sessionId）
+    h.calls.disposes.length = 0;
+    h.clearLiveAgents(); // 宿主重启后内存 AgentRegistry 为空
+    await h.reloadPlugin();
+    assert.doesNotMatch(h.readState(), /"sessionId"/, "默认确定性会话不在 chatState 中显式记录 sessionId");
+    h.calls.configMutations.length = 0;
+
+    const resp = await h.cardAction({ chatId: "oc-default-cold", messageId: "card-def-1", operator: { openId: "ou-1" }, action: { name: "permission", option: "follow-dsh" } });
+    assert.equal(resp.toast.type, "warning", "默认确定性会话在无 live 权限读数时选 follow-dsh 也须确认，不能拿 catalog 默认冒充");
+    assert.equal(h.calls.configMutations.length, 0, "未确认前不改配置");
   } finally { await h.dispose(); }
 });
 

@@ -867,7 +867,8 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         const live = ctx.agents?.get?.(sid);
         if (live) return String(ctx.permissionPresets.current(live.session) || "");
         // 非 live 的持久会话：尝试从 SessionStore 取持久 Session 对象读投影（部分宿主版本支持），失败静默降级
-        const persisted = ctx.sessions?.get?.(sid);
+        const sessionsSvc = ctx.get?.("sessions") || ctx.sessions; // sessions 不在 inject 列表，用 ctx.get 软读防 Cordis access error
+        const persisted = sessionsSvc?.get?.(sid);
         if (persisted) return String(ctx.permissionPresets.current(persisted) || "");
       }
     } catch { /* 读不到时降级 */ }
@@ -1020,9 +1021,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       // 高危判定看「实际将要生效的权限」：follow-dsh 时读当前会话真实权限（或新会话宿主默认），若是 danger 同样要确认！
       const value = option === DEFAULT_OPTION_VALUE ? "follow-dsh" : option;
       const effectiveForCheck = effectivePermissionOf(chatId, value);
-      // follow-dsh 额外保护：若该聊天已有持久会话绑定（非全新会话），但当前读不到会话真实权限（未运行且投影不可读），
-      // 不能拿 catalog 默认值冒充它的权限——也走一次确认，防冷持久 danger 会话静默保留高危权限。
-      const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId) && Boolean(chatState(chatId).sessionId);
+      // follow-dsh 额外保护：只要当前读不到该会话的真实权限（未运行/冷恢复，包括默认确定性会话），
+      // 就不能拿 catalog 默认值冒充它的权限——统一走一次确认，彻底防冷持久 danger 会话静默保留高危权限。
+      const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId);
       if (isHighPermission(value) || (value === "follow-dsh" && isHighPermission(effectiveForCheck)) || unknownPersistedPerm) {
         const now = Date.now();
         for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
@@ -1720,7 +1721,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             // 切换记录（含新工作区对话下拉的可交互卡片）由 applyDimension 发送，此处不再重复
           }
           if (result.pendingHigh) {
-            return { toast: { type: "warning", content: "已选择高权限档，回复「确认」以应用（仅发起人，30s 内）" } };
+            return { toast: { type: "warning", content: "所选权限需二次确认（高权限档或保留会话现有权限），回复「确认」以应用（仅发起人，30s 内）" } };
           }
           if (!result.partial) return;
           // 强度校验：档位必须属于当前模型，否则 DSH 会拒绝（真机实证：

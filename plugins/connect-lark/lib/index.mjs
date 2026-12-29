@@ -2024,7 +2024,7 @@ function apply(ctx, config = {}) {
 			if (ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") {
 				const live = ctx.agents?.get?.(sid);
 				if (live) return String(ctx.permissionPresets.current(live.session) || "");
-				const persisted = ctx.sessions?.get?.(sid);
+				const persisted = (ctx.get?.("sessions") || ctx.sessions)?.get?.(sid);
 				if (persisted) return String(ctx.permissionPresets.current(persisted) || "");
 			}
 		} catch {}
@@ -2150,7 +2150,7 @@ function apply(ctx, config = {}) {
 		if (name === "permission") {
 			const value = option === "__default__" ? "follow-dsh" : option;
 			const effectiveForCheck = effectivePermissionOf(chatId, value);
-			const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId) && Boolean(chatState(chatId).sessionId);
+			const unknownPersistedPerm = value === "follow-dsh" && !liveSessionPermission(chatId);
 			if (isHighPermission(value) || value === "follow-dsh" && isHighPermission(effectiveForCheck) || unknownPersistedPerm) {
 				const now = Date.now();
 				for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
@@ -2776,7 +2776,7 @@ function apply(ctx, config = {}) {
 					if (result.switchedWorkspace) {}
 					if (result.pendingHigh) return { toast: {
 						type: "warning",
-						content: "已选择高权限档，回复「确认」以应用（仅发起人，30s 内）"
+						content: "所选权限需二次确认（高权限档或保留会话现有权限），回复「确认」以应用（仅发起人，30s 内）"
 					} };
 					if (!result.partial) return;
 					if (controlName === "effort" && result.partial.reasoningEffort) {
