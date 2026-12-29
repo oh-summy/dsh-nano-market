@@ -151,7 +151,7 @@ export const Config = z.object({
   groupAllowlist: z.array(z.string()).default([]).volatile().comment("群聊限制；restricted 模式下为空则拒绝所有群聊"),
   thinkingPolicy: z.union(["cot-visible", "cot-discard", "stream-only"]).default("cot-visible").volatile().comment("思考展示：cot-visible=在卡片中显示思考过程；cot-discard/stream-only=不显示"),
   reasoningEffort: z.string().default("").volatile().comment("思考强度；留空跟随 DSH 当前模型默认配置"),
-  permissionPreset: z.string().default("").volatile().comment("权限模式；留空跟随 DSH 默认，支持 read-only/workspace-write/danger-full-access/auto"),
+  permissionPreset: z.string().default("").volatile().comment("权限模式；留空=安全默认收窄至 workspace-write（owned 会话），follow-dsh=不覆盖会话现有权限，其它填宿主已注册预设名"),
 });
 
 type AnyCtx = any;
@@ -876,6 +876,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
   const permissionLabelOf = (presetId: string): string => {
     if (!presetId) return "跟随 DSH";
     if (presetId === "follow-dsh") return "跟随 DSH";
+    if (presetId === "custom") return "自定义权限（非单一预设组合）";
     const found = (settingsData?.permissions ?? []).find((p) => p.value === presetId);
     return found?.name ?? presetId;
   };
@@ -1344,7 +1345,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             existing.sessionId = "";
           }
           // 新建/恢复会话时带上**插件配置里的模型与权限**（与 Web 设置页同一份配置）：
-          // provider/model 留空 = 跟随 DSH 新会话默认；permissionPreset 留空 = 跟随 DSH 权限。
+          // provider/model 留空 = 跟随 DSH 新会话默认；permissionPreset 留空 = 安全收窄至 workspace-write（follow-dsh 才不覆盖）。
           const catalog = await fetchModelCatalog(ctx);
           const agentOptions = resolveAgentModelOptions(plain, catalog);
           const { agent, sessionId: resolvedSessionId, handle } = await createOrResumeAgent(
@@ -1522,7 +1523,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             pendingConfirms.delete(msg.chatId);
             // 确认 → 写会话投影（一等公民；与卡片下拉同一语义，不写配置/patch/HMR）
             await applyDimension(chan, msg.chatId, "permission", { permissionPreset: pending.permission });
-            const permName = (settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission;
+            const permName = pending.permission === "follow-dsh" ? "跟随 DSH（保留会话当前权限）" : ((settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission);
             void Promise.resolve(chan.send(msg.chatId, { markdown: "✅ 已应用权限：" + (permName || "跟随 DSH 默认") })).catch(
               (e) => ctx.logger?.warn?.("[connect-lark] confirm reply failed: " + (e as Error).message));
           } else {

@@ -1366,7 +1366,7 @@ const Config = z.object({
 		"stream-only"
 	]).default("cot-visible").volatile().comment("思考展示：cot-visible=在卡片中显示思考过程；cot-discard/stream-only=不显示"),
 	reasoningEffort: z.string().default("").volatile().comment("思考强度；留空跟随 DSH 当前模型默认配置"),
-	permissionPreset: z.string().default("").volatile().comment("权限模式；留空跟随 DSH 默认，支持 read-only/workspace-write/danger-full-access/auto")
+	permissionPreset: z.string().default("").volatile().comment("权限模式；留空=安全默认收窄至 workspace-write（owned 会话），follow-dsh=不覆盖会话现有权限，其它填宿主已注册预设名")
 });
 /** Send a reply with a deadline so a hung request cannot stall the chat. */
 async function sendBounded(chan, chatId, markdown) {
@@ -2032,6 +2032,7 @@ function apply(ctx, config = {}) {
 	const permissionLabelOf = (presetId) => {
 		if (!presetId) return "跟随 DSH";
 		if (presetId === "follow-dsh") return "跟随 DSH";
+		if (presetId === "custom") return "自定义权限（非单一预设组合）";
 		return (settingsData?.permissions ?? []).find((p) => p.value === presetId)?.name ?? presetId;
 	};
 	const settingsCardArgs = (chatId, overrides) => {
@@ -2594,7 +2595,7 @@ function apply(ctx, config = {}) {
 					if (pending && pending.openId === msg.senderId && pending.expiresAt > Date.now()) {
 						pendingConfirms.delete(msg.chatId);
 						await applyDimension(chan, msg.chatId, "permission", { permissionPreset: pending.permission });
-						const permName = (settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission;
+						const permName = pending.permission === "follow-dsh" ? "跟随 DSH（保留会话当前权限）" : (settingsData?.permissions ?? []).find((p) => p.value === pending.permission)?.name ?? pending.permission;
 						Promise.resolve(chan.send(msg.chatId, { markdown: "✅ 已应用权限：" + (permName || "跟随 DSH 默认") })).catch((e) => ctx.logger?.warn?.("[connect-lark] confirm reply failed: " + e.message));
 					} else Promise.resolve(chan.send(msg.chatId, { markdown: "没有待确认的设置，或你不是发起人。" })).catch(() => {});
 					return;
