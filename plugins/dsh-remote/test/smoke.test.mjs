@@ -23,6 +23,16 @@ test("dsh-remote injects credentials", async () => {
   assert.ok(inject.includes("credentials"));
 });
 
+test("Feishu delivery errors retain identifiers and give actionable hints", async () => {
+  const { explainFeishuError } = await import("../lib/index.mjs");
+  const e1 = explainFeishuError(99992361, "cross app", "cli_a");
+  assert.ok(e1.includes("notifyAppId") && e1.includes("code 99992361") && e1.includes("log_id: cli_a"), "code/msg/log_id/建议独立保留: " + e1);
+  const e2 = explainFeishuError(230002, "not in chat", "");
+  assert.ok(e2.includes("机器人不在目标群") && e2.includes("code 230002") && e2.includes("not in chat"), "无 log_id 时正常省略: " + e2);
+  const e3 = explainFeishuError(777, "future error", "x");
+  assert.ok(e3.includes("code 777") && e3.includes("future error") && e3.includes("log_id: x") && !e3.includes("建议"), "未知码不翻译但仍保留全部标识: " + e3);
+});
+
 test("dsh-remote package.json is valid", () => {
   const pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
   assert.equal(pkg.name, "@oh-summy/dsh-remote");
