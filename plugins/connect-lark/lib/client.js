@@ -85,7 +85,7 @@ const zh = {
   guideJsonLabel: "最小权限清单",
   guideNote: "这是一份最小配置清单，不是密钥；可以复制给应用管理员核对。",
   access: "访问控制",
-  accessHint: "谁可以给这个机器人发消息。默认只允许你授权的用户，避免其他人驱动本机 Agent。",
+  accessHint: "谁可以给这个机器人发消息。下方按当前模式如实说明放行范围（可在飞书后台核对应用「可用范围」）。",
   accessApp: "跟随应用权限",
   accessAppHint: "谁能私聊机器人由飞书应用的「可用范围」决定，插件不再额外限制，也无需填任何 id。群聊仍需 @ 机器人，群成员不受此限制——要收紧群请改用「指定人员可用」。",
   accessList: "指定人员可用",
@@ -122,15 +122,17 @@ const zh = {
   browserHideHidden: "隐藏系统文件",
   browserTruncated: "文件夹过多，仅显示开头部分。",
   permissionLabel: "权限模式",
-  permissionHint: "控制机器人可以读取、修改或执行哪些操作。",
-  permissionFollow: "跟随 DSH 默认",
-  permissionFollowDesc: "使用 DSH 当前的权限配置，不单独覆盖。",
+  permissionHint: "插件自有会话的权限边界。默认安全收窄到「工作区内修改」，避免远程会话继承宿主完全权限。",
+  permissionSafeDefault: "安全默认（工作区内修改）",
+  permissionSafeDefaultDesc: "推荐。插件自有的飞书会话统一收窄到工作区内修改，敏感操作仍需确认。",
+  permissionFollow: "跟随 DSH（不覆盖会话权限）",
+  permissionFollowDesc: "不调用权限覆盖：新会话用宿主默认，已有会话保留它自己的权限（若原本为完全权限会保留）。",
   permissionReadOnly: "仅可查看",
   permissionReadOnlyDesc: "只读取和分析，不修改文件或执行写操作。",
   permissionWorkspaceWrite: "工作区内修改",
   permissionWorkspaceWriteDesc: "允许修改当前工作区，敏感操作仍需要确认。",
   permissionFullAccess: "完全权限",
-  permissionFullAccessDesc: "直接执行更多操作，请只在你信任的任务中使用。",
+  permissionFullAccessDesc: "⚠️ 高危：放开沙箱且永不询问确认，远程对话可直接执行任意命令，请只在你完全信任的场景使用。",
   permissionAuto: "自动审查",
   permissionAutoDesc: "每次工具调用前由模型审查，可能消耗额外 token。",
   guideCapability: "机器人",
@@ -190,7 +192,7 @@ const en = {
   guideCapability: "bot",
   guideConnection: "WebSocket long connection",
   access: "Access control",
-  accessHint: "Who may message this bot. Only users you authorize are allowed by default, so nobody else can drive the local agent.",
+  accessHint: "Who may message this bot. The rule below states the exact current policy; cross-check the app availability scope in Feishu admin.",
   accessApp: "Follow app scope",
   accessAppHint: "Who can DM the bot is decided by the Feishu app's availability scope; the plugin adds no extra restriction and needs no ids. Group chats still require @-mentioning the bot, and group members are not limited by this — tighten groups with \"Specific people\" instead.",
   accessList: "Specific people",
@@ -227,8 +229,8 @@ const en = {
   browserHideHidden: "Hide hidden files",
   browserTruncated: "Too many folders; only the beginning is shown.",
   permissionLabel: "Permission mode",
-  permissionHint: "Controls what the bot may read, modify, or run.",
-  permissionFollow: "Follow DSH default",
+  permissionHint: "Permission boundary for plugin-owned sessions. Defaults safely to Workspace write instead of inheriting full access.",
+  permissionFollow: "Follow DSH (do not override)",
   permissionFollowDesc: "Uses DSH's current permission settings without an override.",
   permissionReadOnly: "Read-only",
   permissionReadOnlyDesc: "Reads and analyzes only; no file changes or write operations.",
@@ -764,7 +766,8 @@ function EffortPicker({ state, value, edit, t, disabled, open, setOpen }) {
 
 function permissionOptions(t) {
   return [
-    { value: "", label: t("permissionFollow"), description: t("permissionFollowDesc") },
+    { value: "", label: t("permissionSafeDefault"), description: t("permissionSafeDefaultDesc") },
+    { value: "follow-dsh", label: t("permissionFollow"), description: t("permissionFollowDesc") },
     { value: "read-only", label: t("permissionReadOnly"), description: t("permissionReadOnlyDesc") },
     { value: "workspace-write", label: t("permissionWorkspaceWrite"), description: t("permissionWorkspaceWriteDesc") },
     { value: "danger-full-access", label: t("permissionFullAccess"), description: t("permissionFullAccessDesc") },
@@ -774,7 +777,10 @@ function permissionOptions(t) {
 
 function PermissionPicker({ value, onEdit, disabled, open, setOpen, t }) {
   const options = permissionOptions(t);
-  const current = options.find((option) => option.value === value.text) || options[0];
+  const raw = value.text || "";
+  const current = options.find((option) => option.value === raw) || options[0];
+  const isRisky = raw === "danger-full-access" || raw === "follow-dsh";
+  const hintKey = "permissionHint";
   const isOpen = open === "permission";
   const close = () => setOpen(null);
   return jsxs("div", { className: "cl-picker", children: [
@@ -786,7 +792,8 @@ function PermissionPicker({ value, onEdit, disabled, open, setOpen, t }) {
       }),
       jsx("span", { className: "cl-chevron", children: isOpen ? "▲" : "▼" }),
     ] }),
-    jsx("p", { className: "cl-hint", children: t("permissionHint") }),
+    jsx("p", { className: "cl-hint", children: t(hintKey) }),
+    isRisky ? jsx("p", { className: "cl-hint", style: { color: "var(--cl-warn, #b45309)" }, children: raw === "danger-full-access" ? t("permissionFullAccessDesc") : t("permissionFollowDesc") }) : null,
     isOpen ? jsxs(React.Fragment, { children: [
       jsx("div", { className: "cl-menu-shield", onClick: () => setOpen(false) }),
       jsx("div", { className: "cl-menu", role: "listbox", children: options.map((option) => jsx("button", {
@@ -1171,7 +1178,7 @@ function LarkConfigCard(props) {
         jsx(SecretField, { state, onEdit: props.editSecret, t, disabled }),
       ] }),
     ] }, "connection"),
-    jsx(Section, { number: "02", title: t("access"), hint: t("accessHint"), children: [
+    jsx(Section, { number: "02", title: t("access"), hint: t("accessHint"), action: jsx("a", { className: "cl-guide-link", href: "https://open.feishu.cn/app", target: "_blank", rel: "noreferrer", children: "飞书后台核对可用范围 ↗" }), children: [
       jsx(AccessPicker, { value, onEdit: edit, t, disabled }),
     ] }, "access"),
     jsx(Section, { number: "03", title: t("workspace"), hint: t("workspaceHint"), children: [

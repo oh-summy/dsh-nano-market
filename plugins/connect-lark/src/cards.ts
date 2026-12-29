@@ -263,11 +263,12 @@ function settingsSelectElements(opts: SettingsCardOptions): Array<Record<string,
 
   // 权限（permissionPresets.catalog 失败/无预设时给占位项，防空 options 被飞书拒绝整卡）
   const permissionOptions: Array<{ label: string; value: string }> = [];
-  for (const p of opts.permissions) permissionOptions.push({ label: p.name, value: p.value });
-  if (opts.defaultPermission) {
-    permissionOptions.push({ label: "设为 DSH 默认预设", value: DEFAULT_OPTION_VALUE });
+  for (const p of opts.permissions) {
+    if (p.value === "follow-dsh") continue;
+    permissionOptions.push({ label: p.value === "workspace-write" ? p.name + "（安全默认）" : p.name, value: p.value });
   }
-  if (permissionOptions.length === 0) permissionOptions.push({ label: "跟随 DSH 默认", value: DEFAULT_OPTION_VALUE });
+  if (permissionOptions.length === 0) permissionOptions.push({ label: "工作区内修改（安全默认）", value: "workspace-write" });
+  permissionOptions.push({ label: "跟随 DSH（不覆盖会话权限）", value: "follow-dsh" });
   elements.push(selectStatic("permission", "权限", permissionOptions, opts.current?.permission));
 
   return elements;

@@ -123,19 +123,20 @@ test("resolveAgentModelOptions: explicit effort wins", () => {
 
 test("createOrResumeAgent: reuses a live agent without creating", async () => {
   const live = { id: "live" };
-  const ctx = { agents: { get: () => live, create: async () => { throw new Error("must not create"); } } };
+  const ctx = { agents: { get: () => live, create: async () => { throw new Error("must not create"); } }, permissionPresets: { set() {} } };
   const result = await createOrResumeAgent(ctx, "session-live", { cwd: "/tmp" }, {});
   assert.equal(result.agent, live);
   assert.equal(result.handle, null);
 });
 
 test("createOrResumeAgent: resumes a persisted session on duplicate create", async () => {
-  const resumed = { agent: { id: "resumed" }, dispose: async () => {} };
+  const permStub = { set() {} };
+  const resumed = { agent: { id: "resumed", session: {} }, dispose: async () => {} };
   const ctx = { agents: {
     get: () => undefined,
     create: async () => { throw new Error("session already exists"); },
     resume: async () => resumed,
-  } };
+  }, permissionPresets: permStub };
   const result = await createOrResumeAgent(ctx, "session-existing", { cwd: "/tmp" }, {});
   assert.equal(result.agent, resumed.agent);
   assert.equal(result.handle, resumed);
@@ -170,7 +171,7 @@ test("createOrResumeAgent: retries active write handle and reuses the live agent
   const ctx = { agents: {
     get: () => (++gets === 3 ? live : undefined),
     create: async () => { creates++; throw new Error("session is already owned by an active write handle"); },
-  } };
+  }, permissionPresets: { set() {} } };
   const result = await createOrResumeAgent(ctx, "session-live", {}, {});
   assert.equal(result.agent, live);
   assert.equal(result.handle, null);
@@ -184,6 +185,7 @@ test("createOrResumeAgent: prefers sessionController's live agent", async () => 
   const ctx = {
     sessionController: { resolveAgent: async () => ({ agent: live }) },
     agents: { get: () => { throw new Error("must not call get"); }, create: async () => { throw new Error("must not create"); } },
+    permissionPresets: { set() {} },
   };
   const result = await createOrResumeAgent(ctx, "session-live", {}, {});
   assert.equal(result.agent, live);
@@ -202,6 +204,7 @@ test("createOrResumeAgent: creates a fresh session when writer stays held", asyn
       },
       resume: async () => { throw new Error("active write handle"); },
     },
+    permissionPresets: { set() {} },
   };
   const result = await createOrResumeAgent(ctx, "session-live", {}, {});
   assert.equal(result.agent, created.agent);

@@ -200,17 +200,20 @@ function settingsSelectElements(opts) {
 	const effortList = opts.effortList ?? effortOptions(currentModelValue(opts.current, opts.catalog), opts.catalog);
 	elements.push(selectStatic("effort", "思考强度", effortList, opts.current?.reasoningEffort));
 	const permissionOptions = [];
-	for (const p of opts.permissions) permissionOptions.push({
-		label: p.name,
-		value: p.value
-	});
-	if (opts.defaultPermission) permissionOptions.push({
-		label: "设为 DSH 默认预设",
-		value: DEFAULT_OPTION_VALUE
-	});
+	for (const p of opts.permissions) {
+		if (p.value === "follow-dsh") continue;
+		permissionOptions.push({
+			label: p.value === "workspace-write" ? p.name + "（安全默认）" : p.name,
+			value: p.value
+		});
+	}
 	if (permissionOptions.length === 0) permissionOptions.push({
-		label: "跟随 DSH 默认",
-		value: DEFAULT_OPTION_VALUE
+		label: "工作区内修改（安全默认）",
+		value: "workspace-write"
+	});
+	permissionOptions.push({
+		label: "跟随 DSH（不覆盖会话权限）",
+		value: "follow-dsh"
 	});
 	elements.push(selectStatic("permission", "权限", permissionOptions, opts.current?.permission));
 	return elements;
@@ -1432,6 +1435,39 @@ function buildUserMessage(content, source) {
 		source: source ?? { kind: "user" }
 	});
 }
+/**
+* Issue #34 权限动作矩阵（执行链与 UI 共用纯函数）：
+* - ""（历史默认空串）：owned-per-chat 会话安全收窄到 "workspace-write"，绝不静默继承宿主 danger-full-access；
+* - "follow-dsh"（显式逃生门）：fresh 由宿主 pin 默认、不调用 set；resume/live 也不调用 set，保留会话自身权限；
+* - 其它显式值（read-only / workspace-write / danger-full-access / auto / 自定义已注册预设）：设置该值，不改写。
+*/
+function resolvePermissionAction(configured) {
+	const v = String(configured ?? "").trim();
+	if (v === "") return {
+		kind: "set",
+		preset: "workspace-write"
+	};
+	if (v === "follow-dsh") return { kind: "follow-dsh" };
+	return {
+		kind: "set",
+		preset: v
+	};
+}
+/**
+* 把解析后的权限动作应用到 owned-per-chat 会话：
+* - follow-dsh 直接 return（绝不调用 set）；
+* - set：若宿主 catalog 非空且不含目标预设立即 fail loud（不回退 danger）；随后调用宿主 set（宿主自身也会拒绝未知预设）。
+*/
+function applyOwnedPermissionToAgent(ctx, agent, configured, mode) {
+	const action = resolvePermissionAction(configured);
+	if (action.kind === "follow-dsh") return;
+	const preset = action.preset;
+	const cat = ctx.permissionPresets?.catalog?.();
+	const opts = Array.isArray(cat?.options) ? cat.options : null;
+	if (opts && opts.length > 0 && !opts.some((o) => o?.value === preset)) throw new Error("宿主未注册权限预设「" + preset + "」（可用：" + opts.map((o) => o?.value).filter(Boolean).join(", ") + "）");
+	if (!ctx.permissionPresets || typeof ctx.permissionPresets.set !== "function") throw new Error("宿主 permissionPresets.set 不可用，无法设置权限预设「" + preset + "」");
+	ctx.permissionPresets.set(agent.session, preset);
+}
 function passesWhitelist(plain, chatId, senderId, chatType = "p2p", managerOpenId = "") {
 	if (plain.accessMode === "app") return true;
 	if (plain.accessMode === "open") {
@@ -1593,9 +1629,9 @@ async function listSessions(ctx, limit = HISTORY_LIMIT, cwdFilter, coldRead = tr
 	}
 }
 /** Create a per-chat agent, reusing live agents and resuming persisted sessions. */
-async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissionPreset = "") {
-	const applyPreset = (agent) => {
-		if (permissionPreset) ctx.permissionPresets.set(agent.session, permissionPreset);
+async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissionPreset = "", ownership = "owned-per-chat") {
+	const applyPreset = (agent, mode) => {
+		if (ownership !== "attach-gui") applyOwnedPermissionToAgent(ctx, agent, permissionPreset, mode);
 		const opts = agentOptions;
 		if (opts?.provider && opts?.model) try {
 			agent.model?.select?.({
@@ -1608,7 +1644,7 @@ async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissio
 	if (ctx.sessionController?.resolveAgent) try {
 		const resolved = await ctx.sessionController.resolveAgent(sessionId);
 		if (resolved?.agent) {
-			applyPreset(resolved.agent);
+			applyPreset(resolved.agent, "existing");
 			return {
 				agent: resolved.agent,
 				sessionId,
@@ -1621,7 +1657,7 @@ async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissio
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const live = ctx.agents.get(sessionId);
 		if (live) {
-			applyPreset(live);
+			applyPreset(live, "existing");
 			return {
 				agent: live,
 				sessionId,
@@ -1634,7 +1670,7 @@ async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissio
 				meta,
 				agentOptions
 			});
-			applyPreset(handle.agent);
+			applyPreset(handle.agent, "fresh");
 			return {
 				agent: handle.agent,
 				sessionId,
@@ -1651,7 +1687,7 @@ async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissio
 					resumeSessionId: sessionId,
 					agentOptions
 				});
-				applyPreset(handle.agent);
+				applyPreset(handle.agent, "existing");
 				return {
 					agent: handle.agent,
 					sessionId,
@@ -1665,7 +1701,7 @@ async function createOrResumeAgent(ctx, sessionId, meta, agentOptions, permissio
 					meta,
 					agentOptions
 				});
-				applyPreset(handle.agent);
+				applyPreset(handle.agent, "fresh");
 				return {
 					agent: handle.agent,
 					sessionId: fallbackSessionId,
@@ -1975,6 +2011,29 @@ function apply(ctx, config = {}) {
 			ctx.logger?.warn?.("[connect-lark] settings data refresh failed: " + e.message);
 		}
 	};
+	/** 读取 chat 当前已运行会话的真实权限档（permissionPresets.current），没有活跃会话时读新建会话的宿主默认 */
+	const liveSessionPermission = (chatId) => {
+		try {
+			if (plain.agentOwnership === "attach-gui") return "";
+			const st = chatState(chatId);
+			const wsPath = st.cwd || plain.defaultPath || process.cwd();
+			const sid = st.sessionId || deterministicSessionId(chatId, wsPath);
+			const live = ctx.agents?.get?.(sid);
+			if (live && ctx.permissionPresets && typeof ctx.permissionPresets.current === "function") return String(ctx.permissionPresets.current(live.session) || "");
+		} catch {}
+		return "";
+	};
+	/** 实际生效权限预估（供二次确认、UI 展示实际有效值使用） */
+	const effectivePermissionOf = (chatId, configuredOverride) => {
+		const action = resolvePermissionAction(configuredOverride !== void 0 ? configuredOverride : plain.permissionPreset);
+		if (action.kind === "set") return action.preset;
+		return liveSessionPermission(chatId) || settingsData?.defaultPermission || "";
+	};
+	const permissionLabelOf = (presetId) => {
+		if (!presetId) return "跟随 DSH";
+		if (presetId === "follow-dsh") return "跟随 DSH";
+		return (settingsData?.permissions ?? []).find((p) => p.value === presetId)?.name ?? presetId;
+	};
 	const settingsCardArgs = (chatId, overrides) => {
 		const st = chatState(chatId);
 		const wsPath = st.cwd || plain.defaultPath || process.cwd();
@@ -2007,7 +2066,10 @@ function apply(ctx, config = {}) {
 				provider: hasModel ? provider : void 0,
 				model: hasModel ? model : void 0,
 				reasoningEffort: effort || void 0,
-				permission: plain.permissionPreset || void 0
+				permission: (() => {
+					const eff = effectivePermissionOf(chatId);
+					return plain.permissionPreset === "follow-dsh" ? "follow-dsh" : eff || "workspace-write";
+				})()
 			},
 			hasPendingPermission: pendingConfirms.has(chatId),
 			defaultWorkspaceTitle: defaultTitle,
@@ -2038,8 +2100,9 @@ function apply(ctx, config = {}) {
 			return (((settingsData?.catalog?.groups ?? []).find((g) => g.id === partial.provider)?.models?.find((mm) => mm.id === partial.model))?.reasoning?.efforts?.find((x) => x.id === partial.reasoningEffort))?.name ?? partial.reasoningEffort;
 		}
 		if (field === "permission") {
-			if (!partial.permissionPreset) return "跟随 DSH 默认";
-			return (settingsData?.permissions.find((x) => x.value === partial.permissionPreset))?.name ?? partial.permissionPreset;
+			const eff = partial.permissionPreset === "follow-dsh" ? effectivePermissionOf("", "follow-dsh") : resolvePermissionAction(partial.permissionPreset).kind === "set" ? resolvePermissionAction(partial.permissionPreset).preset : "";
+			const baseLabel = permissionLabelOf(eff);
+			return partial.permissionPreset === "follow-dsh" ? "跟随 DSH（当前：" + baseLabel + "）" : baseLabel;
 		}
 		return "已设置";
 	};
@@ -2077,8 +2140,9 @@ function apply(ctx, config = {}) {
 			return { partial: { reasoningEffort: option } };
 		}
 		if (name === "permission") {
-			const value = option === "__default__" ? settingsData?.defaultPermission ?? "" : option;
-			if (isHighPermission(value)) {
+			const value = option === "__default__" ? "follow-dsh" : option;
+			const effectiveForCheck = effectivePermissionOf(chatId, value);
+			if (isHighPermission(value) || value === "follow-dsh" && isHighPermission(effectiveForCheck)) {
 				const now = Date.now();
 				for (const [cid, p] of pendingConfirms) if (p.expiresAt <= now) pendingConfirms.delete(cid);
 				pendingConfirms.set(chatId, {
@@ -2170,25 +2234,22 @@ function apply(ctx, config = {}) {
 					ctx.logger?.info?.("[connect-lark] target session is blank; skip projection (config will apply at creation) id=" + id);
 					return;
 				}
-				if (Object.values(partial).every((v) => v === "" || v === void 0)) {
+				const permTarget = controlName === "permission" ? partial.permissionPreset ?? "" : plain.permissionPreset;
+				if (controlName !== "permission" && Object.values(partial).every((v) => v === "" || v === void 0)) {
 					ctx.logger?.info?.("[connect-lark] dimension set to follow DSH default; skip session projection");
 					return;
 				}
 				await ensureFirstClass(ctx, id, cwd);
-				const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, plain.permissionPreset);
+				const { agent } = await createOrResumeAgent(ctx, id, { cwd }, {}, permTarget, "owned-per-chat");
 				if (controlName === "model" || controlName === "effort") {
 					const sel = resolveAgentModelOptions(plain, await fetchModelCatalog(ctx));
 					agent.model?.select?.(sel);
-				}
-				if (controlName === "permission") {
-					const p = plain.permissionPreset || (settingsData?.defaultPermission ?? "");
-					if (p) ctx.permissionPresets?.set?.(agent.session, p);
 				}
 			} catch (e) {
 				ctx.logger?.warn?.("[connect-lark] config saved but session projection failed: " + e.message);
 				if (dedupKey) dedupTable.delete(dedupKey);
 				if (dedupKey) dedupTable.delete(dedupKey);
-				Promise.resolve(chan.send(chatId, { markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 当前会话未能立即切换：" + e.message + "\n新对话（或关闭持久终端后）会按新配置生效" })).catch(() => {});
+				Promise.resolve(chan.send(chatId, { markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 配置已保存但当前会话未切换" + (controlName === "permission" ? "权限" : "") + "：" + e.message + "\n新对话（或宿主开放该权限档后）会按新配置生效" })).catch(() => {});
 			}
 		} catch (e) {
 			ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + e.message);
@@ -2208,7 +2269,13 @@ function apply(ctx, config = {}) {
 			d.model = (group?.name ? group.name + " · " : "") + (m?.name ?? plain.model);
 		}
 		if (plain.reasoningEffort) d.effort = (((settingsData?.catalog?.groups ?? []).find((g) => g.id === plain.provider)?.models?.find((mm) => mm.id === plain.model))?.reasoning?.efforts?.find((x) => x.id === plain.reasoningEffort))?.name ?? plain.reasoningEffort;
-		if (plain.permissionPreset) d.permission = (settingsData?.permissions.find((x) => x.value === plain.permissionPreset))?.name ?? plain.permissionPreset;
+		{
+			const effPerm = effectivePermissionOf(chatId ?? "");
+			if (effPerm) {
+				const label = permissionLabelOf(effPerm);
+				d.permission = plain.permissionPreset === "follow-dsh" ? "跟随 DSH（" + label + "）" : label;
+			}
+		}
 		return d;
 	};
 	/** 思考强度选项——同步计算，零网络（catalog 的档位由宿主用 resolveModelInfo 精确路由解析
@@ -2924,4 +2991,4 @@ const CONTRACT_NOTES = {
 	whitelistFailClosed: "accessMode=app (default) defers to the Feishu app scope; accessMode=list allows only the grants plus the tenant manager",
 	streaming: "channel.stream(to, { markdown: async (c) => { c.append(delta) } }) — SDK-owned CardKit"
 };
-export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };
+export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, applyOwnedPermissionToAgent, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, resolvePermissionAction, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };
