@@ -1064,12 +1064,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       //    历史可在「对话」下拉接回）。立即在新工作区创建全新会话并绑定——不清绑定等
       //    下一条消息（那会落回确定性会话 = 接回旧历史，与「默认新开」语义冲突）。
       await writePluginConfig(partial);
-      if (controlName === "workspace") { console.log("[probe-branch] enter");
+      if (controlName === "workspace") {
         const fromCwd = currentCwd(chatId);
         const fromWsTitle = (settingsData?.workspaces ?? []).find((w) => w.path === fromCwd)?.title
           ?? fromCwd.split("/").filter(Boolean).pop() ?? fromCwd;
         plainWorkspaceTitle = fromWsTitle;
-        console.log("[probe-branch] before clear"); clearSessionBinding(chatId); console.log("[probe-branch] after clear");
+        clearSessionBinding(chatId);
         const newCwd = partial.defaultPath || fromCwd;
         try {
           const created: any = await ctx.sessionController.create({ cwd: newCwd });
@@ -1089,11 +1089,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
               .slice(0, 12)
               .map((s) => ({ sessionId: s.sessionId, title: s.title, updatedAt: s.updatedAt }));
             try {
-              console.log("[probe-branch] before send");
               const sent = await withTimeout(chan.send(chatId, { card: buildWorkspaceSwitchCard(plainWorkspaceTitle, toWsTitle, wsSessions) }), 8_000);
               // withTimeout 超时返回 {ok:false} 而不抛——显式转 throw，让降级文案可达（审查 P2-1）
               if (!sent?.ok) throw new Error("workspace switch card send timeout");
-            } catch (sendError) { console.log("[probe-branch] send catch:", (sendError as Error).message);
+            } catch (sendError) {
               ctx.logger?.warn?.("[connect-lark] workspace switch card send failed: " + (sendError as Error).message);
               await sendBounded(chan, chatId, "🔄 **已切换工作区** · " + nowStamp() + "\n从 **" + (plainWorkspaceTitle || "未知") + "** 切换至 **" + toWsTitle + "** · 已开启新对话（不继承历史）\n可在「会话设置 → 对话」下拉接回之前工作区的历史会话");
             }
@@ -1138,9 +1137,6 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         }
       } catch (e) {
         ctx.logger?.warn?.("[connect-lark] config saved but session projection failed: " + (e as Error).message);
-        // 投影失败也释放 dedup 键：配置已保存但当前会话未生效，重试是用户最可能
-        // 的动作，不能被 60s dedup 静默吞掉（审查 P2-3）
-        if (dedupKey) dedupTable.delete(dedupKey);
         // 投影失败也释放 dedup 键：配置已保存但当前会话未生效，重试是用户最可能
         // 的动作，不能被 60s dedup 静默吞掉（审查 P2-3）
         if (dedupKey) dedupTable.delete(dedupKey);
@@ -1275,8 +1271,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       // 3) 授权用户目录（本机只读 HTTP 面）：配置页用同一个搜索框找人、找群。
       //    允许的来源 = 这个 DSH 实例自己的广告地址（隧道域名等）+ 回环地址。
       //    之前写死一份清单，Cloudflare 域名一换就 403，选择器直接废了。
+      //    Issue #95：绝不信任 "null"（沙箱页/本地文件/隐身窗口伪造的 Origin）——
+      //    白名单只收真实页面来源，Origin: null 一律 403。
       try {
-        const allowed = new Set<string>(["null"]);
+        const allowed = new Set<string>();
         for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) {
           if (candidate) allowed.add(candidate);
         }
@@ -1346,7 +1344,14 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           };
           // 快路径：同一会话 id 且 agent 还活着 → 直接复用。
           // 模型/强度/权限是【会话投影】（applyDimension 已写），不再因配置指纹变化而重建会话。
-          if (existing?.agent && existing.sessionId === expectedSessionId) {
+          // 存活校验（Issue #96 复审）：注册表里该会话必须还是这个 agent——
+          // 已被外部销毁（get 落空）或替换时不得复用死 agent，落入下方重建流程。
+          // ctx.agents.get 不存在（旧宿主/mock）时跳过校验。
+          const registryAlive = existing?.agent && typeof ctx.agents?.get === "function"
+            ? ctx.agents.get(expectedSessionId) === existing.agent
+            : true;
+          if (existing?.agent && existing.sessionId === expectedSessionId &&
+              registryAlive) {
             // 安全修复（Issue #34 复审 P1-1）：Web 热改权限不会重建 slot，快路径也必须按当前配置核对权限。
             // follow-dsh 不覆盖；目标预设未注册或宿主拒绝切换时 fail loud 冒泡——绝不在「界面以为已安全收窄」下带 danger 运行。
             applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
@@ -1354,9 +1359,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             await present(existing.sessionId);
             return { agent: existing.agent, sessionId: existing.sessionId, handle: existing.handle };
           }
-          // 会话 id 变化（切工作区/新对话）或 agent 已不在：释放旧 handle，新建/恢复（不 force-push 配置）。
+          // 会话 id 变化（切工作区/新对话）、注册表已换 agent，或 agent 已不在：
+          // 释放旧 handle，新建/恢复（不 force-push 配置）。
           if (existing?.handle) {
-            try { await Promise.resolve(existing.handle.dispose()); } catch { /* already gone */ }
+            // Issue #96：同会话可能被其它 chat 绑定复用（「对话」下拉共享 sessionId）——
+            // 不能直接 dispose 共享 live agent，交给 RunManager 统一移交或释放。
+            try { await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId); } catch { /* already gone */ }
             existing.handle = null;
             existing.agent = null;
             existing.sessionId = "";
@@ -1964,8 +1972,8 @@ export { cwdTag } from "./overrides.js";
 export { loadStates, saveStates, defaultStatePath, type ChatState, type ChatStateMap } from "./session-map.js";
 export { admitImage, buildImageContent, IMAGE_UNSUPPORTED_REPLY, downloadImageBounded, downloadInboundImage, MAX_IMAGE_BYTES, FEISHU_CDN_HOSTS } from "./images.js";
 export { RunManager } from "./run.js";
-export { fetchDirectoryUsers, listDirectoryUsers } from "./users.js";
-export type { DirectoryUser, DirectoryResult } from "./users.js";
+export { fetchDirectoryUsers, listDirectoryUsers, formatDirectoryReason, describeUnresolvedUsers, DIRECTORY_HELP_URL_PREFIXES } from "./users.js";
+export type { DirectoryUser, DirectoryResult, Directory, DirectoryHelpLink, DirectoryErrorDetail, DirectoryDiagnostic } from "./users.js";
 export { startDirectoryService, DIRECTORY_PORT } from "./directory-service.js";
 export type { DirectoryService } from "./directory-service.js";
 export type { RunSlot, RunState, RunManagerOptions } from "./run.js";

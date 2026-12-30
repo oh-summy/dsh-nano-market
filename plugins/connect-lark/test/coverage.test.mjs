@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { passesWhitelist, downloadInboundImage, MAX_IMAGE_BYTES, RunManager, resolveAgentModelOptions, createOrResumeAgent, fetchDirectoryUsers, listDirectoryUsers, startDirectoryService } from "../lib/index.mjs";
+import { passesWhitelist, downloadInboundImage, MAX_IMAGE_BYTES, RunManager, resolveAgentModelOptions, createOrResumeAgent, fetchDirectoryUsers, listDirectoryUsers, startDirectoryService, formatDirectoryReason, describeUnresolvedUsers } from "../lib/index.mjs";
 
 
 // ---- passesWhitelist ----
@@ -340,4 +340,187 @@ test("fetchDirectoryUsers follows page_token so pages do not repeat", async () =
   assert.deepEqual(seen, ["", "p2"], "the second round must carry the page token");
   assert.equal(result.users.length, 2);
   assert.equal(result.manager.openId, "ou_b");
+});
+
+
+// ---- Issue #95：目录服务不信任 Origin: null ----
+
+test("directory service never trusts Origin: null (Issue #95)", async () => {
+  const service = await startDirectoryService({
+    directory: async () => ({ ok: true, users: [], chats: [] }),
+    allowedOrigins: new Set(["http://127.0.0.1:3080"]),
+    port: 0,
+  });
+  try {
+    // 沙箱页 / 本地文件页 / 隐身窗口会伪造 Origin: null——必须 403 且不带 CORS 放行头
+    const nullOrigin = await fetch("http://127.0.0.1:" + service.port + "/lark-api/directory", {
+      headers: { Origin: "null" },
+    });
+    assert.equal(nullOrigin.status, 403);
+    assert.equal(nullOrigin.headers.get("access-control-allow-origin"), null);
+
+    // 预检同样拒绝：OPTIONS 分支之前已经按 Origin 拦截
+    const nullPreflight = await fetch("http://127.0.0.1:" + service.port + "/lark-api/directory", {
+      method: "OPTIONS",
+      headers: { Origin: "null" },
+    });
+    assert.equal(nullPreflight.status, 403);
+    assert.equal(nullPreflight.headers.get("access-control-allow-origin"), null);
+
+    // 真实页面来源不受影响
+    const allowed = await fetch("http://127.0.0.1:" + service.port + "/lark-api/directory", {
+      headers: { Origin: "http://127.0.0.1:3080" },
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "http://127.0.0.1:3080");
+  } finally {
+    await service.close();
+  }
+});
+
+
+// ---- Issue #42：通讯录错误诊断保真 + unresolved 处理 ----
+
+test("listDirectoryUsers: 40004 + no dept authority maps to the data-scope guidance (Issue #42)", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({
+    code: 40004,
+    msg: "no dept authority error",
+    error: { log_id: "log-1", helps: [{ description: "配置通讯录数据权限", url: "https://open.feishu.cn/document/configure-app-data-permissions" }] },
+  }) });
+  const result = await listDirectoryUsers("token", fetchImpl);
+  assert.equal(result.ok, false);
+  assert.ok(result.reason.includes("通讯录数据权限范围（可见部门/人员范围）不足"), "data-scope guidance rendered verbatim");
+  assert.ok(result.reason.includes("发布版本/通过审核生效"), "release/review reminder included");
+  assert.match(result.reason, /40004/, "original code must stay visible");
+  assert.match(result.reason, /no dept authority/, "original msg must stay visible");
+  assert.equal(result.code, 40004);
+  assert.equal(result.detail.logId, "log-1");
+  assert.equal(result.detail.msg, "no dept authority error");
+  assert.equal(result.detail.helps[0].url, "https://open.feishu.cn/document/configure-app-data-permissions");
+});
+
+test("listDirectoryUsers: 40004 without the no-dept-authority detail keeps the raw message (Issue #42)", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ code: 40004, msg: "some other 40004" }) });
+  const result = await listDirectoryUsers("token", fetchImpl);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "some other 40004", "no detail match — never force the guidance");
+  assert.equal(result.code, 40004);
+});
+
+test("listDirectoryUsers: lists permission violations and whitelists official helps (Issue #42)", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({
+    code: 99991679,
+    msg: "permission denied",
+    error: {
+      permission_violations: ["contact:department.organize:readonly", { scope: "contact:user.base:readonly", action: "read" }],
+      helps: [
+        { description: "如何申请权限", url: "https://open.feishu.cn/document/faq" },
+        { link: "https://open.larksuite.com/document/help" },
+        "https://open.feishu.cn/document/trouble-shooting",
+        { url: "javascript:alert(1)" },
+        { url: "https://evil.example.com/doc" },
+      ],
+    },
+  }) });
+  const result = await listDirectoryUsers("token", fetchImpl);
+  assert.equal(result.ok, false);
+  // 列出具体缺失 scope，且不武断写成「必须只开某一个 scope」
+  assert.match(result.reason, /contact:department.organize:readonly/);
+  assert.match(result.reason, /contact:user.base:readonly:read/);
+  assert.match(result.reason, /多种通讯录只读权限组合/);
+  assert.equal(result.detail.permissionViolations.length, 2);
+  // helps 兼容三种形态；非官方域名/协议一律不保留
+  assert.deepEqual(result.detail.helps.map((help) => help.url), [
+    "https://open.feishu.cn/document/faq",
+    "https://open.larksuite.com/document/help",
+    "https://open.feishu.cn/document/trouble-shooting",
+  ]);
+  assert.equal(result.detail.helps[0].description, "如何申请权限");
+});
+
+test("fetchDirectoryUsers: preserves diagnostics from a thrown SDK error envelope (Issue #42)", async () => {
+  const client = {
+    contact: { v3: { user: { findByDepartment: async () => {
+      const error = new Error("Request failed with status code 403");
+      error.response = { data: { code: 99991672, msg: "permission denied", error: { log_id: "log-2" } } };
+      throw error;
+    } } } },
+  };
+  const result = await fetchDirectoryUsers(client);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /99991672/);
+  assert.match(result.reason, /permission denied/);
+  assert.equal(result.code, 99991672);
+  assert.equal(result.detail.logId, "log-2");
+});
+
+test("formatDirectoryReason: unknown structures keep their original text (Issue #42)", () => {
+  assert.equal(formatDirectoryReason("weird failure").reason, "weird failure");
+  assert.equal(formatDirectoryReason(new Error("network down")).reason, "network down");
+  const bareCode = formatDirectoryReason({ code: 42 });
+  assert.equal(bareCode.reason, "directory request failed");
+  assert.equal(bareCode.code, 42);
+  const httpOnly = formatDirectoryReason(undefined, "HTTP 502");
+  assert.equal(httpOnly.reason, "HTTP 502");
+});
+
+test("listDirectoryUsers: entries missing open_id become unresolved instead of unavailable (Issue #42)", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({
+    code: 0,
+    data: { items: [{ name: "张三", email: "z@example.cn" }, { name: "李四" }] },
+  }) });
+  const result = await listDirectoryUsers("token", fetchImpl);
+  // 查询本身成功了：绝不能伪装成「无权限/网络失败」式 unavailable
+  assert.equal(result.ok, true);
+  assert.equal(result.users.length, 0);
+  assert.equal(result.unresolvedCount, 2);
+  assert.match(result.reason, /缺少 open_id/);
+  assert.match(result.reason, /手填 open_id/);
+});
+
+test("listDirectoryUsers: partial unresolved counts ride along with resolved users (Issue #42)", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({
+    code: 0,
+    data: { items: [{ name: "A", open_id: "ou_a" }, { name: "B" }, { name: "C" }] },
+  }) });
+  const result = await listDirectoryUsers("token", fetchImpl);
+  assert.equal(result.ok, true);
+  assert.equal(result.users.length, 1);
+  assert.equal(result.users[0].openId, "ou_a");
+  assert.equal(result.unresolvedCount, 2);
+  // 部分成功时 reason 保持空（不制造「失败」假象），说明文案由 helper 供 UI 使用
+  assert.equal(result.reason, undefined);
+  assert.match(describeUnresolvedUsers(2), /缺少 open_id/);
+});
+
+test("fetchDirectoryUsers: unresolved entries do not break manager extraction (Issue #42)", async () => {
+  const client = {
+    contact: { v3: { user: { findByDepartment: async () => ({
+      code: 0,
+      data: { items: [
+        { name: "Owner", is_tenant_manager: true },
+        { name: "A", open_id: "ou_a", is_tenant_manager: false },
+      ] },
+    }) } } },
+  };
+  const result = await fetchDirectoryUsers(client);
+  assert.equal(result.ok, true);
+  assert.equal(result.users.length, 1);
+  // 管理员记录缺 open_id → manager 保持为空，绝不拿残缺记录充当管理员，也不抛错
+  assert.equal(result.manager, undefined);
+  assert.equal(result.unresolvedCount, 1);
+});
+
+test("fetchDirectoryUsers: all entries missing open_id stay ok with an honest reason (Issue #42)", async () => {
+  const client = {
+    contact: { v3: { user: { findByDepartment: async () => ({
+      code: 0,
+      data: { items: [{ name: "张三", email: "z@example.cn" }, { name: "李四" }] },
+    }) } } },
+  };
+  const result = await fetchDirectoryUsers(client);
+  assert.equal(result.ok, true);
+  assert.equal(result.users.length, 0);
+  assert.equal(result.unresolvedCount, 2);
+  assert.match(result.reason, /缺少 open_id/);
 });
