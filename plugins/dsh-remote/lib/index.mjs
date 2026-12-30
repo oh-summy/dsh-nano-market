@@ -3,7 +3,7 @@ import net from "node:net";
 import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -460,6 +460,7 @@ let currentUrl = "";
 let lastAnnouncedUrl = "";
 let sessionSecret = "";
 let toggleBusy = false;
+let stopInProgress = false;
 let lifecycleChain = Promise.resolve();
 function withLifecycleLock(fn) {
 	const next = lifecycleChain.then(fn, fn);
@@ -821,14 +822,23 @@ function procfsProcessTable() {
 	return lines.join("\n");
 }
 /** 强归属证据：子进程 stdout/stderr 的 fd 指向本插件的 cloudflared.log（本插件 spawn 时就是这样重定向的）。 */
+function realpathOrSelf(p) {
+	try {
+		return realpathSync(p);
+	} catch {
+		return p;
+	}
+}
 function hasOwnedLogFd(pid, logName = "cloudflared.log") {
-	const want = join(RUN_DIR, logName);
-	let checkedAny = false;
+	const wantRaw = join(RUN_DIR, logName);
+	const want = realpathOrSelf(wantRaw);
+	let readableFds = 0;
 	for (const fd of ["1", "2"]) try {
-		checkedAny = true;
-		if (readlinkSync(`/proc/${pid}/fd/${fd}`) === want) return true;
+		const target = readlinkSync(`/proc/${pid}/fd/${fd}`);
+		readableFds++;
+		if (target === wantRaw || realpathOrSelf(target) === want) return true;
 	} catch {}
-	if (checkedAny) return false;
+	if (readableFds > 0) return false;
 	try {
 		const r = spawnSync("lsof", [
 			"-p",
@@ -836,7 +846,12 @@ function hasOwnedLogFd(pid, logName = "cloudflared.log") {
 			"-Fn"
 		], { encoding: "utf8" });
 		if (r.error || r.status !== 0) return false;
-		return String(r.stdout || "").split("\n").some((line) => line.trim() === "n" + want);
+		for (const line of String(r.stdout || "").split("\n")) {
+			if (!line.startsWith("n")) continue;
+			const p = line.slice(1).trim();
+			if (p === wantRaw || p === want || realpathOrSelf(p) === want) return true;
+		}
+		return false;
 	} catch {
 		return false;
 	}
@@ -894,7 +909,7 @@ function computeRuntimePhase(input) {
 }
 function computePhaseSnapshot() {
 	return computeRuntimePhase({
-		stopping: stopping || toggleBusy && !gen.tunnel,
+		stopping: stopInProgress,
 		enabled: cfg.enabled === true,
 		caddyAlive: Boolean(gen.caddy?.pid && pidAlive(gen.caddy.pid)),
 		tunnelAlive: Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid)),
@@ -902,10 +917,14 @@ function computePhaseSnapshot() {
 		failReason: lastFailReason
 	});
 }
-/** 无 body 翻转 toggle 的目标态按实际运行态取反（而不是持久化 cfg.enabled）：enabled=true 但隧道死时按启动处理（Issue #33）。 */
+/**
+* 解析 toggle 目标态（Issue #33）：
+* - 带 body `{enabled}` 时永远按请求值执行（幂等启动 {enabled:true} 在隧道已死、even persistedEnabled=true 时也会走 startTunnel 真正拉起，不会「点启动变成停」）；
+* - 无 body 的旧调用方（如旧版 harness/脚本）按标准开关翻转 `!persistedEnabled` 语义处理，保留「手动 toggle 停掉重拉」语义。
+*/
 function resolveToggleTarget(requestedEnabled, actuallyRunning, persistedEnabled) {
 	if (requestedEnabled !== null) return requestedEnabled;
-	return !actuallyRunning;
+	return !persistedEnabled;
 }
 function maskIp(ip) {
 	const parts = ip.split(".");
@@ -1720,25 +1739,24 @@ function startLoginServer(ctx) {
 							urlTimer = null;
 						}
 						const wasAlive = Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid));
-						if (wasAlive) {
-							stopping = true;
-							killChild(gen.tunnel);
-							gen.tunnel = null;
-						}
-						currentUrl = "";
+						stopping = true;
 						try {
-							rmSync(join(RUN_DIR, "url"), { force: true });
-						} catch {}
-						if (cfg.enabled === true) {
-							stopping = true;
+							if (wasAlive) {
+								killChild(gen.tunnel);
+								gen.tunnel = null;
+							}
+							currentUrl = "";
 							try {
+								rmSync(join(RUN_DIR, "url"), { force: true });
+							} catch {}
+							if (cfg.enabled === true) {
 								if (newMode === "named") spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
 								else spawnCloudflared(ctx, gen);
-							} catch (spawnErr) {
-								pushEvent("down", "按新隧道模式启动失败：" + spawnErr.message);
-							} finally {
-								stopping = false;
 							}
+						} catch (spawnErr) {
+							pushEvent("down", "按新隧道模式切换异常：" + spawnErr.message);
+						} finally {
+							stopping = false;
 						}
 						pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：${wasAlive || cfg.enabled === true ? "已按新模式处理" : "隧道保持关断，旧退避重拉已清除"}`);
 					}
@@ -2857,6 +2875,7 @@ function armStabilityTimer(ctx, g) {
 async function startTunnel(ctx) {
 	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return;
 	stopping = false;
+	stopInProgress = false;
 	const missing = ["cloudflared", "caddy"].filter((n) => binaryMissing(n, cfg));
 	if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
 	await reapOrphans(ctx);
@@ -2869,15 +2888,16 @@ async function startTunnel(ctx) {
 		port: GATE_PORT,
 		timeoutMs: 8e3
 	})) {
-		try {
-			stopTunnel(ctx);
-		} catch {}
-		throw new Error("密码门（caddy）在超时内未能监听 4080——已取消隧道拉起，请查看 caddy 日志");
+		killChild(gen.caddy);
+		gen.caddy = null;
+		stopping = false;
+		throw new Error(`密码门（caddy）在超时内未能监听 ${GATE_PORT}——已取消隧道拉起，请查看 caddy 日志`);
 	}
 	if ((cfg.tunnelMode || "quick") === "named") await spawnNamedCloudflared(ctx, gen, { throwOnError: true });
 	else spawnCloudflared(ctx, gen);
 }
 function stopTunnel(ctx) {
+	stopInProgress = true;
 	killCfLogin();
 	clearTunnelRespawnTimer();
 	if (urlTimer) {
@@ -2886,6 +2906,7 @@ function stopTunnel(ctx) {
 	}
 	if (!gen.tunnel && !gen.caddy) {
 		currentUrl = "";
+		stopInProgress = false;
 		return;
 	}
 	stopping = true;
@@ -2922,6 +2943,7 @@ function stopTunnel(ctx) {
 	]) try {
 		rmSync(join(RUN_DIR, f));
 	} catch {}
+	stopInProgress = false;
 	pushEvent("down", "远程访问已停止（链接已失效）");
 	say(ctx, "info", "[dsh-remote] tunnel + gate stopped by owner");
 }
@@ -3093,9 +3115,12 @@ function apply(ctx, config = {}) {
 					checkBusy: portBusy,
 					isAlive: () => !myGen.dead && !!myGen.caddy?.pid && pidAlive(myGen.caddy.pid) && myGen.caddy.exitCode === null,
 					port: GATE_PORT,
-					timeoutMs: 8e3
+					timeoutMs: 6e3
 				}) || !isAlive()) {
-					pushEvent("down", "开机拉起：密码门（caddy）未在超时内就绪，未拉起 cloudflared");
+					if (!isAlive()) return;
+					killChild(myGen.caddy);
+					myGen.caddy = null;
+					pushEvent("down", "开机拉起：密码门（caddy）未在超时内监听就绪，未拉起 cloudflared");
 					return;
 				}
 				if ((cfg.tunnelMode || "quick") === "named") await spawnNamedCloudflared(ctx, myGen, {

@@ -140,7 +140,7 @@ test("the four bundle-read states never fake an OFF switch or an uninstalled plu
   assert.doesNotMatch(source, /readFailed/);
   // 列表与详情的更新门控：本轮市场索引 + 本机清单都 ready 才放行。
   assert.match(source, /disabled: working \|\| !marketFresh \|\| !ready/);
-  assert.match(source, /disabled: working \|\| busy !== "" \|\| !marketFresh \|\| !ready/);
+  assert.match(source, /disabled: working \|\| busy !== "" \|\| bundlesPending \|\| !marketFresh \|\| !ready/);
   assert.match(source, /disabled: working \|\| busy !== "" \|\| !ready/);
   // 横幅带重试入口，且重试有进行中文案
   assert.match(source, /nmk-retry/);

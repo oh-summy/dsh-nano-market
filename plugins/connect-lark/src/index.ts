@@ -1315,6 +1315,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         }
       };
       runManager = new RunManager({
+        peekSessionId: (chatId) => plain.agentOwnership === "attach-gui"
+          ? (plain.attachSessionId || "")
+          : (chatState(chatId).sessionId || deterministicSessionId(chatId, currentCwd(chatId))),
         resolveAgent: async (chatId, title) => {
           const existing = runManager?.getSlot(chatId);
           if (plain.agentOwnership === "attach-gui") {
@@ -1364,8 +1367,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           if (existing?.handle) {
             // Issue #96：同会话可能被其它 chat 绑定复用（「对话」下拉共享 sessionId）——
             // 不能直接 dispose 共享 live agent，交给 RunManager 统一移交或释放。
-            try { await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId); } catch { /* already gone */ }
-            existing.handle = null;
+            let releaseResult: "transferred" | "disposed" | "kept" = "disposed";
+            try { releaseResult = (await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId)) ?? "disposed"; } catch { /* already gone */ }
+            if (releaseResult !== "kept") existing.handle = null; // 若同一 handle 仍被其它 slot 持有，仅丢失引用不影响（由持有 slot 负责）
             existing.agent = null;
             existing.sessionId = "";
           }

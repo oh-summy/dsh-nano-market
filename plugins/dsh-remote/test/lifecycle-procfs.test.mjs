@@ -67,11 +67,12 @@ test("verifyCandidateIdentity：PID 复用 startToken 不符不杀；通用 clou
   assert.equal(verifyCandidateIdentity({ ...cfBase, hasOwnedLogFd: true }), true);
 });
 
-test("resolveToggleTarget：body 指定优先；bodyless 按实际运行态翻转，修复 enabled=true 但隧道死时误翻转成关闭", () => {
+test("resolveToggleTarget：body 指定优先（幂等）；bodyless 保持标准翻转兼容旧调用方手动停止", () => {
   assert.equal(resolveToggleTarget(true, false, false), true);
   assert.equal(resolveToggleTarget(false, true, true), false);
-  assert.equal(resolveToggleTarget(null, false, true), true, "持久化 enabled=true 但实际没在跑：bodyless 启动应该是启动而非关闭");
-  assert.equal(resolveToggleTarget(null, true, false), false);
+  assert.equal(resolveToggleTarget(true, false, true), true, "{enabled:true} 幂等启动：持久化 enabled=true 但进程死了也返回 true 真正拉起");
+  assert.equal(resolveToggleTarget(null, false, true), false, "无 body 按持久化开关翻转：true→false 实现手动停止");
+  assert.equal(resolveToggleTarget(null, true, false), true, "无 body 翻转：false→true");
 });
 
 test("computeRuntimePhase：启动中不冒充 running，named 预检失败为 error，停止为 stopped", () => {

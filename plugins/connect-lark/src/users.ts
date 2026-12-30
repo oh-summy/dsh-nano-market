@@ -480,5 +480,6 @@ export async function fetchDirectory(client: DirectoryClient): Promise<Directory
     chats,
     ...(users.manager ? { manager: users.manager } : {}),
     ...(users.unresolvedCount !== undefined ? { unresolvedCount: users.unresolvedCount } : {}),
+    ...(users.reason ? { reason: users.reason } : {}),
   };
 }

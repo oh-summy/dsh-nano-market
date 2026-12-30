@@ -89,6 +89,8 @@ const zh = {
   loadingUsers: "正在读取通讯录…",
   noUsers: "没有匹配的人或群",
   directoryUnavailable: "读不到飞书通讯录——可能是应用没有通讯录权限，或本机 9092 端口的目录服务没启动。",
+  directoryCodeLabel: "错误码：",
+  directoryLogIdLabel: "log_id（提工单凭据）：",
   directoryDetailLabel: "错误详情：",
   directoryHelpsLabel: "官方帮助：",
   directoryUnresolvedNote: "找到 {n} 条成员记录但缺少 open_id（可能缺用户 ID 字段权限、数据范围不含或已离职）——可在后台核对通讯录字段权限，或手填 open_id。",
@@ -201,6 +203,8 @@ const en = {
   loadingUsers: "Reading the directory…",
   noUsers: "No matching people or groups",
   directoryUnavailable: "The Feishu directory cannot be read — the app may lack directory permission, or the directory service on local port 9092 is not running.",
+  directoryCodeLabel: "Error code: ",
+  directoryLogIdLabel: "log_id (for support ticket): ",
   directoryDetailLabel: "Error detail: ",
   directoryHelpsLabel: "Official docs: ",
   directoryUnresolvedNote: "Found {n} member record(s) without an open_id (missing user-ID field permission, out of the data scope, or resigned) — check directory field permissions in the admin console, or paste an open_id manually.",
@@ -303,6 +307,19 @@ function isOfficialHelpUrl(url) {
  */
 function directoryDiagnosticNodes(state, t) {
   const nodes = [];
+  // Issue #42 复审：顶层 code 与飞书 log_id 必须在界面真正展示出来（排障/提工单凭据，不再只丢在 state 里）
+  if (state && state.code !== undefined && state.code !== null) {
+    nodes.push(jsxs("div", { className: "cl-users-detail", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryCodeLabel") }),
+      jsx("span", { children: String(state.code) }),
+    ] }, "cl-code"));
+  }
+  if (state?.detail?.logId) {
+    nodes.push(jsxs("div", { className: "cl-users-detail", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryLogIdLabel") }),
+      jsx("span", { children: String(state.detail.logId) }),
+    ] }, "cl-logid"));
+  }
   if (state && state.reason) {
     nodes.push(jsxs("div", { className: "cl-users-detail", children: [
       jsx("span", { className: "cl-users-detail-label", children: t("directoryDetailLabel") }),
@@ -1059,7 +1076,7 @@ function GuideDialog({ onClose, t }) {
 /** 统一搜索：一个人、一个群、一个 id 都能搜到，命中即授权。 */
 function DirectoryPicker({ value, onEdit, t, disabled }) {
   // Issue #42：快照里保留结构化诊断（reason/detail）与 unresolvedCount，渲染层如实展示。
-  const [state, setState] = React.useState({ status: "idle", users: [], chats: [], manager: null, reason: "", detail: null, unresolvedCount: 0 });
+  const [state, setState] = React.useState({ status: "idle", users: [], chats: [], manager: null, reason: "", code: null, detail: null, unresolvedCount: 0 });
   const [query, setQuery] = React.useState("");
 
   const load = React.useCallback(async () => {
@@ -1075,6 +1092,7 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
           chats: body.chats || [],
           manager: body.manager || null,
           reason: (body && body.reason) || "",
+          code: body && body.code != null ? body.code : null,
           detail: (body && body.detail) || null,
           unresolvedCount: Number((body && body.unresolvedCount) || 0),
         });
@@ -1086,6 +1104,7 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
         chats: [],
         manager: null,
         reason: (body && body.reason) || "directory unavailable",
+        code: body && body.code != null ? body.code : null,
         detail: (body && body.detail) || null,
         unresolvedCount: 0,
       });

@@ -351,13 +351,13 @@ test("#37 stale：ready(enabled) 后失败显示上次已知已启用/可能过�
   assert.ok(update, "ready + marketFresh 有更新按钮");
   assert.equal(update.props.disabled, false, "ready + marketFresh 更新按钮可操作");
 
-  // 事件触发的后台刷新走同一更新函数：在途即 stale（不再显示实时 Switch）
+  // Issue #37 复审：已 ready 后正常刷新在途保持 ready（开关不闪没、不冒充过期），写操作在途暂禁；真正失败才进 stale
   const second = deferred();
   h.setListBundles(() => second.promise);
   h.emit("plugin-manager/changed");
   tree = await h.settle();
-  assert.equal(switches(tree).length, 0, "后台刷新在途也不再渲染实时 Switch");
-  assert.ok(textOf(tree).includes(zh.stateRefreshing), "在途显示「正在刷新…」");
+  assert.ok(switches(tree).length >= 1, "已确认 ready 后后台刷新在途保持实时 Switch，不闪回「状态可能过期」");
+  assert.equal(switchOf(tree, "@oh-summy/dsh-remote").props.disabled, true, "刷新在途开关暂时禁点防重入");
 
   second.reject(new Error("listBundles boom #2"));
   tree = await h.settle();

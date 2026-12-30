@@ -686,16 +686,16 @@ var RunManager = class {
 		}
 		slot.lastActiveAt = Date.now();
 		slot.state = "running";
+		slot.pendingSessionId = this.opts.peekSessionId?.(chatId) || "";
 		try {
-			const { agent, sessionId, handle } = await this.opts.resolveAgent(chatId, title);
+			const resolved = await this.opts.resolveAgent(chatId, title);
+			slot.pendingSessionId = "";
+			const { agent, sessionId, handle } = resolved;
 			if (this.disposed) {
-				if (handle) await handle.dispose();
+				if (handle && handle !== slot.handle) await handle.dispose().catch(() => {});
 				throw new Error("RunManager is disposed");
 			}
-			if ([...this.slots.values()].some((other) => other !== slot && other.sessionId === sessionId && (other.state === "running" || other.state === "cancelling"))) {
-				if (handle) await handle.dispose();
-				throw new Error("Session is already running in another chat");
-			}
+			if ([...this.slots.values()].some((other) => other !== slot && (other.sessionId || other.pendingSessionId) === sessionId && (other.state === "running" || other.state === "cancelling"))) throw new Error("Session is already running in another chat");
 			slot.agent = agent;
 			slot.handle = handle;
 			slot.sessionId = sessionId;
@@ -846,9 +846,11 @@ var RunManager = class {
 	async disposeSlot(chatId) {
 		const slot = this.slots.get(chatId);
 		if (!slot) return;
-		this.cleanup(chatId);
-		if (slot.handle) await this.releaseSharedHandle(slot.handle, slot.sessionId, chatId);
 		this.slots.delete(chatId);
+		this.cleanup(chatId);
+		const handle = slot.handle;
+		slot.handle = null;
+		if (handle) await this.releaseSharedHandle(handle, slot.sessionId || slot.pendingSessionId || "", chatId);
 	}
 	/**
 	* 释放一个 agent handle：先检查同会话是否还有其它 slot 在用（Issue #96）。
@@ -867,17 +869,21 @@ var RunManager = class {
 	* @returns true = 已移交；false = 已 dispose 或无需处理
 	*/
 	async releaseSharedHandle(handle, fromSessionId, excludeChatId) {
-		const sharers = [...this.slots.values()].filter((slot) => slot.chatId !== excludeChatId && slot.sessionId === fromSessionId);
+		const sharers = [...this.slots.values()].filter((slot) => slot.chatId !== excludeChatId && (slot.sessionId || slot.pendingSessionId) === fromSessionId);
 		if (sharers.length === 0) {
 			await Promise.resolve(handle.dispose()).catch(() => {});
-			return false;
+			return "disposed";
 		}
 		const target = sharers.find((slot) => !slot.handle);
 		if (target) {
 			target.handle = handle;
-			return true;
+			return "transferred";
 		}
-		return false;
+		if (sharers.every((slot) => slot.handle && slot.handle !== handle)) {
+			await Promise.resolve(handle.dispose()).catch(() => {});
+			return "disposed";
+		}
+		return "kept";
 	}
 	/** Wait for in-flight runs to settle before teardown.
 	* Used by config-save cleanup so a turn is not cancelled mid-reply.
@@ -1269,7 +1275,8 @@ async function fetchDirectory(client) {
 		users: users.users,
 		chats,
 		...users.manager ? { manager: users.manager } : {},
-		...users.unresolvedCount !== void 0 ? { unresolvedCount: users.unresolvedCount } : {}
+		...users.unresolvedCount !== void 0 ? { unresolvedCount: users.unresolvedCount } : {},
+		...users.reason ? { reason: users.reason } : {}
 	};
 }
 // src/directory-service.ts
@@ -2583,6 +2590,7 @@ function apply(ctx, config = {}) {
 				}
 			};
 			runManager = new RunManager({
+				peekSessionId: (chatId) => plain.agentOwnership === "attach-gui" ? plain.attachSessionId || "" : chatState(chatId).sessionId || deterministicSessionId(chatId, currentCwd(chatId)),
 				resolveAgent: async (chatId, title) => {
 					const existing = runManager?.getSlot(chatId);
 					if (plain.agentOwnership === "attach-gui") {
@@ -2622,10 +2630,11 @@ function apply(ctx, config = {}) {
 						};
 					}
 					if (existing?.handle) {
+						let releaseResult = "disposed";
 						try {
-							await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId);
+							releaseResult = await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId) ?? "disposed";
 						} catch {}
-						existing.handle = null;
+						if (releaseResult !== "kept") existing.handle = null;
 						existing.agent = null;
 						existing.sessionId = "";
 					}

@@ -584,6 +584,7 @@ test("directory diagnostics render the reason and whitelist only official help l
   assert.equal(exports.isOfficialHelpUrl("http://open.feishu.cn/doc"), false);
 
   const nodes = exports.directoryDiagnosticNodes({
+    code: 40004,
     reason: "通讯录数据权限范围（可见部门/人员范围）不足（原始错误：code 40004 no dept authority error）",
     detail: { logId: "log-9", helps: [
       { description: "配置通讯录数据权限", url: "https://open.feishu.cn/document/configure-app-data-permissions" },
@@ -592,6 +593,9 @@ test("directory diagnostics render the reason and whitelist only official help l
     ] },
   }, (key) => key);
   const text = collectText(nodes).join(" ");
+  assert.match(text, /directoryCodeLabel/, "code 标签可见");
+  assert.match(text, /directoryLogIdLabel/, "log_id 标签可见");
+  assert.match(text, /log-9/, "log_id 值可见");
   assert.match(text, /directoryDetailLabel/);
   assert.match(text, /40004/, "structured reason text is rendered");
   assert.match(text, /directoryHelpsLabel/);

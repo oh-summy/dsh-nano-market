@@ -12,6 +12,7 @@
 // 测试性：fs/fetch/spawn/时钟全部经 deps 注入（createDeps 的 overrides），单测不打真机。
 
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import nodeNet from "node:net";
 import nodeHttp from "node:http";
 import fs from "node:fs";
@@ -122,6 +123,7 @@ function defaultSpawnDsh(deps, { dshBin, logDir, runDir }) {
   // #97 日志权限加固：dsh-web.cli.out.log 里含 ?token= 免登录入口，
   // 目录 0700 + 文件 0600（已有文件也 chmod 收紧——自定义 DSH_HOME 时不再靠 ~/.dsh 的 0700 兜底）。
   deps.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  try { deps.chmodSync(logDir, 0o700); } catch { /* 已存在目录权限收紧失败不阻断 */ }
   const outLog = path.join(logDir, "dsh-web.cli.out.log");
   const errLog = path.join(logDir, "dsh-web.cli.err.log");
   let outFd = -1, errFd = -1;
@@ -772,41 +774,63 @@ function readLockHolder(deps, file) {
   let text = null;
   try { text = String(deps.readFileSync(file, "utf8")); } catch { /* 读不到：按下面的旧锁规则处理 */ }
   const mtime = deps.statMTimeMs(file);
-  const old = mtime > 0 && deps.wallNow() - mtime > LOCK_STALE_MS;
-  let pid = 0;
-  if (text !== null) { try { pid = parseInt(String(JSON.parse(text).pid), 10); } catch { pid = 0; } }
-  // 有明确 pid：持有者死了就是死锁（不必等 10 分钟）；解析不出 pid：只有足够旧才当死锁
-  if (Number.isFinite(pid) && pid > 0) return { alive: procAlive(deps, pid), stale: true };
-  return { alive: false, stale: old };
+  const now = deps.wallNow();
+  const oldByMtime = mtime > 0 && now - mtime > LOCK_STALE_MS;
+  let parsed = null;
+  if (text !== null) { try { parsed = JSON.parse(text); } catch { parsed = null; } }
+  const pid = parsed ? parseInt(String(parsed.pid), 10) : 0;
+  if (Number.isFinite(pid) && pid > 0) {
+    let alive = procAlive(deps, pid);
+    // 防 PID 复用（复审 Major-1）：锁里记录的 starttime（Linux /proc）可比对时，当前进程 starttime 必须一致
+    if (alive && parsed && parsed.starttime !== null && parsed.starttime !== undefined && procfsOn(deps)) {
+      const curStt = procStarttime(deps, pid);
+      if (curStt !== null && String(curStt) !== String(parsed.starttime)) alive = false;
+    }
+    // macOS 无 /proc 时按锁的年龄兜底：一次 dsh-web start 最长数分钟，超过 10 分钟的锁即便 pid 被复用也不可信
+    if (alive && parsed && typeof parsed.createdAt === "number" && now - parsed.createdAt > LOCK_STALE_MS) alive = false;
+    return { alive, stale: !alive || oldByMtime, raw: text };
+  }
+  return { alive: false, stale: oldByMtime, raw: text };
 }
 
-// 返回 { acquired, waitOnly, path }
+// 返回 { acquired, waitOnly, path, token }
 function acquireStartLock(deps, st) {
   const file = startLockPath(st);
+  const myToken = process.pid + "-" + randomUUID();
   // RUN_DIR 可能还不存在（插件从未起过隧道）：建不了目录时锁不可用，但不阻断 start
-  try { deps.mkdirSync(st.runDir, { recursive: true }); } catch { /* 无锁降级：不阻断 */ }
+  try { deps.mkdirSync(st.runDir, { recursive: true, mode: 0o700 }); } catch { /* 无锁降级：不阻断 */ }
   for (let attempt = 0; attempt < 2; attempt++) {
     let fd = -1;
     try {
       fd = deps.openSync(file, "wx", 0o600);
     } catch (e) {
-      if (!e || e.code !== "EEXIST") return { acquired: false, waitOnly: false, path: file }; // 加不了锁不阻断 start
+      if (!e || e.code !== "EEXIST") return { acquired: false, waitOnly: false, path: file, token: myToken };
       const holder = readLockHolder(deps, file);
-      if (holder.alive) return { acquired: false, waitOnly: true, path: file }; // 另一个 start 在跑：等它
-      if (!holder.stale) return { acquired: false, waitOnly: true, path: file }; // 损坏但不够旧：保守等待
-      try { deps.rmSync(file, { force: true }); } catch { /* 别人已清 */ }
+      if (holder.alive || !holder.stale) return { acquired: false, waitOnly: true, path: file, token: myToken };
+      // 防跨进程偷锁 TOCTOU（复审 Major-2）：删除前重读，只有磁盘内容与我们判断为陈旧的那份完全相同才删，
+      // 若已被别的进程替换成新锁则绝不删它，直接下一轮重试 O_EXCL。
+      let currentRaw = null;
+      try { currentRaw = String(deps.readFileSync(file, "utf8")); } catch { currentRaw = null; }
+      if (holder.raw !== null && currentRaw === holder.raw) {
+        try { deps.rmSync(file, { force: true }); } catch { /* 别人已清 */ }
+      }
       continue;
     }
-    try { deps.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: deps.wallNow() }) + "\n"); }
+    const body = JSON.stringify({ pid: process.pid, token: myToken, createdAt: deps.wallNow(), starttime: procfsOn(deps) ? procStarttime(deps, process.pid) : null }) + "\n";
+    try { deps.writeFileSync(fd, body); }
     catch { /* 文件已 O_EXCL 创建：写失败也持有锁 */ }
     finally { try { deps.closeSync(fd); } catch { /* noop */ } }
-    return { acquired: true, waitOnly: false, path: file };
+    return { acquired: true, waitOnly: false, path: file, token: myToken };
   }
-  return { acquired: false, waitOnly: true, path: file };
+  return { acquired: false, waitOnly: true, path: file, token: myToken };
 }
 
-function releaseStartLock(deps, file) {
-  try { deps.rmSync(file, { force: true }); } catch { /* 已不在 */ }
+function releaseStartLock(deps, file, token) {
+  // 只删自己 token 对应的锁（复审 Major-2：finally 绝不盲删已被替换/属于其它进程的锁）
+  try {
+    const cur = JSON.parse(String(deps.readFileSync(file, "utf8")));
+    if (cur && cur.token && cur.token === token) deps.rmSync(file, { force: true });
+  } catch { /* 不存在或非本次锁：不动 */ }
 }
 
 // ---------- 各命令 ----------
@@ -841,7 +865,7 @@ async function cmdStart(deps, st, opts = {}) {
   try {
     return await cmdStartLocked(deps, st, opts, lock);
   } finally {
-    if (lock.acquired) releaseStartLock(deps, lock.path);
+    if (lock.acquired) releaseStartLock(deps, lock.path, lock.token);
   }
 }
 
@@ -955,7 +979,7 @@ async function cmdStartLocked(deps, st, opts = {}, lock = { acquired: false, wai
   // 本机入口：token 行随 DSH 启动落在日志里，就绪即可解析 + 探测 + 打开浏览器。
   // 提前到隧道等待之前——用户在等公网地址的几十秒里就能直接用上 DSH。
   let localEntry = null;
-  try { localEntry = await resolveLocalEntry(deps, st); } catch { /* 探测失败不算 start 失败 */ }
+  try { localEntry = await resolveLocalEntry(deps, st, { open: lock?.waitOnly ? false : deps.openBrowser }); } catch { /* 探测失败不算 start 失败 */ }
   if (localEntry) {
     out(localEntry.opened
       ? "🌐 本机入口：" + localEntry.url + "（已在浏览器打开）"
@@ -1088,7 +1112,8 @@ async function cmdStop(deps, st, opts = {}) {
     //   ① 记录里的 pid 还活着 ② 它的 argv 是可信的 dsh web/--profile web ③ 它确实在监听 3080
     const rec = readDshRecord(deps, st);
     const trusted0 = trustedDshPaths(deps);
-    const okRec = !!rec && trusted0.size > 0 && procAlive(deps, rec.pid) &&
+    const recStartMatches = !!(rec && (!procfsOn(deps) || rec.starttime === null || String(procStarttime(deps, rec.pid)) === String(rec.starttime)));
+    const okRec = !!rec && recStartMatches && trusted0.size > 0 && procAlive(deps, rec.pid) &&
       isDshArgv(deps, procArgv(deps, rec.pid), trusted0) && procListensOn(deps, rec.pid, DSH_PORT);
     if (!okRec) {
       err("✗ 无法确认端口 " + DSH_PORT + " 的属主（lsof 与 /proc 均不可用，且没有可复核的启动记录）——为避免误杀，本次不终止 DSH；插件子进程仍按 pid 文件兜底回收");

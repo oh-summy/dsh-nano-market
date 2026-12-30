@@ -305,7 +305,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, bundlesState, bundlesPend
         label: t("switchAria", { name: title }),
         // 未装入的个别插件（罕见形态：跟随 nano-market 更新时装入）开关禁用；
         // 忙/只读同样锁定（switchLockedOut 单一实现；非 ready 分支根本不进来）。
-        disabled: switchLockedOut({ working, locked, status, state: bundlesState }),
+        disabled: switchLockedOut({ working: working || bundlesPending, locked, status, state: bundlesState }),
         ...(bundle?.readOnlyReason === undefined ? {} : { title: readOnlyText(bundle.readOnlyReason, t) }),
         onChange: onToggle,
       })
@@ -318,7 +318,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, bundlesState, bundlesPend
     ? jsx(P.Button, {
         variant: "outline",
         size: "sm",
-        disabled: working || !marketFresh || !ready, // 更新等本轮实时索引 + 本机清单确认（缓存/过期只管视觉）
+        disabled: working || bundlesPending || !marketFresh || !ready, // 更新等本轮实时索引 + 本机清单确认（缓存/过期只管视觉）
         "aria-label": t("updateTitle", { name: title, version: updateTargetPayload.version }),
         onClick: () => update(updateTargetPayload),
         children: t("update"),
@@ -327,7 +327,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, bundlesState, bundlesPend
       ? jsx(P.Button, {
           variant: "outline",
           size: "sm",
-          disabled: working || busy !== "" || !marketFresh || !ready,
+          disabled: working || busy !== "" || bundlesPending || !marketFresh || !ready,
           "aria-label": t("updateTitle", { name: title, version: npmPlan.version }),
           onClick: () => onUpdateNpm(entry),
           children: working ? t("updating") : t("update"),
@@ -417,6 +417,8 @@ function NanoMarketTab(props) {
   const [bundles, setBundles] = useState(() => cachedBundles?.bundles ?? {});
   // 四态单一事实源：loading / ready / stale / unknown。
   const [bundlesState, setBundlesState] = useState(() => (cachedBundles ? "stale" : "loading"));
+  const bundlesStateRef = useRef(bundlesState); // 同步镜像，供 refreshBundles 判断当前是否已是 ready（防在途闪回 stale）
+  const updateBundlesState = (next) => { bundlesStateRef.current = next; setBundlesState(next); };
   const [bundlesPending, setBundlesPending] = useState(true); // 本轮 listBundles 在途（只用于「正在刷新…」文案）
   const [marketFresh, setMarketFresh] = useState(false); // 本轮 search 确认后更新按钮才可操作（审查 P1-3）
   const [bundleError, setBundleError] = useState("");
@@ -441,8 +443,9 @@ function NanoMarketTab(props) {
   const refreshBundles = useCallback(async () => {
     const gen = ++bundlesGen.current;
     setBundlesPending(true);
-    // 请求在途：有快照按 stale（上次已知、可能过期）展示，从未成功过则 loading。
-    setBundlesState(hasBundleSnapshot.current ? "stale" : "loading");
+    // Issue #37 复审：已处于 ready 时正常刷新途中保持 ready（开关不闪没、不冒充「过期」），只用 bundlesPending 暂禁写操作；
+    // 只有本次刷新真的失败才落入 stale/unknown。非 ready（首屏/缓存水合）才展示 loading/stale 占位。
+    if (bundlesStateRef.current !== "ready") updateBundlesState(hasBundleSnapshot.current ? "stale" : "loading");
     try {
       const answer = await listBundlesCompat(ctx.remote); // 签名兼容：新旧宿主都能读到清单
       if (gen !== bundlesGen.current || !mountedRef.current) return; // 过期响应/已卸载：不覆盖新状态
@@ -460,14 +463,14 @@ function NanoMarketTab(props) {
       hasBundleSnapshot.current = true;
       setBundles(byName);
       setBundleError("");
-      setBundlesState("ready");
+      updateBundlesState("ready");
       setBundlesPending(false);
       writeBundlesCache(byName);
     } catch (error) {
       if (gen !== bundlesGen.current || !mountedRef.current) return;
       // 有上次成功快照 → stale（继续展示、禁止写操作）；没有 → unknown。两者都不清空 bundles。
       setBundleError(error?.message || String(error));
-      setBundlesState(hasBundleSnapshot.current ? "stale" : "unknown");
+      updateBundlesState(hasBundleSnapshot.current ? "stale" : "unknown");
       setBundlesPending(false);
     }
   }, [ctx]);
@@ -690,7 +693,7 @@ function NanoMarketTab(props) {
       ? jsx(P.Switch, {
           checked: status === "enabled",
           label: t("switchAria", { name: title }),
-          disabled: switchLockedOut({ working, locked, status, state: bundlesState }),
+          disabled: switchLockedOut({ working: working || bundlesPending, locked, status, state: bundlesState }),
           onChange: (next) => toggle(entry, next),
         })
       : stateControl({ t, bundlesState, status, pending: bundlesPending, retrying: refreshing, onRetry: () => void retryReads() });
