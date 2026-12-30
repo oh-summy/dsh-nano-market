@@ -5,6 +5,8 @@
     - id: connect-lark
       name: '@oh-summy/connect-lark'
       config:
+        # Issue #100：默认关闭——安装后由用户在「已安装」页自行启用（宿主标准开关）。
+        enabled: false
         appId: ''
         appSecretRef: CONNECT_LARK_APP_SECRET
         # Only the first 5 characters are shown in the UI; the full secret stays in the credential seam.

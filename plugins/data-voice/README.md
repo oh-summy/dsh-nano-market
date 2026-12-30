@@ -8,11 +8,11 @@
 
 ## 安装与要求
 
-当前版本：`@oh-summy/data-voice@0.3.2`（请使用精确版本安装，不使用 latest 浮动版本）。
+当前版本：`@oh-summy/data-voice@0.3.3`（请使用精确版本安装，不使用 latest 浮动版本）。
 
 - **CLI 安装**：
   ```bash
-  dsh plugin --profile web add @oh-summy/data-voice@0.3.2
+  dsh plugin --profile web add @oh-summy/data-voice@0.3.3
   ```
 - **市场（Discover）安装**：在 DSH「插件 → Discover」的默认市场 oh-summy's DSH Nano Market 中搜索「数说」或 `data-voice` 安装对应版本。
 
