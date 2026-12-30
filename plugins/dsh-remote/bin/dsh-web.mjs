@@ -53,8 +53,18 @@ export function createDeps(overrides = {}) {
     readFileSync: overrides.readFileSync ?? ((p, enc) => fs.readFileSync(p, enc)),
     realpathSync: overrides.realpathSync ?? ((p) => fs.realpathSync(p)),
     mkdirSync: overrides.mkdirSync ?? ((p, o) => fs.mkdirSync(p, o)),
-    openSync: overrides.openSync ?? ((p, f) => fs.openSync(p, f)),
+    openSync: overrides.openSync ?? ((p, f, m) => fs.openSync(p, f, m)), // mode 透传：日志/锁 0600（#97）
     closeSync: overrides.closeSync ?? ((fd) => fs.closeSync(fd)),
+    writeFileSync: overrides.writeFileSync ?? ((p, data, o) => fs.writeFileSync(p, data, o)),
+    renameSync: overrides.renameSync ?? ((a, b) => fs.renameSync(a, b)),
+    rmSync: overrides.rmSync ?? ((p, o) => fs.rmSync(p, o)),
+    chmodSync: overrides.chmodSync ?? ((p, m) => fs.chmodSync(p, m)),
+    // /proc/<pid> 目录属主（默认读目录 uid）；注入虚拟 /proc 树时同步注入
+    statUid: overrides.statUid ?? ((p) => fs.statSync(p).uid),
+    // 墙钟（epoch ms）：启动记录/锁文件的 createdAt 用；与 now()（单调时钟）分开
+    wallNow: overrides.wallNow ?? (() => Date.now()),
+    // Linux 内核身份链（issue #36）：默认真读 /proc，测试注入内存虚拟树
+    procfs: overrides.procfs ?? defaultProcfs(),
     fetch: overrides.fetch ?? fetch,
     spawn: overrides.spawn ?? nodeSpawn, // spawn 原语可注入：单测据此验证 detached 契约
     spawnSync: overrides.spawnSync ?? nodeSpawnSync,
@@ -95,6 +105,9 @@ export function createDeps(overrides = {}) {
     out,
     err: overrides.err ?? ((s) => process.stderr.write(s + "\n")),
     apiTimeoutMs: overrides.apiTimeoutMs ?? 4000,
+    // #97：插件 /rc-api/state 内部串行两次 2500ms 凭据超时（最坏 5s），
+    // CLI 的 state 探测预算必须大于它，否则活着的 DSH 会被误判 dsh-down 再拉一个。
+    stateTimeoutMs: overrides.stateTimeoutMs ?? 8000,
     startWaitMs: overrides.startWaitMs ?? 180_000, // DSH 冷启动就绪超时（launchd 拉起窗口实测可超 90s）
     startPollStepMs: overrides.startPollStepMs ?? 1000,
     urlWaitMs: overrides.urlWaitMs ?? 50_000, // 等 URL（插件侧 URL_TIMEOUT_MS=45s）
@@ -105,13 +118,20 @@ export function createDeps(overrides = {}) {
 
 // detached + unref：父终端关闭后 DSH 仍存活；stdin ignore，stdout/stderr 落盘。
 // spawn 同步异常由调用方（cmdStart）兜底；异步 error（ENOENT/EACCES）在此落地为带指引的错误。
-function defaultSpawnDsh(deps, { dshBin, logDir }) {
-  deps.mkdirSync(logDir, { recursive: true });
+function defaultSpawnDsh(deps, { dshBin, logDir, runDir }) {
+  // #97 日志权限加固：dsh-web.cli.out.log 里含 ?token= 免登录入口，
+  // 目录 0700 + 文件 0600（已有文件也 chmod 收紧——自定义 DSH_HOME 时不再靠 ~/.dsh 的 0700 兜底）。
+  deps.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  const outLog = path.join(logDir, "dsh-web.cli.out.log");
+  const errLog = path.join(logDir, "dsh-web.cli.err.log");
   let outFd = -1, errFd = -1;
   try {
-    outFd = deps.openSync(path.join(logDir, "dsh-web.cli.out.log"), "a");
-    errFd = deps.openSync(path.join(logDir, "dsh-web.cli.err.log"), "a");
-    const child = deps.spawn(dshBin, ["web", "--no-open"], {
+    outFd = deps.openSync(outLog, "a", 0o600);
+    errFd = deps.openSync(errLog, "a", 0o600);
+    // 已有文件（旧版本 0644 建的）也要收紧：best-effort，chmod 失败绝不连带 start 失败
+    for (const f of [outLog, errLog]) { try { deps.chmodSync(f, 0o600); } catch { /* 权限收紧失败不阻断 */ } }
+    const argv = [dshBin, "web", "--no-open"];
+    const child = deps.spawn(dshBin, argv.slice(1), {
       detached: true,
       stdio: ["ignore", outFd, errFd],
     });
@@ -120,6 +140,18 @@ function defaultSpawnDsh(deps, { dshBin, logDir }) {
         "  下一步：看 " + path.join(logDir, "dsh-web.cli.err.log") + "；或前台跑 dsh web 看真实报错");
     });
     child.unref();
+    // #36：CLI 自拉起 DSH 的启动记录（dsh.json）。记录**不是** kill 授权：
+    // stop 用它定位候选 pid，仍要逐项复核存活 + 可信 argv（+ starttime）。
+    if (runDir) {
+      writeDshRecord(deps, { runDir }, {
+        version: 1,
+        pid: child.pid,
+        startedAt: deps.wallNow(),
+        dshBin,
+        argv,
+        starttime: procfsOn(deps) ? procStarttime(deps, child.pid) : null,
+      });
+    }
     return child;
   } finally {
     if (outFd >= 0) deps.closeSync(outFd); // 子进程已继承 fd，父进程即时关闭无碍
@@ -254,7 +286,8 @@ export async function detectState(deps) {
   const entry = readPatchEntry(deps, p.patchFile);
   if (!entry.enabled) return { ...p, state: "disabled", entry, apiState: null };
   let apiState = null;
-  try { apiState = await apiCall(deps, "/rc-api/state"); }
+  // #97：state 探测预算对齐服务端内部最坏耗时（两次 2500ms 串行），否则慢 state 被误判 dsh-down
+  try { apiState = await apiCall(deps, "/rc-api/state", { timeoutMs: deps.stateTimeoutMs }); }
   catch { return { ...p, state: "dsh-down", entry, apiState: null }; }
   return { ...p, state: "ready", entry, apiState };
 }
@@ -272,31 +305,202 @@ function gateMessages(st) {
 
 // ---------- 进程侦察（stop/status 用） ----------
 
+// ---------- Linux 内核身份链（issue #36） ----------
+//
+// 为什么需要：无 lsof / 无 procps 的精简容器里两条旧路径全废，只能「无法确认属主 → 拒绝终止」。
+// 这里用内核 /proc 作为**可移植**身份链（全程只读）：
+//   /proc/net/tcp{,6}（st=0A LISTEN + inode）→ /proc/<pid>/fd（socket:[inode]）→ 属主 pid
+//   /proc/<pid>/cmdline（NUL 切分：路径含空格也不失真，不依赖 ps 的空白分词）
+//   /proc/<pid>/stat（最后一个 ")" 之后第 22 字段 = starttime，作 PID 复用 token）
+// 安全边界（一条都不放宽）：只认同一 uid；zombie(Z) 不算存活；候选 pid 不唯一 → fail closed；
+// 任何一环读不到（权限/未挂载）→ 返回 error，绝不当作「没在跑」。
+// 注入：deps.procfs（默认走 node:fs 真读 /proc）；deps.statUid（默认 fs.statSync(p).uid）。
+
+function defaultProcfs() {
+  return {
+    available: () => process.platform !== "darwin" && fs.existsSync("/proc/self/stat"),
+    readDir: (p) => fs.readdirSync(p),
+    readText: (p) => fs.readFileSync(p, "utf8"),
+    readLink: (p) => fs.readlinkSync(p),
+  };
+}
+
+function procfsOn(deps) {
+  try { return !!deps.procfs && deps.procfs.available() === true; } catch { return false; }
+}
+
+// cmdline 是 NUL 分隔的 argv（末尾还有一个 NUL）：按 \0 切分并丢空串。
+export function parseProcCmdline(text) {
+  return String(text || "").split("\0").filter((s) => s.length > 0);
+}
+
+// stat 的 comm 字段自带括号且可能含空格/括号本身（如 "(cloudflared (x))"），
+// 所以必须用**最后一个 ")"** 定位 comm 结束；其后按空白切分。
+// 字段号 → ")" 之后剩余 token 下标：3=state(0) … 22=starttime(19)。
+// 逐个对齐：state3 ppid4 pgrp5 session6 tty_nr7 tpgid8 flags9 minflt10 cminflt11
+// majflt12 cmajflt13 utime14 stime15 cutime16 cstime17 priority18 nice19
+// num_threads20 itrealvalue21 starttime22 → 下标 19。
+export function parseProcStat(text) {
+  const s = String(text || "");
+  const open = s.indexOf("(");
+  const close = s.lastIndexOf(")");
+  if (open < 0 || close < open) return null;
+  const pid = parseInt(s.slice(0, open).trim(), 10);
+  const comm = s.slice(open + 1, close);
+  const rest = s.slice(close + 1).trim().split(/\s+/);
+  if (!Number.isFinite(pid) || pid <= 0 || rest.length < 20) return null;
+  const starttime = parseInt(rest[19], 10);
+  if (!Number.isFinite(starttime)) return null;
+  return { pid, comm, state: rest[0], starttime };
+}
+
+function procStat(deps, pid) {
+  try { return parseProcStat(String(deps.procfs.readText("/proc/" + pid + "/stat"))); } catch { return null; }
+}
+
+function procStarttime(deps, pid) {
+  const s = procStat(deps, pid);
+  return s ? s.starttime : null;
+}
+
+function currentUid() {
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
+// 属主 uid：先读 /proc/<pid> 目录属主，读不到再看 status 的 Uid: 行；都读不到 → null
+function procUid(deps, pid) {
+  try {
+    const u = Number(deps.statUid("/proc/" + pid));
+    if (Number.isFinite(u)) return u;
+  } catch { /* 继续用 status */ }
+  try {
+    const m = /^Uid:\s+(\d+)/m.exec(String(deps.procfs.readText("/proc/" + pid + "/status")));
+    return m ? parseInt(m[1], 10) : null;
+  } catch { return null; }
+}
+
+function procPids(deps) {
+  let names;
+  try { names = deps.procfs.readDir("/proc"); } catch { return []; }
+  return names.map((n) => parseInt(n, 10)).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+// 属主核对：能读到 uid 就必须等于当前 uid；读不到 → 视为不可信（fail closed）
+function procOwnedByMe(deps, pid) {
+  const uid = procUid(deps, pid);
+  const me = currentUid();
+  return uid !== null && me !== null && uid === me;
+}
+
+// 该 pid 持有的 socket inode 集合（/proc/<pid>/fd/* 的 readlink）
+function procSocketInodes(deps, pid) {
+  const out = new Set();
+  let fds;
+  try { fds = deps.procfs.readDir("/proc/" + pid + "/fd"); } catch { return out; } // 权限不足：当作没有
+  for (const fd of fds) {
+    let link;
+    try { link = deps.procfs.readLink("/proc/" + pid + "/fd/" + fd); } catch { continue; }
+    const m = /^socket:\[(\d+)\]$/.exec(String(link).trim());
+    if (m) out.add(m[1]);
+  }
+  return out;
+}
+
+// 端口 LISTEN 的 socket inode 集合；ok=false = 无法确认（procfs 未挂载/权限不足）
+function listenInodes(deps, port) {
+  const hex = port.toString(16).toUpperCase().padStart(4, "0");
+  const inodes = new Set();
+  let readable = 0, failed = false;
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text;
+    try { text = String(deps.procfs.readText(file)); readable++; }
+    catch (e) {
+      // IPv6 关闭时 tcp6 可能真的不存在：跳过该文件；其余错误（EACCES/EPERM）按侦察失败
+      if (e && e.code === "ENOENT") continue;
+      failed = true;
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 10 || !/^\d+:$/.test(cols[0] || "")) continue; // 跳过表头与异常行
+      const localPort = (cols[1] || "").split(":")[1];
+      if (localPort !== hex) continue;
+      if (cols[3] !== "0A") continue; // 0A = TCP_LISTEN
+      if (!/^\d+$/.test(cols[9] || "") || cols[9] === "0") continue;
+      inodes.add(cols[9]);
+    }
+  }
+  if (failed || readable === 0) return { ok: false, inodes };
+  return { ok: true, inodes };
+}
+
+// 端口监听属主（/proc 降级链）：唯一候选才认，0 个或多个一律 error
+function portOwnerProcfs(deps, port) {
+  const listen = listenInodes(deps, port);
+  if (!listen.ok) return { state: "error", pid: 0 };
+  if (listen.inodes.size === 0) return { state: "none", pid: 0 };
+  const owners = [];
+  for (const pid of procPids(deps)) {
+    if (!procOwnedByMe(deps, pid)) continue;
+    const mine = procSocketInodes(deps, pid);
+    for (const ino of mine) if (listen.inodes.has(ino)) { owners.push(pid); break; }
+  }
+  if (owners.length !== 1) return { state: "error", pid: 0 }; // 无法唯一确认 = 侦察失败
+  return { state: "found", pid: owners[0] };
+}
+
+// 指定 pid 是否真的在监听该端口（启动记录定位候选 pid 后的复核）
+function procListensOn(deps, pid, port) {
+  if (!procfsOn(deps)) return false;
+  const listen = listenInodes(deps, port);
+  if (!listen.ok || listen.inodes.size === 0) return false;
+  const mine = procSocketInodes(deps, pid);
+  for (const ino of mine) if (listen.inodes.has(ino)) return true;
+  return false;
+}
+
 // 返回 { state: "none" | "found" | "error", pid }：区分「无监听」和「侦察失败」——
-// lsof 不可用时绝不把失败当成「没在跑」（否则 stop 会静默放过真 DSH）。
+// 侦察失败绝不当成「没在跑」（否则 stop 会静默放过真 DSH）。
+// 降级链：lsof →（lsof 不可用）Linux /proc；两者都不可用 = error。
 function portOwner(deps, port) {
   const r = deps.spawnSync("lsof", ["-nP", "-ti", "tcp:" + port, "-sTCP:LISTEN"], { encoding: "utf8" });
-  if (r.error) return { state: "error", pid: 0 };
-  if (r.status === 0) {
-    const line = (r.stdout || "").split("\n").map((s) => s.trim()).filter(Boolean)[0];
-    const pid = line ? parseInt(line, 10) : 0;
-    return { state: Number.isFinite(pid) && pid > 0 ? "found" : "none", pid };
+  if (!r.error) {
+    if (r.status === 0) {
+      const line = (r.stdout || "").split("\n").map((s) => s.trim()).filter(Boolean)[0];
+      const pid = line ? parseInt(line, 10) : 0;
+      return { state: Number.isFinite(pid) && pid > 0 ? "found" : "none", pid };
+    }
+    if (r.status === 1) return { state: "none", pid: 0 }; // 明确的「无匹配」（lsof -t 无命中退出码 1）
   }
-  if (r.status === 1) return { state: "none", pid: 0 }; // 明确的「无匹配」（lsof -t 无命中退出码 1）
-  return { state: "error", pid: 0 }; // 其余退出码（权限/用法错误）= 侦察失败，绝不当作无监听
+  // lsof 不可用（ENOENT / 权限 / 其它退出码）→ Linux 内核链降级
+  if (procfsOn(deps)) return portOwnerProcfs(deps, port);
+  return { state: "error", pid: 0 }; // 两条链都不可用 = 侦察失败，绝不当作无监听
+}
+
+// 精确 argv：优先 /proc/<pid>/cmdline（NUL 切分，路径含空格也不失真），
+// 退回受控 ps 输出（ps 按空白分词，是次优路径）。
+function procArgv(deps, pid) {
+  if (procfsOn(deps)) {
+    try {
+      const argv = parseProcCmdline(deps.procfs.readText("/proc/" + pid + "/cmdline"));
+      if (argv.length > 0) return argv;
+    } catch { /* 读不到（权限/进程已退出）→ 走 ps */ }
+  }
+  const r = deps.spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" });
+  return String(r.stdout || "").trim().split(/\s+/).filter(Boolean);
 }
 
 function procArgs(deps, pid) {
-  const r = deps.spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" });
-  return (r.stdout || "").trim();
-}
-
-function procName(deps, pid) {
-  const r = deps.spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" });
-  return (r.stdout || "").trim().split("/").pop() || "";
+  return procArgv(deps, pid).join(" ");
 }
 
 function procAlive(deps, pid) {
+  if (procfsOn(deps)) {
+    let stat = null;
+    try { stat = parseProcStat(String(deps.procfs.readText("/proc/" + pid + "/stat"))); }
+    catch (e) { if (e && e.code === "ENOENT") return false; /* 其它错误（权限）→ 走 ps */ }
+    if (stat) return stat.state !== "Z"; // zombie = 已经死了（等回收），不算存活
+  }
   const r = deps.spawnSync("ps", ["-p", String(pid)], { encoding: "utf8" });
   return r.status === 0 && (r.stdout || "").split("\n").length > 1;
 }
@@ -323,33 +527,120 @@ function trustedDshPaths(deps) {
   return trusted;
 }
 
-// DSH 身份判定：解释器（node 等）后面那个 token 才是真实入口；
-// 入口 realpath 必须命中可信 DSH 入口集合；且第一个子命令是 web（或不带任何参数）。
-// 反例：python /tmp/dsh web、bash /tmp/dsh web、node /tmp/dsh web、python worker.py dsh --port 3080 —— 全部拒绝。
-function isDshProcess(deps, args, trusted = trustedDshPaths(deps)) {
-  const parts = String(args).trim().split(/\s+/).filter(Boolean);
+// 解释器在入口脚本**之前**还可能带自己的 CLI flags（--max-old-space-size=512、-r x 等）；
+// 这些不是入口，必须跳过，带值 flags 连值一起跳过（否则 flag 的值会被当成入口脚本）。
+const INTERPRETER_VALUE_FLAGS = new Set([
+  "-r", "--require", "--loader", "--experimental-loader", "--import",
+  "--conditions", "-C", "--env-file", "--title",
+]);
+
+function isInterpreter(token) {
+  return INTERPRETERS.has(String(token).split("/").pop().toLowerCase());
+}
+
+// DSH 身份判定：入口（解释器之后的第一个非 flag token）realpath 必须命中可信 DSH 入口集合；
+// 入口之后的子命令只接受官方三种形态：无参 / web / --profile web（含 --profile=web）。
+// 反例（全部拒绝）：python /tmp/dsh web、bash /tmp/dsh web、node /tmp/dsh web、
+// python worker.py dsh --port 3080、node /usr/local/bin/dsh --flag web（--flag 不是子命令位）。
+export function isDshArgv(deps, argv, trusted = trustedDshPaths(deps)) {
+  const parts = (Array.isArray(argv) ? argv : String(argv || "").trim().split(/\s+/)).filter(Boolean);
   if (parts.length === 0) return false;
-  let entry = parts[0];
-  let rest = parts.slice(1);
-  if (INTERPRETERS.has(entry.split("/").pop().toLowerCase()) && rest.length > 0) {
-    entry = rest[0];
-    rest = rest.slice(1);
+  let i = 0;
+  if (isInterpreter(parts[0])) {
+    i = 1;
+    while (i < parts.length && String(parts[i]).startsWith("-")) {
+      const bare = String(parts[i]).split("=")[0];
+      i += INTERPRETER_VALUE_FLAGS.has(bare) && !String(parts[i]).includes("=") ? 2 : 1;
+    }
   }
+  const entry = parts[i];
+  if (!entry) return false;
   let real;
   try { real = deps.realpathSync(entry); } catch { return false; } // 入口不存在（进程正退出）→ 不判定为 DSH
   if (!trusted.has(real)) return false;
-  return rest.length === 0 || rest[0] === "web"; // web 必须在子命令位，不搜整行
+  const rest = parts.slice(i + 1);
+  if (rest.length === 0) return true;
+  if (rest[0] === "web") return true; // dsh web [--no-open]
+  if (rest[0] === "--profile" && rest[1] === "web") return true; // dsh --profile web --no-open（官方展开形态）
+  if (rest[0].startsWith("--profile=") && rest[0].slice("--profile=".length) === "web") return true;
+  return false;
 }
 
-// API 不可达时插件回收不了自己的子进程：按 RUN_DIR 的 pid 文件兜底（核对进程名，绝不误杀）
+function isDshProcess(deps, args, trusted) {
+  return isDshArgv(deps, args, trusted);
+}
+
+// ---------- 插件子进程兜底回收（issue #92：绝不凭进程名杀） ----------
+//
+// pid 文件两种格式都读：插件写的是纯数字（旧格式），JSON {pid, starttime} 是带校验信息的新格式。
+function readPidRecord(deps, file) {
+  let text;
+  try { text = String(deps.readFileSync(file, "utf8")).trim(); } catch { return null; }
+  if (!text) return null;
+  if (text.startsWith("{")) {
+    try {
+      const o = JSON.parse(text);
+      const pid = parseInt(String(o.pid), 10);
+      if (!Number.isFinite(pid) || pid <= 0) return null;
+      const st = parseInt(String(o.starttime), 10);
+      return { pid, starttime: Number.isFinite(st) ? st : null };
+    } catch { return null; }
+  }
+  const pid = parseInt(text, 10);
+  return Number.isFinite(pid) && pid > 0 ? { pid, starttime: null } : null;
+}
+
+// 纯函数（可测）：argv 是否**正是本插件 spawn 的那个** caddy / cloudflared。
+// 只认完整参数形状，绝不用子串匹配（否则 grep Caddyfile 之类会被一起杀）：
+//   caddy       ：argv[0] 是 caddy，且 --config（或 --config=）解析后 == <RUN_DIR>/Caddyfile
+//   cloudflared ：argv 含 tunnel，且 --config 指向 RUN_DIR 内（named），
+//                 或 --url 是本插件的密码门入口（quick：http://127.0.0.1:4080）
+export function isOwnedHelperArgv(runDir, kind, argv) {
+  const parts = (Array.isArray(argv) ? argv : []).filter(Boolean);
+  if (parts.length === 0) return false;
+  if (String(parts[0]).split("/").pop() !== kind) return false; // 二进制本体必须就是它
+  const args = parts.slice(1);
+  const eq = args.find((a) => String(a).startsWith("--config="));
+  const i = args.indexOf("--config");
+  const configPath = i >= 0 ? args[i + 1] : (eq ? String(eq).slice("--config=".length) : null);
+  if (kind === "caddy") {
+    if (!configPath) return false;
+    return path.resolve(String(configPath)) === path.resolve(runDir, "Caddyfile");
+  }
+  if (kind === "cloudflared") {
+    if (!args.includes("tunnel")) return false;
+    if (configPath) {
+      const abs = path.resolve(String(configPath));
+      const dir = path.resolve(runDir);
+      if (abs === dir || abs.startsWith(dir + path.sep)) return true;
+    }
+    const u = args.indexOf("--url");
+    if (u >= 0 && args[u + 1] === "http://127.0.0.1:" + GATE_PORT) return true;
+  }
+  return false;
+}
+
+// 身份判定（fail closed）：存活 →（procfs 可用时）同 uid + starttime 未变 → 完整 argv 命中本插件。
+// argv 读不到 = 不匹配：宁可少回收一个，也绝不凭 comm 名字杀。
+function isOwnedHelperProcess(deps, st, record, kind) {
+  if (!record || !(record.pid > 0)) return false;
+  if (!procAlive(deps, record.pid)) return false;
+  if (procfsOn(deps)) {
+    if (!procOwnedByMe(deps, record.pid)) return false; // uid 不同或读不到 → 绝不动
+    const stt = procStarttime(deps, record.pid);
+    if (stt === null) return false;
+    if (record.starttime !== null && record.starttime !== stt) return false; // PID 复用
+  }
+  return isOwnedHelperArgv(st.runDir, kind, procArgv(deps, record.pid));
+}
+
+// API 不可达时插件回收不了自己的子进程：按 RUN_DIR 的 pid 文件兜底（完整身份核对，绝不误杀）
 function reapChildren(deps, st) {
   const reaped = [];
-  for (const name of ["caddy", "cloudflared"]) {
-    let pid = 0;
-    try { pid = parseInt(String(deps.readFileSync(path.join(st.runDir, name + ".pid"), "utf8")).trim(), 10); } catch { /* absent */ }
-    if (!(pid > 0) || !procAlive(deps, pid)) continue;
-    if (procName(deps, pid) !== name) continue; // PID 复用给了别的程序
-    try { deps.kill(pid, "SIGTERM"); reaped.push(name + "（pid " + pid + "）"); } catch { /* gone */ }
+  for (const kind of ["caddy", "cloudflared"]) {
+    const rec = readPidRecord(deps, path.join(st.runDir, kind + ".pid"));
+    if (!isOwnedHelperProcess(deps, st, rec, kind)) continue; // 身份不明 → 一个都不杀
+    try { deps.kill(rec.pid, "SIGTERM"); reaped.push(kind + "（pid " + rec.pid + "）"); } catch { /* gone */ }
   }
   return reaped;
 }
@@ -361,7 +652,7 @@ function verifyStopClean(deps, st) {
   for (const port of [DSH_PORT, GATE_PORT, LOGIN_PORT]) {
     const own = portOwner(deps, port);
     if (own.state === "found") leftovers.push("端口 " + port + " 仍有监听（pid " + own.pid + " → " + procArgs(deps, own.pid) + "）");
-    else if (own.state === "error") leftovers.push("端口 " + port + " 状态无法确认（lsof 不可用）");
+    else if (own.state === "error") leftovers.push("端口 " + port + " 状态无法确认（lsof 与 /proc 均不可用）");
   }
   leftovers.push(...survivingChildren(deps, st).map((s) => s + " 仍在运行"));
   return leftovers;
@@ -392,11 +683,9 @@ async function finishStop(deps, st, opts) {
 // 兜底回收后仍存活的插件子进程（终验用）
 function survivingChildren(deps, st) {
   const alive = [];
-  for (const name of ["caddy", "cloudflared"]) {
-    let pid = 0;
-    try { pid = parseInt(String(deps.readFileSync(path.join(st.runDir, name + ".pid"), "utf8")).trim(), 10); } catch { /* absent */ }
-    if (!(pid > 0) || !procAlive(deps, pid)) continue;
-    if (procName(deps, pid) === name) alive.push(name + "（pid " + pid + "）");
+  for (const kind of ["caddy", "cloudflared"]) {
+    const rec = readPidRecord(deps, path.join(st.runDir, kind + ".pid"));
+    if (isOwnedHelperProcess(deps, st, rec, kind)) alive.push(kind + "（pid " + rec.pid + "）");
   }
   return alive;
 }
@@ -429,6 +718,97 @@ function findDshBin(deps) {
   return null;
 }
 
+// ---------- CLI 自拉起 DSH 的启动记录（dsh.json，issue #36） ----------
+//
+// CLI detached 拉起 DSH 后原本没有任何身份记录，stop 只能靠端口属主反查。
+// 记录只用来**定位候选 pid**：拿到 pid 后仍要复核存活 + 可信 argv（+ starttime），
+// 所以写坏/写旧都不会导致误杀，只会少一条兜底身份链。
+function dshRecordPath(st) {
+  return path.join(st.runDir, "dsh.json");
+}
+
+function readDshRecord(deps, st) {
+  let text;
+  try { text = String(deps.readFileSync(dshRecordPath(st), "utf8")); } catch { return null; }
+  try {
+    const o = JSON.parse(text);
+    const pid = parseInt(String(o.pid), 10);
+    if (!Number.isFinite(pid) || pid <= 0) return null;
+    const stt = parseInt(String(o.starttime), 10);
+    return {
+      pid,
+      starttime: Number.isFinite(stt) ? stt : null,
+      dshBin: typeof o.dshBin === "string" ? o.dshBin : null,
+      argv: Array.isArray(o.argv) ? o.argv : null,
+    };
+  } catch { return null; }
+}
+
+// 原子写：先写 .tmp（0600）再 rename，读者永远看不到半截 JSON
+function writeDshRecord(deps, st, rec) {
+  const file = dshRecordPath(st);
+  const tmp = file + ".tmp";
+  try {
+    deps.mkdirSync(st.runDir, { recursive: true, mode: 0o700 });
+    deps.writeFileSync(tmp, JSON.stringify(rec, null, 2) + "\n", { mode: 0o600 });
+    deps.renameSync(tmp, file);
+    deps.chmodSync(file, 0o600);
+  } catch { /* 记录写失败不阻断 start：只是少一条兜底身份链 */ }
+}
+
+// ---------- start 跨进程互斥锁（issue #97） ----------
+//
+// 两个并发 dsh-web start 会各自 detectState 得到 dsh-down 然后各拉一个 DSH（抢 3080/9091）。
+// 锁 = RUN_DIR/dsh-start.lock，O_CREAT|O_EXCL 创建、内容 {pid, createdAt}：
+//   持有者还活着 → 本次不 spawn，转入等待就绪；持有者已死（或锁坏到足够旧）→ 清掉重试一次。
+// 锁只包住 start：help/status/stop 不加锁。
+const LOCK_STALE_MS = 10 * 60 * 1000;
+
+function startLockPath(st) {
+  return path.join(st.runDir, "dsh-start.lock");
+}
+
+function readLockHolder(deps, file) {
+  let text = null;
+  try { text = String(deps.readFileSync(file, "utf8")); } catch { /* 读不到：按下面的旧锁规则处理 */ }
+  const mtime = deps.statMTimeMs(file);
+  const old = mtime > 0 && deps.wallNow() - mtime > LOCK_STALE_MS;
+  let pid = 0;
+  if (text !== null) { try { pid = parseInt(String(JSON.parse(text).pid), 10); } catch { pid = 0; } }
+  // 有明确 pid：持有者死了就是死锁（不必等 10 分钟）；解析不出 pid：只有足够旧才当死锁
+  if (Number.isFinite(pid) && pid > 0) return { alive: procAlive(deps, pid), stale: true };
+  return { alive: false, stale: old };
+}
+
+// 返回 { acquired, waitOnly, path }
+function acquireStartLock(deps, st) {
+  const file = startLockPath(st);
+  // RUN_DIR 可能还不存在（插件从未起过隧道）：建不了目录时锁不可用，但不阻断 start
+  try { deps.mkdirSync(st.runDir, { recursive: true }); } catch { /* 无锁降级：不阻断 */ }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd = -1;
+    try {
+      fd = deps.openSync(file, "wx", 0o600);
+    } catch (e) {
+      if (!e || e.code !== "EEXIST") return { acquired: false, waitOnly: false, path: file }; // 加不了锁不阻断 start
+      const holder = readLockHolder(deps, file);
+      if (holder.alive) return { acquired: false, waitOnly: true, path: file }; // 另一个 start 在跑：等它
+      if (!holder.stale) return { acquired: false, waitOnly: true, path: file }; // 损坏但不够旧：保守等待
+      try { deps.rmSync(file, { force: true }); } catch { /* 别人已清 */ }
+      continue;
+    }
+    try { deps.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: deps.wallNow() }) + "\n"); }
+    catch { /* 文件已 O_EXCL 创建：写失败也持有锁 */ }
+    finally { try { deps.closeSync(fd); } catch { /* noop */ } }
+    return { acquired: true, waitOnly: false, path: file };
+  }
+  return { acquired: false, waitOnly: true, path: file };
+}
+
+function releaseStartLock(deps, file) {
+  try { deps.rmSync(file, { force: true }); } catch { /* 已不在 */ }
+}
+
 // ---------- 各命令 ----------
 
 // deadline 式轮询：按注入时钟算真实剩余预算，单次请求的 abort 不超过剩余时间——
@@ -454,17 +834,42 @@ async function pollUntil(deps, budgetMs, tryOnce, onTick) {
   }
 }
 
+// 薄包装：start 的跨进程互斥锁只包住 start（help/status/stop 不加锁）；
+// finally 只删自己创建的锁——并发 start 的锁留给持有者释放。
 async function cmdStart(deps, st, opts = {}) {
+  const lock = acquireStartLock(deps, st);
+  try {
+    return await cmdStartLocked(deps, st, opts, lock);
+  } finally {
+    if (lock.acquired) releaseStartLock(deps, lock.path);
+  }
+}
+
+async function cmdStartLocked(deps, st, opts = {}, lock = { acquired: false, waitOnly: false, path: "" }) {
   const out = deps.out, err = deps.err;
   const sheet = () => { if (opts.sheet !== false) out(renderCheatsheet()); };
+  if (lock.waitOnly) out("ℹ 另一个 dsh-web start 正在进行——不重复拉起，转入等待就绪");
   let apiState = st.state === "ready" ? st.apiState : null;
   if (st.state === "dsh-down") {
     const job = launchdDshJob(deps);
     const plist = agentPlist(deps);
-    if (job.exists && job.running) {
+    if (lock.waitOnly) {
+      // 锁在别人手里：一个实例都不拉，直接进下面的就绪轮询
+    } else if (job.exists && job.running) {
       // launchd 在管：绝不另起实例（双实例抢 3080/9091），只等 launchd 拉起的那个就绪
       out("ℹ 检测到 launchd 正在管理 DSH（com.deepseek.dsh-web，pid " + job.pid + "）——等待它就绪，不另起实例");
-    } else if (!job.exists && deps.existsSync(plist)) {
+    } else if (job.exists) {
+      // #97：job 已装载但 state != running（崩溃后 KeepAlive 节流窗 / launchctl stop）。
+      // 旧实现落进 else 裸拉第二个 DSH，与 KeepAlive 抢端口；这里只让 launchd 自己拉起。
+      out("ℹ launchd agent 已装载但未运行——kickstart 交给 launchd 拉起（绝不裸 spawn，避免双实例）");
+      const ks = deps.spawnSync("launchctl", ["kickstart", "-k", "gui/" + job.uid + "/com.deepseek.dsh-web"], { encoding: "utf8" });
+      if (ks.status !== 0) {
+        err("✗ launchctl kickstart 失败：" + ((ks.stderr || "").trim() || (ks.error && ks.error.message) || "exit " + ks.status) + "\n" +
+          "  下一步：launchctl print gui/$(id -u)/com.deepseek.dsh-web 看 job 状态；或手动 kickstart 后重跑 dsh-web");
+        sheet();
+        return 1;
+      }
+    } else if (deps.existsSync(plist)) {
       // agent 已安装但未装载（上次 stop bootout 卸载了它）：bootstrap 重新装载，仍由 launchd 拉起
       out("ℹ 检测到 launchd agent 已安装未装载——bootstrap 重新装载，由 launchd 拉起 DSH");
       const bs = deps.spawnSync("launchctl", ["bootstrap", "gui/" + job.uid, plist], { encoding: "utf8" });
@@ -485,7 +890,7 @@ async function cmdStart(deps, st, opts = {}) {
           return 1;
         }
         try {
-          defaultSpawnDsh(deps, { dshBin, logDir: st.dshLogDir });
+          defaultSpawnDsh(deps, { dshBin, logDir: st.dshLogDir, runDir: st.runDir });
         } catch (e) {
           err("✗ 后台拉起 DSH 失败：" + e.message + "\n  下一步：前台跑 dsh web 看真实报错");
           sheet();
@@ -494,20 +899,27 @@ async function cmdStart(deps, st, opts = {}) {
         out("🚀 DSH 未在运行——已在后台拉起（detached，终端可以直接关闭）");
       }
     } else {
-      const dshBin = findDshBin(deps);
-      if (!dshBin) {
-        err("✗ 找不到 dsh 命令——先安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh），再跑 dsh-web");
-        sheet();
-        return 1;
+      // #97 spawn 前端口预检：3080/9091 已在监听 = DSH 正在启动中（state 接口可能只是慢/超时），
+      // 此时裸 spawn 会起出第二个实例抢端口。
+      const portBusy = (await deps.netProbe(DSH_PORT)) || (await deps.netProbe(LOGIN_PORT));
+      if (portBusy) {
+        out("ℹ 端口 " + DSH_PORT + " / " + LOGIN_PORT + " 已在监听——DSH 正在启动中（state 接口尚未就绪），不另起实例，等待就绪");
+      } else {
+        const dshBin = findDshBin(deps);
+        if (!dshBin) {
+          err("✗ 找不到 dsh 命令——先安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh），再跑 dsh-web");
+          sheet();
+          return 1;
+        }
+        try {
+          defaultSpawnDsh(deps, { dshBin, logDir: st.dshLogDir, runDir: st.runDir });
+        } catch (e) {
+          err("✗ 后台拉起 DSH 失败：" + e.message + "\n  下一步：前台跑 dsh web 看真实报错");
+          sheet();
+          return 1;
+        }
+        out("🚀 DSH 未在运行——已在后台拉起（detached，终端可以直接关闭；日志：" + st.dshLogDir + "/dsh-web.cli.*.log）");
       }
-      try {
-        defaultSpawnDsh(deps, { dshBin, logDir: st.dshLogDir });
-      } catch (e) {
-        err("✗ 后台拉起 DSH 失败：" + e.message + "\n  下一步：前台跑 dsh web 看真实报错");
-        sheet();
-        return 1;
-      }
-      out("🚀 DSH 未在运行——已在后台拉起（detached，终端可以直接关闭；日志：" + st.dshLogDir + "/dsh-web.cli.*.log）");
     }
     // 就绪探测：state 接口单次短超时（凭据缝在 boot 早期可能挂起——2026-11-21 实测）；
     // 9091 端口已监听 = 登录服务就绪，同样算就绪（URL 走 url 文件兜底，密码走 reveal——两者不碰缝）
@@ -526,7 +938,7 @@ async function cmdStart(deps, st, opts = {}) {
       let tail = "";
       try { tail = String(deps.readFileSync(launchdErr, "utf8")).split("\n").filter((l) => l.length > 0).slice(-5).join("\n  "); } catch { /* absent */ }
       err("✗ 等待 DSH 就绪超时（" + deps.startWaitMs / 1000 + "s）——插件 API（127.0.0.1:9091）没有应答\n" +
-        (job.exists && job.running
+        (job.exists
           ? "  诊断：launchd job 现状=" + (jobNow.exists ? (jobNow.running ? "running(pid " + jobNow.pid + ")" : "已装载未运行（DSH 启动中失败或被 watchdog 关闭）") : "已被 launchd 移除") + "\n" +
             (tail ? "  launchd 日志尾部：\n    " + tail + "\n" : "") +
             "  下一步：launchctl kickstart -k gui/$(id -u)/com.deepseek.dsh-web 重试；或前台跑 dsh web 看真实报错"
@@ -556,10 +968,14 @@ async function cmdStart(deps, st, opts = {}) {
   const readUrlFile = () => {
     try { return String(deps.readFileSync(path.join(st.runDir, "url"), "utf8")).trim() || null; } catch { return null; }
   };
-  if (apiState && !apiState.running) {
+  // #97：开隧道一律发**幂等** body {enabled:true}——绝不发无 body 的翻转 toggle。
+  // 判据用「确实需要打开」：running=false（崩溃退避窗里持久化 enabled 可能已是 true）
+  // 或 enabled===false（明确关着）。发送幂等 true 永远安全，并发 start 重复发也不会把已开的关掉。
+  const wantEnable = !!apiState && (apiState.running === false || apiState.enabled === false);
+  if (wantEnable) {
     out("🔌 隧道未开启——正在通过本机 API 打开（运行时开关，与插件装载开关是两回事）…");
     let toggleOk = true;
-    try { await apiCall(deps, "/rc-api/toggle", { method: "POST", timeoutMs: deps.toggleTimeoutMs }); }
+    try { await apiCall(deps, "/rc-api/toggle", { method: "POST", body: { enabled: true }, timeoutMs: deps.toggleTimeoutMs }); }
     catch (e) {
       // 实测（2026-11-21）：4s 客户端超时误报——服务端 reapOrphans 等端口+spawn 属合法耗时，
       // 且客户端超时并不取消服务端执行。以状态复查为准，不急于报错。
@@ -620,7 +1036,8 @@ async function cmdStop(deps, st, opts = {}) {
   if (st.state === "ready") {
     if (st.apiState.running) {
       try {
-        await apiCall(deps, "/rc-api/toggle", { method: "POST" });
+        // #97：幂等 body {enabled:false}（与 cmdStart 对齐，且补上 toggleTimeoutMs）
+        await apiCall(deps, "/rc-api/toggle", { method: "POST", body: { enabled: false }, timeoutMs: deps.toggleTimeoutMs });
         out("🔌 隧道已停止（API toggle，caddy/cloudflared 由插件回收）");
         tunnelConfirmed = true;
       } catch (e) {
@@ -664,11 +1081,23 @@ async function cmdStop(deps, st, opts = {}) {
     }
   }
   const own = portOwner(deps, DSH_PORT);
+  let pid = own.pid;
   if (own.state === "error") {
-    err("✗ 无法确认端口 " + DSH_PORT + " 的属主（lsof 不可用？）——为避免误杀，本次不终止 DSH；插件子进程仍按 pid 文件兜底回收");
-    reapChildren(deps, st);
-    await waitChildrenGone(deps, st);
-    return finishStop(deps, st, opts); // 终验决定退出码：子进程没死透也不算成功
+    // #36：端口侦察（lsof 与 /proc）都不可用时的最后一条身份链——CLI 自己拉起 DSH 时写的
+    // 启动记录 dsh.json。记录只用来**定位候选 pid**，三条复核全过才继续，否则照旧拒绝：
+    //   ① 记录里的 pid 还活着 ② 它的 argv 是可信的 dsh web/--profile web ③ 它确实在监听 3080
+    const rec = readDshRecord(deps, st);
+    const trusted0 = trustedDshPaths(deps);
+    const okRec = !!rec && trusted0.size > 0 && procAlive(deps, rec.pid) &&
+      isDshArgv(deps, procArgv(deps, rec.pid), trusted0) && procListensOn(deps, rec.pid, DSH_PORT);
+    if (!okRec) {
+      err("✗ 无法确认端口 " + DSH_PORT + " 的属主（lsof 与 /proc 均不可用，且没有可复核的启动记录）——为避免误杀，本次不终止 DSH；插件子进程仍按 pid 文件兜底回收");
+      reapChildren(deps, st);
+      await waitChildrenGone(deps, st);
+      return finishStop(deps, st, opts); // 终验决定退出码：子进程没死透也不算成功
+    }
+    out("ℹ 端口侦察不可用，按启动记录（dsh.json）定位到 pid " + rec.pid + "——继续逐项复核身份");
+    pid = rec.pid;
   }
   if (own.state === "none") {
     out("✅ 端口 " + DSH_PORT + " 无监听——DSH 未在运行");
@@ -677,7 +1106,6 @@ async function cmdStop(deps, st, opts = {}) {
     await waitChildrenGone(deps, st); // 有界等待兜底回收生效，而不是发完 SIGTERM 就报成功
     return finishStop(deps, st, opts);
   }
-  const pid = own.pid;
   const trusted = trustedDshPaths(deps);
   if (trusted.size === 0) {
     err("✗ 无法核实 DSH 身份（找不到可信的 dsh 入口）——拒绝终止任何进程\n" +
@@ -686,13 +1114,16 @@ async function cmdStop(deps, st, opts = {}) {
     await waitChildrenGone(deps, st);
     return finishStop(deps, st, opts);
   }
-  const args = procArgs(deps, pid);
+  const argv0 = procArgv(deps, pid);
+  const args = argv0.join(" ");
   if (!isDshProcess(deps, args, trusted)) {
     err("✗ 端口 " + DSH_PORT + " 的属主不是 DSH，拒绝终止：pid " + pid + " → " + (args || "（未知命令行）") + "\n" +
       "  下一步：确认该进程是什么；若确属 DSH 残留，手动处理后再跑 dsh-web stop");
     if (opts.sheet !== false) out(renderCheatsheet());
     return 1;
   }
+  // PID 复用 token：SIGTERM 前记下 starttime（procfs 可用时），SIGKILL 前必须一致
+  const startedBefore = procfsOn(deps) ? procStarttime(deps, pid) : null;
   try { deps.kill(pid, "SIGTERM"); } catch { /* gone */ }
   let gone = false;
   for (const deadline = deps.now() + 5000; deps.now() < deadline;) {
@@ -701,13 +1132,23 @@ async function cmdStop(deps, st, opts = {}) {
   }
   if (!gone) {
     // SIGKILL 前重核身份：等待期间 PID 可能被复用给别人
-    const args2 = procArgs(deps, pid);
+    const args2 = procArgv(deps, pid).join(" ");
     if (!isDshProcess(deps, args2, trusted)) {
       err("✗ pid " + pid + " 在等待退出期间易主（现为：" + (args2 || "?") + "）——不升级 SIGKILL\n" +
         "  下一步：人工确认 pid " + pid + " 现属谁；DSH 若换 pid 重现，再跑 dsh-web stop");
       reapChildren(deps, st);
       await waitChildrenGone(deps, st);
       return finishStop(deps, st, opts);
+    }
+    if (startedBefore !== null) {
+      const startedNow = procStarttime(deps, pid);
+      if (startedNow === null || startedNow !== startedBefore) {
+        err("✗ pid " + pid + " 在等待退出期间易主（启动时间 " + startedBefore + " → " + (startedNow === null ? "不可读" : startedNow) + "）——不升级 SIGKILL\n" +
+          "  下一步：人工确认 pid " + pid + " 现属谁；DSH 若换 pid 重现，再跑 dsh-web stop");
+        reapChildren(deps, st);
+        await waitChildrenGone(deps, st);
+        return finishStop(deps, st, opts);
+      }
     }
     try { deps.kill(pid, "SIGKILL"); } catch { /* gone */ }
     out("（5s 未退出，已升级 SIGKILL）");
@@ -752,7 +1193,7 @@ async function cmdStatus(deps, st) {
   }
   const own = portOwner(deps, DSH_PORT);
   if (own.state === "error") {
-    lines.push("⚠ 无法确认端口 " + DSH_PORT + " 的属主（lsof 不可用）");
+    lines.push("⚠ 无法确认端口 " + DSH_PORT + " 的属主（lsof 与 /proc 均不可用）");
   } else if (own.state === "found") {
     const args = procArgs(deps, own.pid);
     lines.push(isDshProcess(deps, args)
