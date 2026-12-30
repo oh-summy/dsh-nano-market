@@ -179,11 +179,21 @@ function ensureLink(ctx, linkPath, target, ownStaleMarker = "", legacyTakeoverMa
 		} catch {
 			stale = "";
 		}
-		if (stale.includes(ownStaleMarker) && !existsSync(stale)) {
-			unlinkSync(linkPath);
-			symlinkSync(target, linkPath);
-			say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
-			return "created";
+		if (stale.includes(ownStaleMarker)) {
+			let sr = stale, tr = target;
+			try {
+				sr = realpathSync(stale);
+			} catch {}
+			try {
+				tr = realpathSync(target);
+			} catch {}
+			const dangling = !existsSync(stale);
+			if (dangling || sr !== tr) {
+				unlinkSync(linkPath);
+				symlinkSync(target, linkPath);
+				say(ctx, "info", dangling ? `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）` : `[dsh-remote] 更新插件命令链接到新版本目标 ${linkPath}（原指向 ${stale}）`);
+				return "created";
+			}
 		}
 	}
 	if (legacyTakeoverMarker && st.isSymbolicLink()) {
@@ -903,8 +913,8 @@ async function waitForGateListening(opts) {
 function computeRuntimePhase(input) {
 	if (input.stopping) return "stopping";
 	if (input.caddyAlive && input.tunnelAlive && input.hasUrl) return "running";
-	if (input.caddyAlive || input.tunnelAlive) return input.enabled || !input.failReason ? "starting" : "error";
-	if (input.failReason && input.enabled) return "error";
+	if (input.failReason && !input.hasUrl && input.enabled) return "error";
+	if (input.caddyAlive || input.tunnelAlive) return "starting";
 	return "stopped";
 }
 function computePhaseSnapshot() {
@@ -922,7 +932,7 @@ function computePhaseSnapshot() {
 * - 带 body `{enabled}` 时永远按请求值执行（幂等启动 {enabled:true} 在隧道已死、even persistedEnabled=true 时也会走 startTunnel 真正拉起，不会「点启动变成停」）；
 * - 无 body 的旧调用方（如旧版 harness/脚本）按标准开关翻转 `!persistedEnabled` 语义处理，保留「手动 toggle 停掉重拉」语义。
 */
-function resolveToggleTarget(requestedEnabled, actuallyRunning, persistedEnabled) {
+function resolveToggleTarget(requestedEnabled, persistedEnabled) {
 	if (requestedEnabled !== null) return requestedEnabled;
 	return !persistedEnabled;
 }
@@ -1486,7 +1496,7 @@ function startLoginServer(ctx) {
 					upstreamAlive();
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({
-						running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
+						running: !!(gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid) && currentUrl),
 						enabled: cfg.enabled === true,
 						phase: computePhaseSnapshot(),
 						url: currentUrl,
@@ -1621,8 +1631,7 @@ function startLoginServer(ctx) {
 							if (typeof parsed.enabled === "boolean") want = parsed.enabled;
 						} catch {}
 						await withLifecycleLock(async () => {
-							const actuallyRunning = Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid));
-							const target = resolveToggleTarget(want, actuallyRunning, cfg.enabled === true);
+							const target = resolveToggleTarget(want, cfg.enabled === true);
 							if (target) await startTunnel(ctx);
 							else stopTunnel(ctx);
 							if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志");
@@ -2077,7 +2086,7 @@ function armTunnelRespawn(ctx, g, delay) {
 		timers.delete(t);
 		if (tunnelRespawnTimer === t) tunnelRespawnTimer = null;
 		try {
-			if (!aliveRef() || cfg.autoRestart === false || g.dead || stopping) return;
+			if (!(fiberAlive?.() ?? false) || cfg.autoRestart === false || g.dead || stopping) return;
 			if (currentTunnelKind(cfg) === "named") spawnNamedCloudflared(ctx, g, { surface: false }).catch(() => {});
 			else spawnCloudflared(ctx, g);
 		} catch (err) {
@@ -2086,9 +2095,6 @@ function armTunnelRespawn(ctx, g, delay) {
 	}, delay);
 	tunnelRespawnTimer = t;
 	timers.add(t);
-}
-function aliveRef() {
-	return fiberAlive?.() ?? false;
 }
 function caddyErrorReason(path) {
 	const lines = tailFile(path, 8e3).split("\n");
@@ -2132,6 +2138,7 @@ function killChild(child) {
 	try {
 		process.kill(pid, "SIGKILL");
 	} catch {}
+	for (let i = 0; i < 10 && pidAlive(pid); i++) sleepSync(50);
 }
 function sleepSync(ms) {
 	try {
@@ -2301,6 +2308,7 @@ async function reapOrphans(ctx) {
 		} catch {}
 		if (pid > 0 && pidAlive(pid) && rec?.pid !== pid) rec = null;
 		if (pid > 0 && pidAlive(pid)) {
+			if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue;
 			if (verifyCandidateIdentity({
 				kind: name,
 				recordPid: pid,
@@ -2353,8 +2361,8 @@ async function reapOrphans(ctx) {
 		}
 		if (await terminateOwnedVerified(pid, isCf ? "cloudflared" : "caddy", ctx, "argv/fd 强归属匹配")) reapedCount++;
 	}
-	if (owned.length) await waitPortFree(GATE_PORT, 20);
-	if (!await waitPortFree(GATE_PORT)) throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关或未知进程在跑：请人工确认占用者后处理）— fail loud，不抢端口`);
+	if (reapedCount > 0) await waitPortFree(GATE_PORT, 15);
+	if (await portBusy(GATE_PORT) && !(gen.caddy?.pid && pidAlive(gen.caddy.pid))) throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关或未知进程在跑：请人工确认占用者后处理）— fail loud，不抢端口`);
 	if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
 function spawnHostWatchdog(ctx, g) {
@@ -2400,6 +2408,7 @@ function killCfLogin() {
 }
 function spawnCaddy(ctx, g) {
 	const alive = () => fiberAlive?.() ?? false;
+	if (g.caddy?.pid && pidAlive(g.caddy.pid)) return;
 	const caddyfile = join(RUN_DIR, "Caddyfile");
 	caddyStartedAt = Date.now();
 	try {
@@ -2490,6 +2499,7 @@ function spawnCaddy(ctx, g) {
 }
 function spawnCloudflared(ctx, g, opts = {}) {
 	const alive = () => fiberAlive?.() ?? false;
+	if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return;
 	let bootAnnounce = opts.boot === true;
 	if (urlTimer) {
 		clearInterval(urlTimer);
@@ -2675,6 +2685,7 @@ function ensureNamedTunnelReady(cfgNow, bin) {
 }
 async function spawnNamedCloudflared(ctx, g, opts = {}) {
 	const alive = () => fiberAlive?.() ?? false;
+	if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return;
 	let bootAnnounce = opts.boot === true;
 	const tunnelName = sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote";
 	const fixedUrl = "https://" + String(cfg.tunnelHostname || "").trim().toLowerCase();
@@ -2873,26 +2884,28 @@ function armStabilityTimer(ctx, g) {
 	timers.add(t);
 }
 async function startTunnel(ctx) {
-	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return;
+	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid)) return;
 	stopping = false;
 	stopInProgress = false;
 	const missing = ["cloudflared", "caddy"].filter((n) => binaryMissing(n, cfg));
 	if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
 	await reapOrphans(ctx);
 	if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
+	lastFailReason = "";
 	spawnCaddy(ctx, gen);
 	spawnHostWatchdog(ctx, gen);
 	if (!await waitForGateListening({
 		checkBusy: portBusy,
 		isAlive: () => !!gen.caddy?.pid && pidAlive(gen.caddy.pid) && gen.caddy.exitCode === null && hostAlive(),
 		port: GATE_PORT,
-		timeoutMs: 8e3
+		timeoutMs: 4e3
 	})) {
 		killChild(gen.caddy);
 		gen.caddy = null;
 		stopping = false;
 		throw new Error(`密码门（caddy）在超时内未能监听 ${GATE_PORT}——已取消隧道拉起，请查看 caddy 日志`);
 	}
+	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return;
 	if ((cfg.tunnelMode || "quick") === "named") await spawnNamedCloudflared(ctx, gen, { throwOnError: true });
 	else spawnCloudflared(ctx, gen);
 }

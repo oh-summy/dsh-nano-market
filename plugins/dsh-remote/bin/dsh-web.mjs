@@ -100,7 +100,7 @@ export function createDeps(overrides = {}) {
       s.setTimeout(1000, () => { s.destroy(); resolve(false); });
     })),
     pollTimeoutMs: overrides.pollTimeoutMs ?? 3000, // 单次状态轮询上限：凭据缝挂起时不吃掉整个等待预算
-    toggleTimeoutMs: overrides.toggleTimeoutMs ?? 20_000, // toggle 是命令不是轮询：reapOrphans 等端口+spawn 属合法耗时（实测 >4s）
+    toggleTimeoutMs: overrides.toggleTimeoutMs ?? 45_000, // toggle 是命令不是轮询：reapOrphans 等端口+spawn 属合法耗时（实测 >4s）
     sleep: overrides.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
     now: overrides.now ?? (() => performance.now()), // 单调时钟：Date.now 会受系统回拨影响
     out,
@@ -574,7 +574,8 @@ function isDshProcess(deps, args, trusted) {
 
 // ---------- 插件子进程兜底回收（issue #92：绝不凭进程名杀） ----------
 //
-// pid 文件两种格式都读：插件写的是纯数字（旧格式），JSON {pid, starttime} 是带校验信息的新格式。
+// 插件的 <name>.pid 固定写纯数字 pid（供 shell 看门狗用）；下方 JSON 分支仅为向前兼容防御（当前无生产者，
+// starttime 为 null 时身份核验依赖 uid + 实时完整 argv，核验不过绝不杀）。
 function readPidRecord(deps, file) {
   let text;
   try { text = String(deps.readFileSync(file, "utf8")).trim(); } catch { return null; }

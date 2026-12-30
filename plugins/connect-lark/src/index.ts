@@ -190,6 +190,15 @@ function loopbackOrigins(): string[] {
   return origins;
 }
 
+/** Issue #95：本机通讯录目录服务（9092）的允许 Origin 集合——绝不包含 opaque "null"，由 apply 与行为回归测试共用。 */
+export function directoryAllowedOrigins(ctx: AnyCtx): Set<string> {
+  const allowed = new Set<string>();
+  for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) {
+    if (candidate && candidate !== "null") allowed.add(candidate);
+  }
+  return allowed;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<Timed<T>> {
   return new Promise<Timed<T>>((resolve) => {
     let settled = false;
@@ -1274,10 +1283,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       //    Issue #95：绝不信任 "null"（沙箱页/本地文件/隐身窗口伪造的 Origin）——
       //    白名单只收真实页面来源，Origin: null 一律 403。
       try {
-        const allowed = new Set<string>();
-        for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) {
-          if (candidate) allowed.add(candidate);
-        }
+        const allowed = directoryAllowedOrigins(ctx); // Issue #95：统一由导出函数构造，杜绝 null origin
         directoryService = await startDirectoryService({
           allowedOrigins: allowed,
           directory: () => fetchDirectory((chan as any).rawClient),
@@ -1976,7 +1982,7 @@ export { cwdTag } from "./overrides.js";
 export { loadStates, saveStates, defaultStatePath, type ChatState, type ChatStateMap } from "./session-map.js";
 export { admitImage, buildImageContent, IMAGE_UNSUPPORTED_REPLY, downloadImageBounded, downloadInboundImage, MAX_IMAGE_BYTES, FEISHU_CDN_HOSTS } from "./images.js";
 export { RunManager } from "./run.js";
-export { fetchDirectoryUsers, listDirectoryUsers, formatDirectoryReason, describeUnresolvedUsers, DIRECTORY_HELP_URL_PREFIXES } from "./users.js";
+export { fetchDirectoryUsers, listDirectoryUsers, formatDirectoryReason, describeUnresolvedUsers } from "./users.js";
 export type { DirectoryUser, DirectoryResult, Directory, DirectoryHelpLink, DirectoryErrorDetail, DirectoryDiagnostic } from "./users.js";
 export { startDirectoryService, DIRECTORY_PORT } from "./directory-service.js";
 export type { DirectoryService } from "./directory-service.js";

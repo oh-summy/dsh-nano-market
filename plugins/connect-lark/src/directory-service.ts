@@ -24,20 +24,6 @@ export interface DirectoryServiceOptions {
   port?: number;
 }
 
-/**
- * 历史上的默认清单（仅作文档留存；运行时白名单由调用方按实例地址算出）。
- * Issue #95：不含 "null"——沙箱页/本地文件页会带 Origin: null，不能信任。
- */
-const DEFAULT_ORIGINS = [
-  "http://127.0.0.1:3080",
-  "http://localhost:3080",
-  "http://127.0.0.1:8080",
-  "http://localhost:8080",
-  "http://127.0.0.1:8083",
-  "http://localhost:8083",
-  "http://127.0.0.1:8084",
-  "http://localhost:8084",
-];
 
 export interface DirectoryService {
   port: number;

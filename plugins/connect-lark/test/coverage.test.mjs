@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { passesWhitelist, downloadInboundImage, MAX_IMAGE_BYTES, RunManager, resolveAgentModelOptions, createOrResumeAgent, fetchDirectoryUsers, listDirectoryUsers, startDirectoryService, formatDirectoryReason, describeUnresolvedUsers } from "../lib/index.mjs";
+import { passesWhitelist, downloadInboundImage, MAX_IMAGE_BYTES, RunManager, resolveAgentModelOptions, createOrResumeAgent, fetchDirectoryUsers, listDirectoryUsers, startDirectoryService, formatDirectoryReason, describeUnresolvedUsers, directoryAllowedOrigins } from "../lib/index.mjs";
 
 
 // ---- passesWhitelist ----
@@ -348,7 +348,7 @@ test("fetchDirectoryUsers follows page_token so pages do not repeat", async () =
 test("directory service never trusts Origin: null (Issue #95)", async () => {
   const service = await startDirectoryService({
     directory: async () => ({ ok: true, users: [], chats: [] }),
-    allowedOrigins: new Set(["http://127.0.0.1:3080"]),
+    allowedOrigins: directoryAllowedOrigins({}), // 走 apply 共用的生产构造函数，不自造白名单（否则旧代码也绿）
     port: 0,
   });
   try {

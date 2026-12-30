@@ -24,6 +24,8 @@ const API_BASE = location.port === "3080" ? "http://127.0.0.1:9091" : "";
 function rcApi(path, options) {
   // 默认 8s 超时：条目重启时 9091 短暂下线，socket 半开会让无超时的 fetch 挂到浏览器上限
   const opts = { credentials: "include", ...options };
+  // 启停含 Caddy 就绪与 named 预检，单独给 30s 超时避免 8s 误报失败但服务端随后成功（S3-M1）
+  if (String(path) === "/rc-api/toggle" && !opts.signal) opts.signal = AbortSignal.timeout(30000);
   if (!opts.signal) opts.signal = AbortSignal.timeout(8000);
   return fetch(API_BASE + path, opts).then(async (res) => {
     const json = await res.json().catch(() => ({}));

@@ -747,6 +747,7 @@ var RunManager = class {
 			this.opts.followup(agent, this.opts.buildMessage(content, source));
 			return slot;
 		} catch (error) {
+			slot.pendingSessionId = "";
 			this.cleanup(chatId);
 			slot.state = "idle";
 			slot.streamDone?.();
@@ -866,7 +867,7 @@ var RunManager = class {
 	* @param handle 要释放的 handle（调用方保证非空）
 	* @param fromSessionId 该 handle 所属的会话 id
 	* @param excludeChatId 持有者的 chatId（移交目标不找自己）
-	* @returns true = 已移交；false = 已 dispose 或无需处理
+	* @returns 三态字符串："transferred" = 已移交其它共用 slot；"disposed" = 已安全销毁；"kept" = 仍被其它 slot 引用未动
 	*/
 	async releaseSharedHandle(handle, fromSessionId, excludeChatId) {
 		const sharers = [...this.slots.values()].filter((slot) => slot.chatId !== excludeChatId && (slot.sessionId || slot.pendingSessionId) === fromSessionId);
@@ -1585,6 +1586,12 @@ function loopbackOrigins() {
 	const origins = [];
 	for (let port = 3e3; port <= 9200; port++) origins.push("http://127.0.0.1:" + String(port), "http://localhost:" + String(port));
 	return origins;
+}
+/** Issue #95：本机通讯录目录服务（9092）的允许 Origin 集合——绝不包含 opaque "null"，由 apply 与行为回归测试共用。 */
+function directoryAllowedOrigins(ctx) {
+	const allowed = /* @__PURE__ */ new Set();
+	for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) if (candidate && candidate !== "null") allowed.add(candidate);
+	return allowed;
 }
 function withTimeout(promise, ms) {
 	return new Promise((resolve) => {
@@ -2549,10 +2556,8 @@ function apply(ctx, config = {}) {
 			}
 			if (!currentAlive()) return;
 			try {
-				const allowed = /* @__PURE__ */ new Set();
-				for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) if (candidate) allowed.add(candidate);
 				directoryService = await startDirectoryService({
-					allowedOrigins: allowed,
+					allowedOrigins: directoryAllowedOrigins(ctx),
 					directory: () => fetchDirectory(chan.rawClient)
 				});
 				ctx.logger?.info?.("[connect-lark] user directory on 127.0.0.1:" + directoryService.port);
@@ -3196,4 +3201,4 @@ const CONTRACT_NOTES = {
 	whitelistFailClosed: "accessMode=app (default) defers to the Feishu app scope; accessMode=list allows only the grants plus the tenant manager",
 	streaming: "channel.stream(to, { markdown: async (c) => { c.append(delta) } }) — SDK-owned CardKit"
 };
-export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_HELP_URL_PREFIXES, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, applyOwnedPermissionToAgent, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, describeUnresolvedUsers, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, formatDirectoryReason, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, resolvePermissionAction, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };
+export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, applyOwnedPermissionToAgent, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, describeUnresolvedUsers, directoryAllowedOrigins, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, formatDirectoryReason, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, resolvePermissionAction, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };

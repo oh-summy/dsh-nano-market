@@ -273,6 +273,7 @@ export class RunManager {
       this.opts.followup(agent, this.opts.buildMessage(content, source));
       return slot;
     } catch (error) {
+      slot.pendingSessionId = ""; // S1-⑥：失败路径也清空，防后续 releaseSharedHandle 误把空闲槽当共用者
       this.cleanup(chatId);
       slot.state = "idle";
       slot.streamDone?.();
@@ -376,7 +377,7 @@ export class RunManager {
    * @param handle 要释放的 handle（调用方保证非空）
    * @param fromSessionId 该 handle 所属的会话 id
    * @param excludeChatId 持有者的 chatId（移交目标不找自己）
-   * @returns true = 已移交；false = 已 dispose 或无需处理
+   * @returns 三态字符串："transferred" = 已移交其它共用 slot；"disposed" = 已安全销毁；"kept" = 仍被其它 slot 引用未动
    */
   async releaseSharedHandle(handle: NonNullable<RunSlot["handle"]>, fromSessionId: string, excludeChatId?: string): Promise<"transferred" | "disposed" | "kept"> {
     // sharer 匹配同时看已落地 sessionId 与在途 pendingSessionId（防 B 正在 resolveAgent(S) 时 A 释放 handle 误判无共用者）

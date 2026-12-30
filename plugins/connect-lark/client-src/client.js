@@ -1115,6 +1115,7 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
         chats: [],
         manager: null,
         reason: (error && error.message) || "directory unavailable",
+        code: null,
         detail: null,
         unresolvedCount: 0,
       });

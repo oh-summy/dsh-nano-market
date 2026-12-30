@@ -68,16 +68,17 @@ test("verifyCandidateIdentity：PID 复用 startToken 不符不杀；通用 clou
 });
 
 test("resolveToggleTarget：body 指定优先（幂等）；bodyless 保持标准翻转兼容旧调用方手动停止", () => {
-  assert.equal(resolveToggleTarget(true, false, false), true);
-  assert.equal(resolveToggleTarget(false, true, true), false);
-  assert.equal(resolveToggleTarget(true, false, true), true, "{enabled:true} 幂等启动：持久化 enabled=true 但进程死了也返回 true 真正拉起");
-  assert.equal(resolveToggleTarget(null, false, true), false, "无 body 按持久化开关翻转：true→false 实现手动停止");
-  assert.equal(resolveToggleTarget(null, true, false), true, "无 body 翻转：false→true");
+  assert.equal(resolveToggleTarget(true, false), true);
+  assert.equal(resolveToggleTarget(false, true), false);
+  assert.equal(resolveToggleTarget(true, true), true, "{enabled:true} 幂等启动：持久化 enabled=true 但进程死了也返回 true 真正拉起");
+  assert.equal(resolveToggleTarget(null, true), false, "无 body 按持久化开关翻转：true→false 实现手动停止");
+  assert.equal(resolveToggleTarget(null, false), true, "无 body 翻转：false→true");
 });
 
 test("computeRuntimePhase：启动中不冒充 running，named 预检失败为 error，停止为 stopped", () => {
   assert.equal(computeRuntimePhase({ enabled: false, caddyAlive: false, tunnelAlive: false, hasUrl: false }), "stopped");
   assert.equal(computeRuntimePhase({ enabled: true, caddyAlive: true, tunnelAlive: true, hasUrl: false }), "starting");
+  assert.equal(computeRuntimePhase({ enabled: true, caddyAlive: true, tunnelAlive: true, hasUrl: false, failReason: "45s 内未捕获到隧道地址" }), "error", "URL 超时无地址进入 error 而非永远 starting");
   assert.equal(computeRuntimePhase({ enabled: true, caddyAlive: true, tunnelAlive: true, hasUrl: true }), "running");
   assert.equal(computeRuntimePhase({ enabled: true, caddyAlive: false, tunnelAlive: false, hasUrl: false, failReason: "固定隧道未授权" }), "error");
   assert.equal(computeRuntimePhase({ enabled: false, caddyAlive: false, tunnelAlive: false, hasUrl: false, stopping: true }), "stopping");

@@ -208,11 +208,20 @@ function ensureLink(ctx: AnyCtx, linkPath: string, target: string, ownStaleMarke
   if (ownStaleMarker && st.isSymbolicLink()) {
     let stale = "";
     try { stale = String(readlinkSync(linkPath)); } catch { stale = ""; }
-    if (stale.includes(ownStaleMarker) && !existsSync(stale)) {
-      unlinkSync(linkPath);
-      symlinkSync(target, linkPath);
-      say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
-      return "created";
+    // S3-m2：本插件自有软链（目标串含 marker）若悬空或 realpath 指向旧版本目录（pnpm store 旧目录仍在），升级到新目标；外来软链不动
+    if (stale.includes(ownStaleMarker)) {
+      let sr = stale, tr = target;
+      try { sr = realpathSync(stale); } catch {}
+      try { tr = realpathSync(target); } catch {}
+      const dangling = !existsSync(stale);
+      if (dangling || sr !== tr) {
+        unlinkSync(linkPath);
+        symlinkSync(target, linkPath);
+        say(ctx, "info", dangling
+          ? `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`
+          : `[dsh-remote] 更新插件命令链接到新版本目标 ${linkPath}（原指向 ${stale}）`);
+        return "created";
+      }
     }
   }
   if (legacyTakeoverMarker && st.isSymbolicLink()) {
@@ -979,8 +988,9 @@ export function computeRuntimePhase(input: {
 }): "stopped" | "starting" | "running" | "error" | "stopping" {
   if (input.stopping) return "stopping";
   if (input.caddyAlive && input.tunnelAlive && input.hasUrl) return "running";
-  if (input.caddyAlive || input.tunnelAlive) return input.enabled || !input.failReason ? "starting" : "error";
-  if (input.failReason && input.enabled) return "error";
+  // Issue #33 验收：URL 超时等故障未拿到地址时进入 error
+  if (input.failReason && !input.hasUrl && input.enabled) return "error";
+  if (input.caddyAlive || input.tunnelAlive) return "starting";
   return "stopped";
 }
 
@@ -1000,9 +1010,8 @@ function computePhaseSnapshot(): string {
  * - 带 body `{enabled}` 时永远按请求值执行（幂等启动 {enabled:true} 在隧道已死、even persistedEnabled=true 时也会走 startTunnel 真正拉起，不会「点启动变成停」）；
  * - 无 body 的旧调用方（如旧版 harness/脚本）按标准开关翻转 `!persistedEnabled` 语义处理，保留「手动 toggle 停掉重拉」语义。
  */
-export function resolveToggleTarget(requestedEnabled: boolean | null, actuallyRunning: boolean, persistedEnabled: boolean): boolean {
+export function resolveToggleTarget(requestedEnabled: boolean | null, persistedEnabled: boolean): boolean {
   if (requestedEnabled !== null) return requestedEnabled;
-  void actuallyRunning;
   return !persistedEnabled;
 }
 
@@ -1552,7 +1561,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           void upstreamAlive(); // 后台刷新上游可达性（不阻塞本响应）
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
-            running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
+            running: !!(gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid) && currentUrl), // Issue #33：双进程存活且已捕获 URL 才 true
             enabled: cfg.enabled === true,
             phase: computePhaseSnapshot(),
             url: currentUrl,
@@ -1691,8 +1700,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             } catch { /* 没有 body 或不是 JSON → 按翻转 */ }
             // Issue #33：toggle 与 boot(autoStart) 走同一条 Promise 串行队列，消除 autoStart↔toggle 并发双拉窗口。
             await withLifecycleLock(async () => {
-              const actuallyRunning = Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid));
-              const target = resolveToggleTarget(want, actuallyRunning, cfg.enabled === true);
+              const target = resolveToggleTarget(want, cfg.enabled === true);
               if (target) await startTunnel(ctx);
               else stopTunnel(ctx);
               if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志"); // await 后重查（审查 #48）
@@ -2075,7 +2083,7 @@ function armTunnelRespawn(ctx: AnyCtx, g: GenState, delay: number): void {
     timers.delete(t);
     if (tunnelRespawnTimer === t) tunnelRespawnTimer = null;
     try {
-      if (!aliveRef() || cfg.autoRestart === false || g.dead || stopping) return;
+      if (!(fiberAlive?.() ?? false) || cfg.autoRestart === false || g.dead || stopping) return;
       if (currentTunnelKind(cfg) === "named") {
         void spawnNamedCloudflared(ctx, g, { surface: false }).catch(() => {});
       } else {
@@ -2089,7 +2097,6 @@ function armTunnelRespawn(ctx: AnyCtx, g: GenState, delay: number): void {
   timers.add(t);
 }
 
-function aliveRef(): boolean { return fiberAlive?.() ?? false; }
 
 // caddy 的错误行是结构化 JSON：{"level":"error","logger":"http.log.error","msg":"..."}。
 // 注意：access log 写在**另一个文件**（RUN_DIR/access.log），caddy.log 里没有请求内容，
@@ -2118,19 +2125,6 @@ function waitPortFree(port: number, tries = 10): Promise<boolean> {
   });
 }
 
-function procName(pid: number): string {
-  try {
-    const out = spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" });
-    const n = (out.stdout || "").trim().split("/").pop() || "";
-    if (n) return n;
-  } catch { /* ps 不可用 → 走 /proc */ }
-  try {
-    const comm = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
-    if (comm) return comm;
-  } catch { /* ignore */ }
-  const argv = procArgvTokens(pid);
-  return argv?.[0] ? (argv[0].split("/").pop() || "") : "";
-}
 
 function readPid(name: string): number {
   try { return Number(readFileSync(join(RUN_DIR, name + ".pid"), "utf8").trim()); } catch { return 0; }
@@ -2142,9 +2136,11 @@ function killChild(child: ChildProcess | null): void {
   const pid = child?.pid;
   if (!pid) return;
   try { process.kill(pid, "SIGTERM"); } catch { return; } // 已经没了
-  sleepSync(300); // 给它优雅退出的时间（只阻塞关停路径，不占事件循环线程）
+  sleepSync(300);
   if (!pidAlive(pid)) return;
   try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  // Issue #33 验收：SIGKILL 后有界等待真实退出（最多再等 500ms），调用方随后删记录时已退出
+  for (let i = 0; i < 10 && pidAlive(pid); i++) sleepSync(50);
 }
 
 // 同步小睡（仅关停路径用）：Atomics.wait 会**阻塞事件循环**（复审 P2-8：旧注释写错了）。
@@ -2317,6 +2313,7 @@ async function reapOrphans(ctx: AnyCtx): Promise<void> {
     try { rec = parsePidRecord(readFileSync(join(RUN_DIR, name + ".owner.json"), "utf8")); } catch { /* absent */ }
     if (pid > 0 && pidAlive(pid) && rec?.pid !== pid) rec = null; // owner 文件属于别的 pid（如记录滞后），仅当辅助不盲信
     if (pid > 0 && pidAlive(pid)) {
+      if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // S3-B1：本代正在使用的进程绝不是孤儿，绝不回收自己
       const ok = verifyCandidateIdentity({
         kind: name,
         recordPid: pid,
@@ -2370,8 +2367,9 @@ async function reapOrphans(ctx: AnyCtx): Promise<void> {
     const ok = await terminateOwnedVerified(pid, isCf ? "cloudflared" : "caddy", ctx, "argv/fd 强归属匹配");
     if (ok) reapedCount++;
   }
-  if (owned.length) await waitPortFree(GATE_PORT, 20);
-  if (!(await waitPortFree(GATE_PORT))) {
+  if (reapedCount > 0) await waitPortFree(GATE_PORT, 15);
+  // S3-B1 配套：端口被本代自己的密码门监听不是「外来占用」（自愈重启路径），仅 foreign 占用才 fail loud
+  if ((await portBusy(GATE_PORT)) && !(gen.caddy?.pid && pidAlive(gen.caddy.pid))) {
     throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关或未知进程在跑：请人工确认占用者后处理）— fail loud，不抢端口`);
   }
   if (!gen.server) await waitPortFree(LOGIN_PORT);
@@ -2425,6 +2423,7 @@ function killCfLogin(): void {
 
 function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.caddy?.pid && pidAlive(g.caddy.pid)) return; // 幂等（S3-B1/M2 根治）：本代密码门已存活绝不重复拉起
   const caddyfile = join(RUN_DIR, "Caddyfile");
   caddyStartedAt = Date.now();
   // 原子写：宿主在写一半时被杀 → 截断的 Caddyfile 会让下次启动用坏配置（复审 B-P2-10）
@@ -2486,6 +2485,7 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
 
 function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {}): void {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return; // 幂等（S3-B1/M2 根治）：本代隧道已存活绝不重复拉起
   let bootAnnounce = opts.boot === true; // DSH 本体启动带起的第一次推送：标题用「DSH 已启动」（蓝色），与手动开启区分
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   const logFile = join(RUN_DIR, "cloudflared.log");
@@ -2640,6 +2640,7 @@ export function ensureNamedTunnelReady(cfgNow: Config, bin: string): NamedPrefli
 
 async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean; throwOnError?: boolean; surface?: boolean } = {}): Promise<void> {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return; // 幂等（S3-B1/M2 根治）：本代隧道已存活绝不重复拉起
   let bootAnnounce = opts.boot === true;
   const tunnelName = sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote";
   const fixedUrl = "https://" + String(cfg.tunnelHostname || "").trim().toLowerCase();
@@ -2817,7 +2818,7 @@ function armStabilityTimer(ctx: AnyCtx, g: GenState): void {
 // ---------- 命令式启停（toggle 用；不动 profile = 不触发条目重启） ----------
 
 async function startTunnel(ctx: AnyCtx): Promise<void> {
-  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 已在跑（双击防抖）
+  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid)) return; // 门与隧道都活着才早退（S3-m1）
   stopping = false;
   stopInProgress = false;
   // 组件缺失 = 明确报错引导安装（负责人 2026-12-16 要求：首次配置时一起装好），而不是 spawn ENOENT 的天书
@@ -2827,6 +2828,7 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
   // await 期间宿主可能已经关停：这时再 spawn 出来的子进程没人持有句柄 → 永远不会被回收，
   // 还会占着 4080（复审 B-P0-3）
   if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
+  lastFailReason = ""; // 新一次手动启动清掉上次失败原因，避免新启动误显成 error
   spawnCaddy(ctx, gen);
   spawnHostWatchdog(ctx, gen); // 宿主崩溃时收掉隧道/密码门（先于隧道拉起：pid 文件是它运行时才读的）
   // Issue #33：先等 Caddy 监听就绪或确认退出，再起 cloudflared 指向门（避免门没起来隧道空转）
@@ -2834,7 +2836,7 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
     checkBusy: portBusy,
     isAlive: () => !!gen.caddy?.pid && pidAlive(gen.caddy.pid) && gen.caddy.exitCode === null && hostAlive(),
     port: GATE_PORT,
-    timeoutMs: 8000,
+    timeoutMs: 4000, // 真实 Caddy 本地监听毫秒级；4s 足够且不拖垮上层超时预算（S3-M1）
   });
   if (!gateUp) {
     // 只收自己这一代尚未就绪的 Caddy，绝不调 stopTunnel 置全局 stopping（否则会压掉 Caddy close 回调的故障通知）
@@ -2843,6 +2845,7 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
     stopping = false;
     throw new Error(`密码门（caddy）在超时内未能监听 ${GATE_PORT}——已取消隧道拉起，请查看 caddy 日志`);
   }
+  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 修门后隧道原本活着：不重拉第二个隧道
   // 模式分发：quick = 原样；named = 先预检（授权/域名/建隧道/DNS/config）再拉起，
   // 预检失败向上抛——toggle 的 500 会把人话错误带回管理页
   if ((cfg.tunnelMode || "quick") === "named") {
