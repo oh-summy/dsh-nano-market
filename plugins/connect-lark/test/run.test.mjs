@@ -401,3 +401,80 @@ test("RunManager: evictOldest still reclaims expired slots on completion", async
   assert.equal(mgr.getSlot("chat-expired"), undefined, "expired slot should be evicted");
   assert.ok(mgr.getSlot("chat-new"), "new slot should exist");
 });
+
+
+// ---- Issue #96：两 chat 共用同一 sessionId 时，释放 handle 不得 dispose 共享 agent ----
+
+function makeSharedSessionManager(handleFor) {
+  let disposed = 0;
+  const handle = { dispose: async () => { disposed++; } };
+  const mgr = new RunManager({
+    resolveAgent: async (chatId) => ({ agent: { id: "shared-agent" }, sessionId: "shared", handle: handleFor(chatId, handle) }),
+    buildMessage: () => ({ id: "m" }),
+    subscribe: () => () => {},
+    followup: () => {},
+  });
+  return { mgr, handle, disposeCount: () => disposed };
+}
+
+test("RunManager: TTL eviction transfers a shared handle instead of disposing it (Issue #96)", async () => {
+  const { mgr, handle, disposeCount } = makeSharedSessionManager((chatId, h) => (chatId === "chat-a" ? h : null));
+  // A 创建会话并持有唯一 handle；complete 后 B 通过「对话」下拉绑定同一 sessionId，
+  // 经 createOrResumeAgent 复用 live agent → B 的 handle 为 null。
+  await mgr.start("chat-a", "hello", { kind: "user" });
+  await mgr.complete("chat-a");
+  await mgr.start("chat-b", "hello", { kind: "user" });
+  assert.equal(mgr.getSlot("chat-b").handle, null);
+  // 触发 A 的 TTL 驱逐（把 lastActiveAt 拨回 20 分钟前，再让任一 slot 走 complete 触发清理）
+  mgr.getSlot("chat-a").lastActiveAt = Date.now() - 20 * 60 * 1000;
+  await mgr.complete("chat-b");
+  // handle 绝不能 dispose——B 还在这个共享 agent 上跑
+  assert.equal(disposeCount(), 0, "shared handle must not be disposed while another slot uses the session");
+  // 且 handle 已移交给 B
+  assert.equal(mgr.getSlot("chat-a"), undefined, "expired slot is removed");
+  assert.equal(mgr.getSlot("chat-b").handle, handle, "handle transferred to the remaining slot");
+});
+
+test("RunManager: evicting the only holder of a session still disposes its handle (Issue #96)", async () => {
+  const { mgr, disposeCount } = makeSharedSessionManager((chatId, h) => h);
+  await mgr.start("chat-a", "hello", { kind: "user" });
+  await mgr.complete("chat-a");
+  await mgr.start("chat-x", "hello", { kind: "user" });
+  mgr.getSlot("chat-x").sessionId = "other-session";
+  mgr.getSlot("chat-a").lastActiveAt = Date.now() - 20 * 60 * 1000;
+  await mgr.complete("chat-x");
+  // 没有任何其它 slot 共用该会话 → 正常 dispose 一次，资源不泄漏
+  assert.equal(disposeCount(), 1);
+  assert.equal(mgr.getSlot("chat-a"), undefined);
+});
+
+test("RunManager: disposeAll disposes a shared handle exactly once (Issue #96)", async () => {
+  // 两个 slot 都持有同一个 handle 对象（同一 live agent 的同一 handle）
+  const { mgr, handle, disposeCount } = makeSharedSessionManager((chatId, h) => h);
+  await mgr.start("chat-a", "hello", { kind: "user" });
+  await mgr.complete("chat-a");
+  await mgr.start("chat-b", "hello", { kind: "user" });
+  assert.equal(mgr.getSlot("chat-a").handle, handle);
+  assert.equal(mgr.getSlot("chat-b").handle, handle);
+  await mgr.disposeAll();
+  assert.equal(disposeCount(), 1, "a handle shared by two slots must be disposed exactly once");
+  assert.equal(mgr.list().length, 0);
+});
+
+test("RunManager: releaseSharedHandle neither transfers nor disposes when every sharer holds a handle", async () => {
+  const { mgr, handle, disposeCount } = makeSharedSessionManager(() => null);
+  await mgr.start("chat-a", "hello", { kind: "user" });
+  await mgr.complete("chat-a");
+  await mgr.start("chat-b", "hello", { kind: "user" });
+  // 手工构造「共用者全都有 handle」的形态
+  let handleADisposed = 0;
+  const handleA = { dispose: async () => { handleADisposed++; } };
+  const handleB = { dispose: async () => {} };
+  mgr.getSlot("chat-a").handle = handleA;
+  mgr.getSlot("chat-b").handle = handleB;
+  const transferred = await mgr.releaseSharedHandle(handleA, "shared", "chat-a");
+  assert.equal(transferred, false);
+  assert.equal(handleADisposed, 0, "handle with a live sharer must never be disposed");
+  assert.equal(mgr.getSlot("chat-a").handle, handleA, "nothing to transfer to — keep it where it is");
+  assert.equal(mgr.getSlot("chat-b").handle, handleB);
+});

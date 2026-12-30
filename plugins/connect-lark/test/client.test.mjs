@@ -527,3 +527,110 @@ test("Web permissionOptions defaults match host-registered presets (no read-only
   }
 });
 
+
+// ---- Issue #42：目录诊断与 unresolved 的 UI 渲染 ----
+
+function collectLinks(node, out = []) {
+  if (node === null || node === undefined || typeof node === "boolean") return out;
+  if (Array.isArray(node)) { for (const item of node) collectLinks(item, out); return out; }
+  if (typeof node !== "object") return out;
+  if (node.type === "a") out.push(node);
+  collectLinks(node.props?.children, out);
+  return out;
+}
+
+test("client zh/en dictionaries stay key-aligned (Issue #42 diagnostic keys)", () => {
+  const { exports } = loadClient();
+  let registered;
+  const ctx = {
+    remote: {
+      session: { modelCatalog: async () => ({ ok: true, value: { groups: [], failures: [] } }) },
+      directoryPicker: { list: async () => ({ ok: true, value: { path: "/tmp" } }) },
+      credentials: { set: async () => ({ ok: true }) },
+    },
+    workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+    locale: {
+      bind: () => (key) => key,
+      register: (ns, dict) => { registered = dict; },
+    },
+    configForms: {
+      get: () => ({ getSnapshot: () => ({ value: {} }) }),
+      whileServed: (ids, register) => register(new Set(ids)),
+    },
+    slots: {
+      inject: () => () => {},
+      register: (options, component) => ({ options, component }),
+    },
+    effect: (fn) => fn(),
+    get(name) { return name === "workspaces" ? this.workspaces : undefined; },
+  };
+  exports.apply(ctx);
+  assert.ok(registered, "apply must register the locale dictionaries");
+  assert.deepEqual(Object.keys(registered.zh).sort(), Object.keys(registered.en).sort(), "zh and en keys must match exactly");
+  for (const key of ["directoryDetailLabel", "directoryHelpsLabel", "directoryUnresolvedNote"]) {
+    assert.ok(registered.zh[key], "zh dictionary has " + key);
+    assert.ok(registered.en[key], "en dictionary has " + key);
+  }
+  assert.ok(registered.zh.directoryUnresolvedNote.includes("{n}"), "unresolved note carries the {n} placeholder");
+  assert.ok(registered.en.directoryUnresolvedNote.includes("{n}"));
+});
+
+test("directory diagnostics render the reason and whitelist only official help links (Issue #42)", () => {
+  const { exports } = loadClient();
+  assert.equal(exports.isOfficialHelpUrl("https://open.feishu.cn/document/help"), true);
+  assert.equal(exports.isOfficialHelpUrl("https://open.larksuite.com/document/help"), true);
+  assert.equal(exports.isOfficialHelpUrl("javascript:alert(1)"), false);
+  assert.equal(exports.isOfficialHelpUrl("https://evil.example.com/doc"), false);
+  assert.equal(exports.isOfficialHelpUrl("http://open.feishu.cn/doc"), false);
+
+  const nodes = exports.directoryDiagnosticNodes({
+    reason: "通讯录数据权限范围（可见部门/人员范围）不足（原始错误：code 40004 no dept authority error）",
+    detail: { logId: "log-9", helps: [
+      { description: "配置通讯录数据权限", url: "https://open.feishu.cn/document/configure-app-data-permissions" },
+      { url: "javascript:alert(1)" },
+      { description: "不信任的说明", url: "https://evil.example.com/doc" },
+    ] },
+  }, (key) => key);
+  const text = collectText(nodes).join(" ");
+  assert.match(text, /directoryDetailLabel/);
+  assert.match(text, /40004/, "structured reason text is rendered");
+  assert.match(text, /directoryHelpsLabel/);
+  assert.match(text, /配置通讯录数据权限/);
+  // 不信任的 URL 绝不渲染为链接（整个子树里都不得出现）
+  assert.equal(collectLinks(nodes).length, 1, "only the whitelisted link is an anchor");
+  assert.equal(collectLinks(nodes)[0].props.href, "https://open.feishu.cn/document/configure-app-data-permissions");
+  assert.equal(collectLinks(nodes)[0].props.target, "_blank");
+  assert.equal(collectLinks(nodes)[0].props.rel, "noreferrer");
+  assert.doesNotMatch(text, /javascript:alert(1)/);
+  assert.doesNotMatch(text, /evil.example.com/);
+});
+
+test("directory unavailable note keeps the generic hint plus the structured reason (Issue #42)", () => {
+  const { exports } = loadClient();
+  const node = exports.directoryUnavailableNode(
+    { reason: "HTTP 403", detail: { helps: [{ url: "https://open.feishu.cn/document/faq" }] } },
+    (key) => key,
+  );
+  const text = collectText(node).join(" ");
+  assert.match(text, /directoryUnavailable/, "generic hint stays as the heading");
+  assert.match(text, /directoryDetailLabel/);
+  assert.match(text, /HTTP 403/);
+  assert.match(text, /directoryHelpsLabel/);
+  assert.equal(collectLinks(node).length, 1);
+
+  // 无诊断信息时（网络失败等）只剩标题，不编造内容
+  const bare = exports.directoryUnavailableNode({ reason: "", detail: null }, (key) => key);
+  assert.match(collectText(bare).join(" "), /directoryUnavailable/);
+  assert.doesNotMatch(collectText(bare).join(" "), /directoryDetailLabel/);
+});
+
+test("unresolved note renders the honest per-count message (Issue #42)", () => {
+  const { exports } = loadClient();
+  const node = exports.unresolvedNoteNode(3, (key) => key);
+  const text = collectText(node).join(" ");
+  assert.match(text, /directoryUnresolvedNote/);
+  assert.equal(text.includes("{n}"), false, "the {n} placeholder must be substituted");
+  // t=k=>k 时键名串里没有 {n}，用真实字典再验一次替换
+  const withReal = exports.unresolvedNoteNode(3, (key) => (key === "directoryUnresolvedNote" ? "找到 {n} 条成员记录缺少 open_id" : key));
+  assert.match(collectText(withReal).join(" "), /找到 3 条成员记录缺少 open_id/);
+});

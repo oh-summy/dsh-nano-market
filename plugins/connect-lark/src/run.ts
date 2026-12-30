@@ -347,8 +347,39 @@ export class RunManager {
     const slot = this.slots.get(chatId);
     if (!slot) return;
     this.cleanup(chatId);
-    if (slot.handle) { await Promise.resolve(slot.handle.dispose()).catch(() => {}); }
+    if (slot.handle) await this.releaseSharedHandle(slot.handle, slot.sessionId, chatId);
     this.slots.delete(chatId);
+  }
+
+  /**
+   * 释放一个 agent handle：先检查同会话是否还有其它 slot 在用（Issue #96）。
+   *
+   * 两个 chat 绑定同一 sessionId（「对话」下拉复用同一会话）时，后绑定的 slot
+   * 经 createOrResumeAgent 复用 live agent、handle 为 null——唯一的 handle 留在
+   * 先创建的 slot 上。此时直接 dispose() 会停掉共享 agent，杀掉另一端正在运行
+   * 的回合，且对方 slot 从此持有死 agent。因此：
+   *   - 有其它 slot 共用该会话 → 移交给其中第一个没有 handle 的 slot，绝不 dispose；
+   *   - 共用者全都有 handle → 不移交也不 dispose（各自的 handle 各自管）；
+   *   - 没有任何其它共用者 → 才真正 dispose（资源不泄漏）。
+   *
+   * @param handle 要释放的 handle（调用方保证非空）
+   * @param fromSessionId 该 handle 所属的会话 id
+   * @param excludeChatId 持有者的 chatId（移交目标不找自己）
+   * @returns true = 已移交；false = 已 dispose 或无需处理
+   */
+  async releaseSharedHandle(handle: NonNullable<RunSlot["handle"]>, fromSessionId: string, excludeChatId?: string): Promise<boolean> {
+    const sharers = [...this.slots.values()].filter((slot) =>
+      slot.chatId !== excludeChatId && slot.sessionId === fromSessionId);
+    if (sharers.length === 0) {
+      await Promise.resolve(handle.dispose()).catch(() => {});
+      return false;
+    }
+    const target = sharers.find((slot) => !slot.handle);
+    if (target) {
+      target.handle = handle;
+      return true;
+    }
+    return false;
   }
 
   /** Wait for in-flight runs to settle before teardown.
@@ -397,14 +428,21 @@ export class RunManager {
     }
     // Clean up subscriptions for all slots.
     for (const chatId of this.slots.keys()) this.cleanup(chatId);
+    // Issue #96：两 slot 共用同一 sessionId 时 handle 是同一个对象——按身份去重，
+    // 保证每个 handle 恰好 dispose 一次（不重复、不遗漏）。
+    const handles = new Set<NonNullable<RunSlot["handle"]>>();
     for (const slot of this.slots.values()) {
+      if (slot.handle) { handles.add(slot.handle); slot.handle = null; }
+    }
+    for (const handle of handles) {
       try {
-        if (slot.handle) await slot.handle.dispose();
+        await handle.dispose();
       } catch (e) {
         failures.push(e as Error);
       }
+    }
+    for (const slot of this.slots.values()) {
       slot.state = "idle";
-      slot.handle = null;
       slot.cancelController = null;
     }
     this.slots.clear();

@@ -335,6 +335,8 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
   return {
     calls, agent, config,
     clearLiveAgents: () => { liveAgents.clear(); },
+    // 直接暴露注册表 map：测试可精确删除某个 sessionId（模拟宿主侧销毁/替换，Issue #96）
+    liveAgents,
     reloadPlugin,
     // 等 per-chat 状态文件落地（applyDimState 同步写，但保险起见轮询）
     async waitForState(match) {
@@ -462,6 +464,22 @@ test("apply: workspace switch updates defaultPath, disposes old handle, rebuilds
     await h.endTurn();
     assert.equal(h.calls.disposes.length, 1, "old handle disposed on workspace switch (idle path)");
     assert.equal(h.calls.creates.at(-1).meta.cwd, "/tmp/b", "fresh session born in the new workspace");
+  } finally { await h.dispose(); }
+});
+
+test("apply: fast path falls through to re-create when the registry no longer holds the agent (Issue #96)", async () => {
+  const h = await makeSettingsHarness();
+  try {
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hello" });
+    await h.endTurn();
+    assert.equal(h.calls.creates.length, 1);
+    const sid = h.calls.creates[0].sessionId;
+    // 模拟宿主侧销毁/替换：注册表里该会话已经拿不到这个 agent
+    h.liveAgents.delete(sid);
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m2", content: "again" });
+    await h.endTurn();
+    assert.equal(h.calls.creates.length, 2, "registry mismatch must not blindly reuse the stale slot agent");
+    assert.equal(h.calls.creates.at(-1).sessionId, sid, "re-create targets the same expected session id");
   } finally { await h.dispose(); }
 });
 
