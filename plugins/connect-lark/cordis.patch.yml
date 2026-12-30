@@ -3,10 +3,11 @@
 # connection lifecycle; there is no second enable switch inside the plugin.
 - insert:
     - id: connect-lark
+      # Issue #100：entry 层默认关闭——安装后由用户在「已安装」页自行启用
+      # （宿主标准装载开关；config.enabled 被本插件故意忽略，见 src/index.ts）。
+      enabled: false
       name: '@oh-summy/connect-lark'
       config:
-        # Issue #100：默认关闭——安装后由用户在「已安装」页自行启用（宿主标准开关）。
-        enabled: false
         appId: ''
         appSecretRef: CONNECT_LARK_APP_SECRET
         # Only the first 5 characters are shown in the UI; the full secret stays in the credential seam.
