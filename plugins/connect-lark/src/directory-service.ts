@@ -24,18 +24,6 @@ export interface DirectoryServiceOptions {
   port?: number;
 }
 
-/** 允许本地开发页与本机 DSH 页面跨域读取。 */
-const DEFAULT_ORIGINS = [
-  "null",
-  "http://127.0.0.1:3080",
-  "http://localhost:3080",
-  "http://127.0.0.1:8080",
-  "http://localhost:8080",
-  "http://127.0.0.1:8083",
-  "http://localhost:8083",
-  "http://127.0.0.1:8084",
-  "http://localhost:8084",
-];
 
 export interface DirectoryService {
   port: number;

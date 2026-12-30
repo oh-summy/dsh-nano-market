@@ -3,7 +3,7 @@
 // 构建（build-client.mjs）把同一份实现拼进客户端包体，两条消费路径、一份实现。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeEntry, normalizeEntries, SELF_PACKAGE, updateTarget, updatePayloadOf, presentedVersion, parseEntriesCache, parseBundlesCache, STATE_CACHE_TTL, switchLockedOut } from "../client-src/market-logic.js";
+import { normalizeEntry, normalizeEntries, SELF_PACKAGE, updateTarget, updatePayloadOf, presentedVersion, parseEntriesCache, parseBundlesCache, STATE_CACHE_TTL, switchLockedOut, bundleStatusOf } from "../client-src/market-logic.js";
 
 // 宿主实时数据形态：版本对象由宿主 listing 计算 update 资格（布尔），
 // install.spec 是「pin 到完整 commit 的 git spec」（git 源）。
@@ -126,24 +126,37 @@ test("parseBundlesCache：结构与 TTL 同规则（与 entries 互不续期，�
   assert.deepEqual(parseBundlesCache({ bundles: valid.bundles, savedAt: now - 1000 }, now), { bundles: valid.bundles });
 });
 
-// ---------- 开关锁定条件（审查 P1-2 回归） ----------
-test("switchLockedOut：读取失败/未装入/宿主内置/只读/忙碌/未获实时确认 → 禁用", () => {
-  assert.equal(switchLockedOut({ working: false, locked: false, status: "enabled", readFailed: false, fresh: true }), false);
-  assert.equal(switchLockedOut({ working: false, locked: false, status: "installed-off", readFailed: false, fresh: true }), false);
-  assert.equal(switchLockedOut({ working: false, locked: false, status: "not-installed", readFailed: false, fresh: true }), true);
-  assert.equal(switchLockedOut({ working: false, locked: false, status: "provided", readFailed: false, fresh: true }), true);
-  assert.equal(switchLockedOut({ working: true, locked: false, status: "enabled", readFailed: false, fresh: true }), true);
-  assert.equal(switchLockedOut({ working: false, locked: true, status: "enabled", readFailed: false, fresh: true }), true);
+// ---------- 开关锁定条件（四态单一事实源：#37） ----------
+test("switchLockedOut：只有 ready 才可能解锁；未装入/宿主内置/只读/忙碌 → 禁用", () => {
+  assert.equal(switchLockedOut({ working: false, locked: false, status: "enabled", state: "ready" }), false);
+  assert.equal(switchLockedOut({ working: false, locked: false, status: "installed-off", state: "ready" }), false);
+  assert.equal(switchLockedOut({ working: false, locked: false, status: "not-installed", state: "ready" }), true);
+  assert.equal(switchLockedOut({ working: false, locked: false, status: "provided", state: "ready" }), true);
+  assert.equal(switchLockedOut({ working: true, locked: false, status: "enabled", state: "ready" }), true);
+  assert.equal(switchLockedOut({ working: false, locked: true, status: "enabled", state: "ready" }), true);
 });
 
-test("switchLockedOut：本轮实时清单未确认（fresh=false）→ 一律禁用（审查 P1-3：缓存只管视觉）", () => {
-  for (const status of ["enabled", "installed-off", "unknown", "not-installed", "provided"]) {
-    assert.equal(switchLockedOut({ working: false, locked: false, status, readFailed: false, fresh: false }), true);
+test("switchLockedOut：loading / stale / unknown 一律禁用（缓存只负责视觉，不能冒充 ready）", () => {
+  for (const state of ["loading", "stale", "unknown"]) {
+    for (const status of ["enabled", "installed-off", "unknown", "loading", "not-installed", "provided"]) {
+      assert.equal(switchLockedOut({ working: false, locked: false, status, state }), true);
+    }
   }
 });
 
-test("switchLockedOut：读取失败 → 禁用（不按陈旧/未知状态操作）", () => {
-  assert.equal(switchLockedOut({ working: false, locked: false, status: "enabled", readFailed: true, fresh: true }), true);
+test("bundleStatusOf：loading / unknown 绝不推成 not-installed；ready/stale 才按快照推导", () => {
+  const enabled = { installed: true, enabled: true };
+  assert.equal(bundleStatusOf("loading", undefined), "loading");
+  assert.equal(bundleStatusOf("unknown", undefined), "unknown");
+  assert.equal(bundleStatusOf("loading", enabled), "loading", "加载中即便有旧 bundle 参数也不冒充 ready");
+  assert.equal(bundleStatusOf("unknown", enabled), "unknown");
+  assert.equal(bundleStatusOf("ready", enabled), "enabled");
+  assert.equal(bundleStatusOf("ready", { ...enabled, enabled: false }), "installed-off");
+  assert.equal(bundleStatusOf("ready", undefined), "not-installed");
+  assert.equal(bundleStatusOf("stale", enabled), "enabled", "stale 保留上次已知启停状态");
+  assert.equal(bundleStatusOf("stale", { ...enabled, enabled: false }), "installed-off");
+  assert.equal(bundleStatusOf("stale", undefined), "not-installed", "stale 只展示上次已知的未安装");
+  assert.equal(bundleStatusOf("ready", { availability: "installation" }), "provided");
 });
 
 test("0.2.2 indexToSnapshotEntries / specForVersion：直读 Format-1 换算 install 规格与 scripts/install-target.mjs 完全一致且过滤自身", async () => {

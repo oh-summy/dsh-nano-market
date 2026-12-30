@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { COMMANDS, browserOpener, createDeps, detectState, extractLocalEntry, readPatchEntry, renderCheatsheet, runCommand } from "../bin/dsh-web.mjs";
+import { COMMANDS, browserOpener, createDeps, detectState, extractLocalEntry, isDshArgv, readPatchEntry, renderCheatsheet, runCommand } from "../bin/dsh-web.mjs";
 
 const HOME = "/h";
 const PATCH_FILE = join(HOME, ".dsh", "profiles", "web", "cordis.patch.yml");
@@ -42,7 +42,7 @@ const DSH_ARGS = "node " + TRUSTED_DSH + " web";
 function makeWorld(opts = {}) {
   const files = new Map(Object.entries(opts.files || {}));
   const dirs = new Set(opts.dirs === undefined ? [PLUGIN_DIR] : opts.dirs);
-  const log = { spawn: [], unref: 0, spawnSync: [], fetch: [], kills: [], mkdirs: [], opens: [] };
+  const log = { spawn: [], unref: 0, spawnSync: [], fetch: [], kills: [], mkdirs: [], opens: [], writes: [], renames: [], rms: [], chmods: [] };
   const outLines = [], errLines = [];
   const clock = { now: 0 };
 
@@ -55,11 +55,31 @@ function makeWorld(opts = {}) {
       return files.get(p);
     },
     realpathSync: (p) => p, // memfs 恒等映射：可信入口 = /usr/local/bin/dsh 本身
-    mkdirSync: (p) => { log.mkdirs.push(p); },
-    openSync: (p) => { log.opens.push(p); return 11; },
+    mkdirSync: (p, o) => { log.mkdirs.push({ p, o }); },
+    openSync: (p, f, m) => {
+      log.opens.push({ p, f, m });
+      if (opts.openSync) return opts.openSync(p, f, m); // 可注入 EEXIST 等
+      return 11;
+    },
     closeSync: () => {},
+    writeFileSync: (p, data, o) => {
+      log.writes.push({ p, data, o });
+      if (typeof p === "string") files.set(p, String(data)); // fd 写入（锁文件）不落 memfs
+    },
+    renameSync: (a, b) => { log.renames.push({ a, b }); if (files.has(a)) { files.set(b, files.get(a)); files.delete(a); } },
+    rmSync: (p) => { log.rms.push(p); files.delete(p); },
+    chmodSync: (p, m) => { log.chmods.push({ p, m }); },
+    statUid: opts.statUid ?? (() => process.getuid()),
+    // Linux /proc 身份链：默认**不可用**，让现有测试显式表达「lsof 与 procfs 均不可用」
+    //（CI runner 是 Linux 也不能因此读到真 /proc 改变行为——不是放宽红线）
+    procfs: opts.procfs ?? {
+      available: () => false,
+      readDir: () => [],
+      readText: () => { const e = new Error("ENOENT /proc"); e.code = "ENOENT"; throw e; },
+      readLink: () => { const e = new Error("ENOENT /proc"); e.code = "ENOENT"; throw e; },
+    },
     fetch: async (url, o) => {
-      log.fetch.push({ url, method: (o && o.method) || "GET" });
+      log.fetch.push({ url, method: (o && o.method) || "GET", body: o && o.body });
       if (!opts.fetch) throw new Error("ECONNREFUSED"); // 默认 = 插件 API 不通
       const res = await opts.fetch(url, o || {}, log.fetch.length);
       if (opts.afterFetch) opts.afterFetch(log.fetch.length, url);
@@ -69,6 +89,7 @@ function makeWorld(opts = {}) {
       const rec = { cmd, args, o, errorHandlers: 0 };
       log.spawn.push(rec);
       return {
+        pid: 4242, // 供 dsh.json 启动记录断言（真实 spawn 的 child.pid）
         unref() { log.unref++; },
         on(ev) { if (ev === "error") rec.errorHandlers++; },
       };
@@ -89,7 +110,10 @@ function makeWorld(opts = {}) {
     sleep: async (ms) => { clock.now += ms; }, // 注入时钟随 sleep 前进：deadline 语义真实可测
     pollTimeoutMs: opts.pollTimeoutMs,
     apiTimeoutMs: opts.apiTimeoutMs,
+    // 测试世界保持轻快：没显式给 stateTimeoutMs 时沿用更短的注入超时
+    stateTimeoutMs: opts.stateTimeoutMs ?? opts.apiTimeoutMs ?? opts.pollTimeoutMs,
     toggleTimeoutMs: opts.toggleTimeoutMs,
+    wallNow: () => clock.now,
     now: () => clock.now,
     out: (s) => outLines.push(s),
     err: (s) => errLines.push(s),
@@ -381,6 +405,8 @@ test("stop：3080 属主是 DSH（node 入口形态）→ 先停隧道再 SIGTER
   assert.ok(w.log.kills[0].afterFetch > notifyAt, "SIGTERM 必须在 shutdown-notify 之后");
 });
 
+// #92：兜底回收的 caddy 必须带**本插件 RUN_DIR 的 --config** 才算属主（旧夹具只有 "caddy run"，
+// 新身份判定会因 argv 不匹配而跳过——夹具补成真实 spawn 形状，断言强度不降）。
 test("P1-1 回归：DSH 无监听但兜底回收的 caddy 打不死 → 不报成功", async () => {
   const w = makeWorld({
     files: { [PATCH_FILE]: PATCH_ENABLED, [join(RUN_DIR, "caddy.pid")]: "77\n" },
@@ -393,7 +419,7 @@ test("P1-1 回归：DSH 无监听但兜底回收的 caddy 打不死 → 不报�
       if (ls) return ls;
       if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
       if (cmd === "ps" && a.includes("comm=")) return { status: 0, stdout: "caddy\n" };
-      if (cmd === "ps" && a.includes("args=")) return { status: 0, stdout: "caddy run\n" };
+      if (cmd === "ps" && a.includes("args=")) return { status: 0, stdout: "caddy run --config " + join(RUN_DIR, "Caddyfile") + "\n" };
       return { status: 0, stdout: "  PID TTY\n   77 ?\n" }; // caddy 一直活着
     },
   });
@@ -717,7 +743,9 @@ test("start：agent 已装未装载 → bootstrap 重新装载，不自行 spawn
   assert.ok(w.outLines.join("\n").includes(URL));
 });
 
-test("凭据缝挂起（boot 早期）→ 9091 探活兜底就绪 + URL 走 url 文件 + reveal 密码", async () => {
+// #97：9091 已在监听但 state 接口挂起 = DSH 正在启动中 → **不裸 spawn**（旧断言 spawn=1 已过期：
+// 那正是「活着的 DSH 因 state 超时被误判 dsh-down 再拉一个」的根因），转入等待就绪。
+test("#97 回归：9091 已在监听但 state 挂起 → 不裸 spawn，等待就绪 + URL 走 url 文件 + reveal 密码", async () => {
   const w = makeWorld({
     files: { [PATCH_FILE]: PATCH_ENABLED, [join(HOME, ".remote-control", "run-plugin", "url")]: URL + "\n" },
     fetch: async (url, o) => {
@@ -736,7 +764,8 @@ test("凭据缝挂起（boot 早期）→ 9091 探活兜底就绪 + URL 走 url 
   });
   const code = await runCommand([], w.deps);
   assert.equal(code, 0, "缝挂起不应导致启动失败");
-  assert.equal(w.log.spawn.length, 1, "launchd 缺席时应自行拉起一个实例");
+  assert.equal(w.log.spawn.length, 0, "#97：端口已在监听 = 正在启动中，绝不裸 spawn 第二个实例");
+  assert.ok(w.outLines.join("\n").includes("不另起实例"), "应说明「不另起实例，等待就绪」");
   const text = w.outLines.join("\n");
   assert.ok(text.includes(URL), "URL 从 url 文件兜底获得");
   assert.ok(text.includes("pw-demo"), "密码走 reveal（不碰缝）");
@@ -996,3 +1025,203 @@ test("dsh-web url：同时打印本机入口与公网入口", async () => {
   assert.ok(text.includes("🌐 本机入口：" + LOCAL_URL));
   assert.ok(text.includes(URL), "公网入口仍在：" + text);
 });
+
+// ---------- #97：start 不重复拉 DSH（launchd job / 互斥锁 / 端口预检） ----------
+
+test("#97 回归：launchd job 存在但未运行 → kickstart 交给 launchd，绝不裸 spawn", async () => {
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED },
+    fetch: async (url, o, n) => {
+      if (url.endsWith("/rc-api/state")) return n === 1 ? Promise.reject(new Error("ECONNREFUSED")) : jsonResponse(STATE());
+      if (url.endsWith("/rc-api/reveal")) return jsonResponse({ password: "pw-demo" });
+      throw new Error("unexpected " + url);
+    },
+    spawnSync: (cmd, a) => {
+      if (cmd === "id") return { status: 0, stdout: "501\n" };
+      if (cmd === "launchctl" && a[0] === "print") return { status: 0, stdout: "state = not running\n" };
+      if (cmd === "launchctl" && a[0] === "kickstart") return { status: 0, stdout: "" };
+      if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
+      return { status: 1, stdout: "" };
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 0);
+  assert.equal(w.log.spawn.length, 0, "#97：job 存在时绝不裸 spawn（否则与 KeepAlive 双实例抢端口）");
+  assert.ok(w.log.spawnSync.some((s) => s.cmd === "launchctl" && s.args[0] === "kickstart"), "必须 kickstart 让 launchd 拉起");
+  assert.ok(w.outLines.join("\n").includes("kickstart"), "应说明交给 launchd");
+});
+
+test("#97 回归：kickstart 失败 → 如实报错退出非零，仍不裸 spawn", async () => {
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED },
+    spawnSync: (cmd, a) => {
+      if (cmd === "id") return { status: 0, stdout: "501\n" };
+      if (cmd === "launchctl" && a[0] === "print") return { status: 0, stdout: "state = not running\n" };
+      if (cmd === "launchctl" && a[0] === "kickstart") return { status: 1, stdout: "", stderr: "Could not find service" };
+      if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
+      return { status: 1, stdout: "" };
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 1);
+  assert.equal(w.log.spawn.length, 0, "kickstart 失败也不裸拉第二个实例");
+  assert.ok(w.errLines.join("\n").includes("kickstart 失败"));
+  assert.ok(w.errLines.join("\n").includes("Could not find service"), "要带 launchctl 诊断");
+});
+
+test("#97 回归：另一个 start 持有锁且持有者存活 → 不重复拉起，转入等待就绪", async () => {
+  const LOCK = join(RUN_DIR, "dsh-start.lock");
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED, [LOCK]: JSON.stringify({ pid: 4242, createdAt: 1 }) },
+    openSync: (p) => {
+      if (p === LOCK) { const e = new Error("EEXIST " + p); e.code = "EEXIST"; throw e; }
+      return 11;
+    },
+    spawnSync: (cmd) => {
+      if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
+      if (cmd === "ps") return { status: 0, stdout: "  PID TTY\n   4242 ?\n" }; // 锁持有者还活着
+      return { status: 1, stdout: "" };
+    },
+    fetch: async (url, o, n) => {
+      if (url.endsWith("/rc-api/state")) return n === 1 ? Promise.reject(new Error("ECONNREFUSED")) : jsonResponse(STATE());
+      if (url.endsWith("/rc-api/reveal")) return jsonResponse({ password: "pw-demo" });
+      throw new Error("unexpected " + url);
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 0);
+  assert.equal(w.log.spawn.length, 0, "并发 start：绝不各拉一个 DSH");
+  assert.ok(w.outLines.join("\n").includes("另一个 dsh-web start 正在进行"));
+  assert.ok(!w.log.rms.includes(LOCK), "不是自己创建的锁不能删");
+});
+
+test("#97 回归：陈旧锁（持有者已死）→ 清掉重试获取，正常拉起一个实例", async () => {
+  const LOCK = join(RUN_DIR, "dsh-start.lock");
+  let w;
+  w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED, [LOCK]: JSON.stringify({ pid: 99999, createdAt: 1 }) },
+    openSync: (p) => {
+      if (p === LOCK && w.files.has(LOCK)) { const e = new Error("EEXIST " + p); e.code = "EEXIST"; throw e; }
+      return 11;
+    },
+    spawnSync: (cmd) => {
+      if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
+      return { status: 1, stdout: "" }; // ps：持有者 99999 已死
+    },
+    fetch: async (url, o, n) => {
+      if (url.endsWith("/rc-api/state")) return n === 1 ? Promise.reject(new Error("ECONNREFUSED")) : jsonResponse(STATE());
+      if (url.endsWith("/rc-api/reveal")) return jsonResponse({ password: "pw-demo" });
+      throw new Error("unexpected " + url);
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 0);
+  assert.ok(w.log.rms.includes(LOCK), "死锁必须清掉再重试");
+  assert.equal(w.log.spawn.length, 1, "清锁后正常拉起一个实例");
+});
+
+// ---------- #97：幂等 toggle ----------
+
+test("#97 回归：隧道 running=false 但 enabled=true → 发幂等 {enabled:true}，绝不翻转", async () => {
+  const bodies = [];
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED },
+    fetch: async (url, o) => {
+      if (url.endsWith("/rc-api/state")) {
+        // 第一次 = 探测：持久化 enabled=true 但隧道在崩溃退避窗里（running=false）
+        return bodies.length > 0 ? jsonResponse(STATE()) : jsonResponse(STATE({ running: false, url: "", enabled: true }));
+      }
+      if (url.endsWith("/rc-api/toggle")) { bodies.push(o && o.body); return jsonResponse({ ok: true, enabled: true }); }
+      if (url.endsWith("/rc-api/reveal")) return jsonResponse({ password: "pw-demo" });
+      throw new Error("unexpected " + url);
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 0);
+  assert.equal(bodies.length, 1, "恰好发一次");
+  assert.deepEqual(JSON.parse(bodies[0]), { enabled: true }, "必须是幂等 body——无 body 的翻转语义会把 enabled 翻成 false 停掉隧道");
+});
+
+test("#97 回归：stop 停隧道发幂等 {enabled:false}", async () => {
+  let toggleBody = null;
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED },
+    fetch: async (url, o) => {
+      if (url.endsWith("/rc-api/state")) return jsonResponse(STATE());
+      if (url.endsWith("/rc-api/toggle")) { toggleBody = o && o.body; return jsonResponse({ ok: true, enabled: false }); }
+      if (url.endsWith("/rc-api/shutdown-notify")) return jsonResponse({ ok: true });
+      throw new Error("unexpected " + url);
+    },
+    spawnSync: (cmd) => {
+      if (cmd === "lsof") return { status: 1, stdout: "" }; // 三端口无监听
+      if (cmd === "which") return { status: 0, stdout: TRUSTED_DSH + "\n" };
+      return { status: 1, stdout: "" };
+    },
+  });
+  const code = await runCommand(["stop"], w.deps);
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(toggleBody), { enabled: false }, "必须是幂等 body");
+});
+
+// ---------- #97：日志权限 + 启动记录 ----------
+
+test("#97 回归：日志目录 0700 / 日志文件 0600，并原子写 dsh.json 启动记录", async () => {
+  const w = makeWorld({
+    files: { [PATCH_FILE]: PATCH_ENABLED },
+    fetch: async (url, o, n) => {
+      if (url.endsWith("/rc-api/state")) return n === 1 ? Promise.reject(new Error("ECONNREFUSED")) : jsonResponse(STATE());
+      if (url.endsWith("/rc-api/reveal")) return jsonResponse({ password: "pw-demo" });
+      throw new Error("unexpected " + url);
+    },
+  });
+  const code = await runCommand([], w.deps);
+  assert.equal(code, 0);
+  const logDir = join(HOME, ".dsh", "logs");
+  const mkdir = w.log.mkdirs.find((m) => m.p === logDir);
+  assert.ok(mkdir, "必须建日志目录");
+  assert.equal(mkdir.o.mode, 0o700, "日志目录 0700（日志里有 ?token= 免登录入口）");
+  const outOpen = w.log.opens.find((o) => String(o.p).endsWith("dsh-web.cli.out.log"));
+  assert.equal(outOpen.m, 0o600, "日志文件必须 0600 打开");
+  assert.ok(w.log.chmods.some((c) => String(c.p).endsWith("dsh-web.cli.out.log") && c.m === 0o600), "已有日志也要 chmod 收紧");
+  // dsh.json：tmp（0600）→ rename 原子生效 → chmod 0600
+  const recPath = join(RUN_DIR, "dsh.json");
+  assert.ok(w.log.writes.some((x) => x.p === recPath + ".tmp" && x.o.mode === 0o600), "必须先写 .tmp 且 0600");
+  assert.ok(w.log.renames.some((r) => r.a === recPath + ".tmp" && r.b === recPath), "再 rename（读者看不到半截 JSON）");
+  const rec = JSON.parse(w.files.get(recPath));
+  assert.equal(rec.version, 1);
+  assert.equal(rec.pid, 4242);
+  assert.equal(rec.dshBin, TRUSTED_DSH);
+  assert.deepEqual(rec.argv, [TRUSTED_DSH, "web", "--no-open"]);
+  assert.ok(w.log.chmods.some((c) => c.p === recPath && c.m === 0o600), "启动记录 0600");
+});
+
+// ---------- #36：DSH 身份判定（--profile web 官方形态） ----------
+
+test("#36：isDshArgv 认官方 --profile web 形态与 node launcher flags，且不放宽任意路径", () => {
+  const deps = createDeps({
+    homedir: () => HOME,
+    env: {},
+    existsSync: () => false,
+    realpathSync: (p) => p,
+    spawnSync: (cmd) => (cmd === "which" ? { status: 0, stdout: TRUSTED_DSH + "\n" } : { status: 1, stdout: "" }),
+  });
+  // 认：web / --profile web / --profile=web / 无参
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "web", "--no-open"]), true);
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "--profile", "web", "--no-open"]), true, "报告里的真实形态");
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "--profile=web"]), true);
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH]), true, "无参默认 profile 仍是 DSH");
+  // 认：解释器自己的 CLI flags 在入口脚本之前（不是入口，必须跳过）
+  assert.equal(isDshArgv(deps, ["node", "--max-old-space-size=512", TRUSTED_DSH, "--profile", "web"]), true);
+  assert.equal(isDshArgv(deps, ["node", "-r", "/tmp/preload.js", TRUSTED_DSH, "web"]), true);
+  assert.equal(isDshArgv(deps, [TRUSTED_DSH, "web", "--no-open"]), true, "直接执行 dsh 入口");
+  // 不认：任意路径同名脚本 / flag 当子命令 / 别的子命令 / 空
+  assert.equal(isDshArgv(deps, ["node", "/tmp/dsh", "web"]), false, "任意路径 dsh 不算");
+  assert.equal(isDshArgv(deps, ["python", "/tmp/dsh", "web"]), false);
+  assert.equal(isDshArgv(deps, ["bash", "/tmp/dsh", "web"]), false);
+  assert.equal(isDshArgv(deps, ["python", "worker.py", "dsh", "--port", "3080"]), false);
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "--flag", "web"]), false, "--flag 不是子命令位");
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "help"]), false, "别的子命令不算");
+  assert.equal(isDshArgv(deps, ["node", TRUSTED_DSH, "--profile", "other"]), false, "别的 profile 不算");
+  assert.equal(isDshArgv(deps, []), false);
+});
+

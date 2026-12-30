@@ -5,7 +5,7 @@ import net from "node:net";
 import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -208,11 +208,20 @@ function ensureLink(ctx: AnyCtx, linkPath: string, target: string, ownStaleMarke
   if (ownStaleMarker && st.isSymbolicLink()) {
     let stale = "";
     try { stale = String(readlinkSync(linkPath)); } catch { stale = ""; }
-    if (stale.includes(ownStaleMarker) && !existsSync(stale)) {
-      unlinkSync(linkPath);
-      symlinkSync(target, linkPath);
-      say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
-      return "created";
+    // S3-m2：本插件自有软链（目标串含 marker）若悬空或 realpath 指向旧版本目录（pnpm store 旧目录仍在），升级到新目标；外来软链不动
+    if (stale.includes(ownStaleMarker)) {
+      let sr = stale, tr = target;
+      try { sr = realpathSync(stale); } catch {}
+      try { tr = realpathSync(target); } catch {}
+      const dangling = !existsSync(stale);
+      if (dangling || sr !== tr) {
+        unlinkSync(linkPath);
+        symlinkSync(target, linkPath);
+        say(ctx, "info", dangling
+          ? `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`
+          : `[dsh-remote] 更新插件命令链接到新版本目标 ${linkPath}（原指向 ${stale}）`);
+        return "created";
+      }
     }
   }
   if (legacyTakeoverMarker && st.isSymbolicLink()) {
@@ -466,6 +475,13 @@ let currentUrl = "";
 let lastAnnouncedUrl = ""; // 已推送过的 URL（跨 spawn 去重，不随 spawn 重置）
 let sessionSecret = ""; // 本插件会话 HMAC 密钥：签发/校验 rc_session 的带过期令牌（审查 #47）
 let toggleBusy = false; // 启停串行化（审查 #48）：并发 toggle 立即 409，不叠 spawn
+let stopInProgress = false; // 显式停止进行中（区别于 legacy stopping 旗标在停止完成后仍保持 true 的内部约定）
+let lifecycleChain: Promise<unknown> = Promise.resolve(); // Issue #33：boot(autoStart) 与 toggle 共享同一条 Promise 串行队列，防并发双拉
+function withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = lifecycleChain.then(fn, fn);
+  lifecycleChain = next.then(() => undefined, () => undefined);
+  return next;
+}
 // named 模式授权流：`cloudflared tunnel login` 的子进程句柄与已捕获的授权链接。
 // 登录子进程只在「发起授权」时拉起（远端用户拿到链接去任意设备授权），cert.pem 落地后自动收掉。
 let cfLoginChild: ChildProcess | null = null;
@@ -502,6 +518,7 @@ interface GenState {
 }
 let gen: GenState = { dead: false, caddy: null, tunnel: null, server: null, watchdog: null };
 let urlTimer: NodeJS.Timeout | null = null;
+let tunnelRespawnTimer: NodeJS.Timeout | null = null; // 隧道退避重拉专用句柄（模式切换/停止时精准清理，Issue #94）
 let stopping = false; // 命令式停止中：子进程 exit 回调不得当作崩溃重拉
 let fiberAlive: (() => boolean) | null = null; // 当前 fiber 的生命旗标（spawn 系函数经它判定是否续命）
 const timers = new Set<NodeJS.Timeout>(); // respawn 定时器登记：disposer 统一清理（第 2 轮自审 P0-1）
@@ -744,6 +761,26 @@ export interface OwnedPidOptions {
   tunnelName?: string; // named 模式：隧道名（精确相等）
 }
 
+/** 精确形状匹配单个进程的 argv token 数组（同时供 ps 扫描与 pid 文件身份复核使用，Issue #33/#92）。 */
+export function matchesOwnedKind(kind: "caddy" | "cloudflared", argvTokens: string[], opts: OwnedPidOptions): boolean {
+  if (!Array.isArray(argvTokens) || argvTokens.length === 0) return false;
+  const bin = (argvTokens[0] || "").split("/").pop() || "";
+  if (bin !== kind) return false;
+  const argv = argvTokens;
+  if (kind === "caddy") {
+    // caddy run --config <本插件的 Caddyfile>（要求 run 子命令 + 精确 config 路径）
+    const i = argv.indexOf("--config");
+    return argv[1] === "run" && i >= 0 && argv[i + 1] === opts.caddyConfigPath;
+  }
+  const args = argv.slice(1);
+  if (opts.tunnelConfigPath && opts.tunnelName) {
+    const expectNamed = namedTunnelArgs(opts.tunnelConfigPath, opts.tunnelName);
+    if (args.length === expectNamed.length && args.every((a, i) => a === expectNamed[i])) return true;
+  }
+  const expect = ["tunnel", "--url", opts.tunnelEntry, "--no-autoupdate", "--protocol", "http2"];
+  return args.length === expect.length && args.every((a, i) => a === expect[i]);
+}
+
 export function findOwnedPids(psOutput: string, opts: OwnedPidOptions): number[] {
   const found: number[] = [];
   for (const line of String(psOutput || "").split("\n")) {
@@ -752,30 +789,230 @@ export function findOwnedPids(psOutput: string, opts: OwnedPidOptions): number[]
     const pid = Number(m[1]);
     if (!pid || pid === process.pid) continue;
     const argv = m[2].trim().split(/\s+/);
-    const bin = (argv[0] || "").split("/").pop() || "";
-    if (bin === "caddy") {
-      // caddy run --config <本插件的 Caddyfile>
-      const i = argv.indexOf("--config");
-      if (i >= 0 && argv[i + 1] === opts.caddyConfigPath) found.push(pid);
-      continue;
-    }
-    if (bin === "cloudflared") {
-      const args = argv.slice(1);
-      // 只认我们自己 spawn 的**完整形状**，绝不用子串匹配（复审 B-P2-11）：
-      //   quick：tunnel --url <入口> --no-autoupdate --protocol http2
-      //   named：tunnel --config <插件自有 config> --no-autoupdate --protocol http2 run <隧道名>
-      // （用户自己手起的同款 tunnel login / run 进程不会被误杀）
-      if (opts.tunnelConfigPath && opts.tunnelName) {
-        const expectNamed = namedTunnelArgs(opts.tunnelConfigPath, opts.tunnelName);
-        if (args.length === expectNamed.length && args.every((a, i) => a === expectNamed[i])) { found.push(pid); continue; }
-      }
-      const expect = ["tunnel", "--url", opts.tunnelEntry, "--no-autoupdate", "--protocol", "http2"];
-      if (args.length !== expect.length) continue;
-      if (!args.every((a, i) => a === expect[i])) continue;
-      found.push(pid);
-    }
+    if (matchesOwnedKind("caddy", argv, opts) || matchesOwnedKind("cloudflared", argv, opts)) found.push(pid);
   }
   return found;
+}
+
+// ---------- Linux /proc 进程身份读取（无 ps/lsof 依赖）与 owner 记录（Issue #33） ----------
+
+/** 解析 /proc/<pid>/stat：以最后一个 ")" 分隔 comm（comm 里可能有空格和括号），取 state 与 starttime（第 22 字段）。 */
+export function parseProcStat(text: string): { state: string; starttime: string } | null {
+  const s = String(text || "");
+  const closeParen = s.lastIndexOf(")");
+  if (closeParen < 0) return null;
+  const rest = s.slice(closeParen + 1).trim().split(/\s+/);
+  if (rest.length < 20) return null;
+  const state = rest[0] || "";
+  const starttime = rest[19] || "";
+  if (!state || !starttime) return null;
+  return { state, starttime };
+}
+
+/** 解析 pid 文件或 .owner.json：兼容旧版纯数字文本与新版 JSON 对象，非法返回 null。 */
+export function parsePidRecord(text: string): { pid: number; executable?: string; args?: string[]; startToken?: string; generation?: number } | null {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  if (/^\d+$/.test(t)) {
+    const pid = Number(t);
+    return pid > 0 ? { pid } : null;
+  }
+  try {
+    const o = JSON.parse(t);
+    if (!o || typeof o !== "object" || !(Number(o.pid) > 0)) return null;
+    return {
+      pid: Number(o.pid),
+      ...(typeof o.executable === "string" ? { executable: o.executable } : {}),
+      ...(Array.isArray(o.args) ? { args: o.args.map(String) } : {}),
+      ...(typeof o.startToken === "string" ? { startToken: o.startToken } : {}),
+      ...(typeof o.generation === "number" ? { generation: o.generation } : {}),
+    };
+  } catch { return null; }
+}
+
+/** 纯函数复核 pid 文件候选身份（Issue #33）：必须精确 argv 形状匹配；若有 owner 记录 startToken 或当前 startToken 可得则必须一致；startToken 不符绝不杀。 */
+export function verifyCandidateIdentity(input: {
+  kind: "caddy" | "cloudflared";
+  recordPid: number;
+  currentPid: number;
+  recordStartToken?: string;
+  currentStartToken?: string;
+  currentArgv: string[] | null;
+  opts: OwnedPidOptions;
+  hasOwnedLogFd?: boolean | null;
+  pidCwdMatches?: boolean | null;
+}): boolean {
+  const { kind, recordPid, currentPid, recordStartToken, currentStartToken, currentArgv, opts } = input;
+  if (!recordPid || recordPid !== currentPid || currentPid === process.pid) return false;
+  // startToken 两侧都有值时必须相等（防 PID 复用）；任一侧不可得时不单独据此杀，还须完整 argv/FD 证据
+  if (recordStartToken && currentStartToken && recordStartToken !== currentStartToken) return false;
+  if (!currentArgv || !matchesOwnedKind(kind, currentArgv, opts)) return false;
+  // 对没有 owner 记录（无 startToken 绑定）的遗留 cloudflared 进程，通用 --url 参数不足以证明归属：还需 fd 日志归属证据
+  if (kind === "cloudflared" && !(recordStartToken && currentStartToken) && input.hasOwnedLogFd !== true) return false;
+  if (kind === "caddy" && input.pidCwdMatches === false) return false;
+  return true;
+}
+
+function readProcStatInfo(pid: number): { state: string; starttime: string } | null {
+  try { return parseProcStat(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return null; }
+}
+
+function procStartTokenOf(pid: number): string {
+  const st = readProcStatInfo(pid);
+  if (!st || st.state === "Z") return "";
+  return st.starttime;
+}
+
+/** 读取精确 argv 数组：Linux 优先 /proc/<pid>/cmdline（NUL 分隔，不靠 ps），macOS/其它用 ps -o args=。读不到返回 null。 */
+function procArgvTokens(pid: number): string[] | null {
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const arr = raw.split("\0").filter(Boolean);
+    if (arr.length) return arr;
+  } catch { /* 非 Linux /proc 不可读 → 走 ps */ }
+  try {
+    const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" });
+    if (r.error || r.status !== 0) return null;
+    const t = String(r.stdout || "").trim();
+    if (!t) return null;
+    return t.split(/\s+/);
+  } catch { return null; }
+}
+
+/** 无 ps 环境下枚举 /proc 全部进程的 pid+argv，拼成 findOwnedPids 兼容的文本。 */
+function procfsProcessTable(): string {
+  const lines: string[] = [];
+  try {
+    for (const ent of readdirSync("/proc")) {
+      if (!/^\d+$/.test(ent)) continue;
+      const pid = Number(ent);
+      if (pid === process.pid) continue;
+      try {
+        const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+        const arr = raw.split("\0").filter(Boolean);
+        if (arr.length) lines.push(`${pid} ${arr.join(" ")}`);
+      } catch { /* 进程已退出或无权限 */ }
+    }
+  } catch { /* 非 Linux */ }
+  return lines.join("\n");
+}
+
+/** 强归属证据：子进程 stdout/stderr 的 fd 指向本插件的 cloudflared.log（本插件 spawn 时就是这样重定向的）。 */
+function realpathOrSelf(p: string): string {
+  try { return realpathSync(p); } catch { return p; }
+}
+
+function hasOwnedLogFd(pid: number, logName = "cloudflared.log"): boolean {
+  const wantRaw = join(RUN_DIR, logName);
+  const want = realpathOrSelf(wantRaw);
+  let readableFds = 0;
+  for (const fd of ["1", "2"]) {
+    try {
+      const target = readlinkSync(`/proc/${pid}/fd/${fd}`);
+      readableFds++; // 只有真的读到链接才计数（复审 B1：原先在 readlink 前计数导致 macOS 直接 return false 走不到 lsof）
+      if (target === wantRaw || realpathOrSelf(target) === want) return true;
+    } catch { /* 非 Linux /proc 或 fd 不可读 */ }
+  }
+  if (readableFds > 0) return false; // /proc 可读但未指向本插件日志：明确不符
+  // macOS / 无 /proc 环境：用 lsof -Fn 精确比对 n<绝对路径>（双侧 realpath 归一化）
+  try {
+    const r = spawnSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" });
+    if (r.error || r.status !== 0) return false;
+    for (const line of String(r.stdout || "").split("\n")) {
+      if (!line.startsWith("n")) continue;
+      const p = line.slice(1).trim();
+      if (p === wantRaw || p === want || realpathOrSelf(p) === want) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** 若可读 /proc/<pid>/cwd 则核对 cwd 是否为本插件 RUN_DIR（返回 null 表示平台无 /proc 该字段未知）。 */
+function procCwdMatches(pid: number): boolean | null {
+  try { return readlinkSync(`/proc/${pid}/cwd`) === RUN_DIR; } catch { return null; }
+}
+
+let ownerGeneration = 0;
+/** 原子写身份记录 <name>.owner.json（保留纯数字 <name>.pid 供 shell 看门狗与旧 CLI 读取）。 */
+function writeOwnerRecord(name: "caddy" | "cloudflared", pid: number | undefined, execPath: string, args: string[]): void {
+  if (!pid) return;
+  const body = JSON.stringify({
+    pid,
+    executable: execPath,
+    args: [execPath, ...args],
+    startToken: procStartTokenOf(pid),
+    generation: ++ownerGeneration,
+  }, null, 2);
+  try {
+    const target = join(RUN_DIR, name + ".owner.json");
+    const tmp = target + ".tmp";
+    writeFileSync(tmp, body);
+    renameSync(tmp, target);
+  } catch { /* 记录写失败仅降低回收凭据，不影响运行 */ }
+}
+
+function removeOwnerRecordIfMatch(name: "caddy" | "cloudflared", pid: number | undefined): void {
+  try {
+    if (!pid) return;
+    const rec = parsePidRecord(readFileSync(join(RUN_DIR, name + ".owner.json"), "utf8"));
+    if (rec?.pid === pid) rmSync(join(RUN_DIR, name + ".owner.json"), { force: true });
+  } catch { /* absent */ }
+}
+
+/** Caddy 监听就绪检查点（Issue #33）：等 GATE_PORT 监听成功或进程退出/超时，避免密码门没起来就拉隧道。 */
+export async function waitForGateListening(opts: {
+  checkBusy: (port: number) => Promise<boolean>;
+  isAlive: () => boolean;
+  port: number;
+  timeoutMs?: number;
+  stepMs?: number;
+}): Promise<boolean> {
+  const deadline = Date.now() + (opts.timeoutMs ?? 8000);
+  const step = opts.stepMs ?? 150;
+  while (Date.now() < deadline) {
+    if (!opts.isAlive()) return false;
+    if (await opts.checkBusy(opts.port)) return true;
+    await new Promise((r) => setTimeout(r, step));
+  }
+  return opts.isAlive() && (await opts.checkBusy(opts.port));
+}
+
+/** 计算对外状态阶段（Issue #33）：期望 enabled、瞬时 phase 与实际 running 分离。 */
+export function computeRuntimePhase(input: {
+  stopping?: boolean;
+  enabled: boolean;
+  caddyAlive: boolean;
+  tunnelAlive: boolean;
+  hasUrl: boolean;
+  failReason?: string;
+}): "stopped" | "starting" | "running" | "error" | "stopping" {
+  if (input.stopping) return "stopping";
+  if (input.caddyAlive && input.tunnelAlive && input.hasUrl) return "running";
+  // Issue #33 验收：URL 超时等故障未拿到地址时进入 error
+  if (input.failReason && !input.hasUrl && input.enabled) return "error";
+  if (input.caddyAlive || input.tunnelAlive) return "starting";
+  return "stopped";
+}
+
+function computePhaseSnapshot(): string {
+  return computeRuntimePhase({
+    stopping: stopInProgress,
+    enabled: cfg.enabled === true,
+    caddyAlive: Boolean(gen.caddy?.pid && pidAlive(gen.caddy.pid)),
+    tunnelAlive: Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid)),
+    hasUrl: Boolean(currentUrl),
+    failReason: lastFailReason,
+  });
+}
+
+/**
+ * 解析 toggle 目标态（Issue #33）：
+ * - 带 body `{enabled}` 时永远按请求值执行（幂等启动 {enabled:true} 在隧道已死、even persistedEnabled=true 时也会走 startTunnel 真正拉起，不会「点启动变成停」）；
+ * - 无 body 的旧调用方（如旧版 harness/脚本）按标准开关翻转 `!persistedEnabled` 语义处理，保留「手动 toggle 停掉重拉」语义。
+ */
+export function resolveToggleTarget(requestedEnabled: boolean | null, persistedEnabled: boolean): boolean {
+  if (requestedEnabled !== null) return requestedEnabled;
+  return !persistedEnabled;
 }
 
 // 展示层 IP 掩码：只留前两段（足以区分机器，不暴露完整内网地址）。
@@ -1263,6 +1500,10 @@ function startLoginServer(ctx: AnyCtx): http.Server {
         const lock = failCounts.get(ip);
         if (lock && lock.count >= LOGIN_MAX_FAILS && lock.until > Date.now()) { res.writeHead(429); res.end("locked"); return; }
         const supplied = String(new URLSearchParams(await readBody(req)).get("password") || "");
+        // Issue #93：慢请求体并发时，各 handler 都在 await 前读了同一旧快照 → 并发写回同一计数绕过 5 次锁定。
+        // 在 await 之后同步重读最新计数再判 429 与累加（JS 单线程内读-判-写原子完成）。
+        const lockNow = failCounts.get(ip);
+        if (lockNow && lockNow.count >= LOGIN_MAX_FAILS && lockNow.until > Date.now()) { res.writeHead(429); res.end("locked"); return; }
         if (timingSafeEq(supplied, password)) {
           failCounts.delete(ip);
           // rc_session = 带过期时间的签名令牌：服务端校验签名与 exp（审查 #47）
@@ -1275,7 +1516,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           res.end();
           return;
         }
-        const count = (lock?.count ?? 0) + 1;
+        const count = (lockNow?.count ?? 0) + 1;
         failCounts.set(ip, { count, until: count >= LOGIN_MAX_FAILS ? Date.now() + LOGIN_LOCK_MS : 0 });
         if (failCounts.size > 200) for (const [k, v] of failCounts) if (v.until < Date.now()) failCounts.delete(k); // 防慢泄漏
         pushEvent("auth", "登录失败（" + (count >= LOGIN_MAX_FAILS ? "已锁 5 分钟" : count + "/5") + "）");
@@ -1320,7 +1561,9 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           void upstreamAlive(); // 后台刷新上游可达性（不阻塞本响应）
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
-            running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
+            running: !!(gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid) && currentUrl), // Issue #33：双进程存活且已捕获 URL 才 true
+            enabled: cfg.enabled === true,
+            phase: computePhaseSnapshot(),
             url: currentUrl,
             // 固定隧道（named）状态面：模式/域名/授权凭据/授权流程进行中
             tunnelMode: (cfg.tunnelMode || "quick") === "named" ? "named" : "quick",
@@ -1450,21 +1693,22 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           if (toggleBusy) { res.writeHead(409, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "启停操作进行中，请稍候" })); return; }
           toggleBusy = true;
           try {
-            // 目标态语义：body 里带 enabled 就用它（幂等，双击不会变成「启→停」）；
-          // 旧客户端（无 body）仍按翻转处理（复审 B-P2-2）
-          let want: boolean | null = null;
-          try {
-            const parsed = JSON.parse((await readBody(req)) || "{}") as { enabled?: unknown };
-            if (typeof parsed.enabled === "boolean") want = parsed.enabled;
-          } catch { /* 没有 body 或不是 JSON → 按翻转 */ }
-          const target = want === null ? !cfg.enabled : want;
-            if (target) await startTunnel(ctx);
-            else stopTunnel(ctx);
-            if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志"); // await 后重查（审查 #48）
-            cfg = { ...cfg, enabled: target } as Config;
-            if (!saveSettings()) throw new Error("settings persist failed"); // 进程已实际切换：cfg 与之对齐，仅上报持久化失败
+            let want: boolean | null = null;
+            try {
+              const parsed = JSON.parse((await readBody(req)) || "{}") as { enabled?: unknown };
+              if (typeof parsed.enabled === "boolean") want = parsed.enabled;
+            } catch { /* 没有 body 或不是 JSON → 按翻转 */ }
+            // Issue #33：toggle 与 boot(autoStart) 走同一条 Promise 串行队列，消除 autoStart↔toggle 并发双拉窗口。
+            await withLifecycleLock(async () => {
+              const target = resolveToggleTarget(want, cfg.enabled === true);
+              if (target) await startTunnel(ctx);
+              else stopTunnel(ctx);
+              if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志"); // await 后重查（审查 #48）
+              cfg = { ...cfg, enabled: target } as Config;
+              if (!saveSettings()) throw new Error("settings persist failed"); // 进程已实际切换：cfg 与之对齐，仅上报持久化失败
+            });
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true, enabled: target }));
+            res.end(JSON.stringify({ ok: true, enabled: cfg.enabled === true, phase: computePhaseSnapshot() }));
           } catch (e) {
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: (e as Error).message }));
@@ -1545,17 +1789,31 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           // 旧子进程的 close 由 g.tunnel !== child 代际守卫挡住——不按崩溃处理（不重拉、不通知）。
           const newMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
           const prevMode = (prevCfg.tunnelMode || "quick") === "named" ? "named" : "quick";
-          if (fields.tunnelMode !== undefined && newMode !== prevMode && gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) {
+          if (fields.tunnelMode !== undefined && newMode !== prevMode) {
+            // Issue #94：切换模式无条件清旧模式残留的退避重拉定时器与 URL 轮询，
+            // 否则隧道处于崩溃退避（已死）时切模式，旧定时器到期会按闭包硬编码模式静默拉起旧隧道。
+            clearTunnelRespawnTimer();
+            if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+            const wasAlive = Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid));
             stopping = true; // 旧子进程 close 期间不得当作崩溃
-            killChild(gen.tunnel);
-            gen.tunnel = null;
-            currentUrl = ""; // 旧地址随旧模式作废
-            try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
-            // named 预检失败只进横幅/事件（surface:false）——用户此刻就在管理页操作，循环推卡是噪音
-            if (newMode === "named") void spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
-            else spawnCloudflared(ctx, gen);
-            stopping = false; // 新子进程照常受重拉/通知管辖
-            pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：旧模式隧道已停，按新模式重新拉起`);
+            try {
+              if (wasAlive) {
+                killChild(gen.tunnel);
+                gen.tunnel = null;
+              }
+              currentUrl = ""; // 旧地址随旧模式作废
+              try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+              // 期望开启（cfg.enabled）时按新模式立即拉起；原本就是关断态则保持关断不擅自开启。
+              if (cfg.enabled === true) {
+                if (newMode === "named") void spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
+                else spawnCloudflared(ctx, gen);
+              }
+            } catch (spawnErr) {
+              pushEvent("down", "按新隧道模式切换异常：" + (spawnErr as Error).message);
+            } finally {
+              stopping = false; // 复审 M1：无条件复位（否则 wasAlive 且 enabled=false 会让 stopping 永久卡 true）
+            }
+            pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：${wasAlive || cfg.enabled === true ? "已按新模式处理" : "隧道保持关断，旧退避重拉已清除"}`);
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
@@ -1614,16 +1872,34 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             res.end(JSON.stringify({ ok: true, pending: true, loginUrl: cfLoginUrl || null }));
             return;
           }
+          // Issue #91：cloudflared 缺失时 spawn 会异步 emit 无人监听的 error → uncaughtException 打挂宿主；先预检明确拒绝。
+          if (binaryMissing("cloudflared", cfg)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "未找到 cloudflared 组件——请在环境检查处先点「安装缺失组件」装好 cloudflared 后再发起授权" }));
+            return;
+          }
           const bin = findBinary(cfg, "cloudflared");
           const loginLog = join(RUN_DIR, "cloudflared-login.log");
           try { writeFileSync(loginLog, ""); } catch { /* 清空失败则落追加 */ }
           let lout = -1;
           try { lout = openSync(loginLog, "a"); } catch { lout = -1; }
           cfLoginUrl = "";
-          cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: ["ignore", lout >= 0 ? lout : "ignore", lout >= 0 ? lout : "ignore"] });
+          try {
+            cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: ["ignore", lout >= 0 ? lout : "ignore", lout >= 0 ? lout : "ignore"] });
+          } catch (spawnErr) {
+            if (lout >= 0) { try { closeSync(lout); } catch { /* closed */ } }
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "启动 cloudflared 授权失败：" + (spawnErr as Error).message }));
+            return;
+          }
           try { writeFileSync(join(RUN_DIR, "cf-login.pid"), String(cfLoginChild.pid)); } catch { /* 兜底能力丢失 */ }
           say(ctx, "info", `[dsh-remote] cloudflared tunnel login spawning (pid ${cfLoginChild.pid})`);
           const child = cfLoginChild;
+          // Issue #91：必须监听 error（ENOENT/权限/二进制损坏），防止 EventEmitter 无监听 error 抛出 uncaughtException。
+          child.on("error", (err) => {
+            pushEvent("down", "cloudflared 授权进程异常：" + err.message);
+            say(ctx, "error", "[dsh-remote] cf-login child error: " + err.message);
+          });
           child.on("close", () => { if (lout >= 0) { try { closeSync(lout); } catch { /* closed */ } lout = -1; } });
           // 长驻等待授权（人在浏览器里操作）：unref 不吊住宿主事件循环
           child.unref?.();
@@ -1647,7 +1923,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           let loginUrl = "";
           for (let i = 0; i < 8 && child.pid && pidAlive(child.pid); i++) {
             await new Promise((r) => setTimeout(r, 1000));
-            loginUrl = extractLoginUrl(existsSync(loginLog) ? readFileSync(loginLog, "utf8") : "");
+            loginUrl = extractLoginUrl(tailFile(loginLog, 64 * 1024));
             if (loginUrl) break;
           }
           cfLoginUrl = loginUrl;
@@ -1771,6 +2047,57 @@ function tailFile(path: string, bytes: number): string {
   } catch { return ""; }
 }
 
+/** 安全读取 cloudflared 日志尾部（Issue #90）：全程 try/catch 且最多读末尾 256KB，绝不整文件灌入内存或抛异常打挂宿主。 */
+export function safeReadLogTail(logPath: string): string {
+  return tailFile(logPath, 256 * 1024);
+}
+
+/** 安全原子写隧道 URL（Issue #90）：磁盘满/目录不可写等异常只在内部降级吞掉，绝不逃进 setInterval 导致宿主 exit(1)。 */
+export function safeWriteUrl(urlValue: string, dir: string = RUN_DIR): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, "url");
+    const tmp = target + ".tmp";
+    writeFileSync(tmp, urlValue + "\n");
+    renameSync(tmp, target);
+  } catch { /* 写 url 失败仅丢断线兜底能力，下个 2s 周期会重试 */ }
+}
+
+/** 当前应启动的隧道模式（纯函数，供 respawn 定时器到期时按现场 cfg 分发，Issue #94）。 */
+export function currentTunnelKind(c: { tunnelMode?: string }): "quick" | "named" {
+  return c.tunnelMode === "named" ? "named" : "quick";
+}
+
+function clearTunnelRespawnTimer(): void {
+  if (tunnelRespawnTimer) {
+    clearTimeout(tunnelRespawnTimer);
+    timers.delete(tunnelRespawnTimer);
+    tunnelRespawnTimer = null;
+  }
+}
+
+/** 统一调度隧道退避重拉：到期按现场 cfg.tunnelMode 分发，且回调体全部包 try/catch（Issue #90 / #94）。 */
+function armTunnelRespawn(ctx: AnyCtx, g: GenState, delay: number): void {
+  clearTunnelRespawnTimer();
+  const t = setTimeout(() => {
+    timers.delete(t);
+    if (tunnelRespawnTimer === t) tunnelRespawnTimer = null;
+    try {
+      if (!(fiberAlive?.() ?? false) || cfg.autoRestart === false || g.dead || stopping) return;
+      if (currentTunnelKind(cfg) === "named") {
+        void spawnNamedCloudflared(ctx, g, { surface: false }).catch(() => {});
+      } else {
+        spawnCloudflared(ctx, g);
+      }
+    } catch (err) {
+      pushEvent("down", "隧道重拉调度异常已拦截（未影响宿主）：" + (err as Error).message);
+    }
+  }, delay);
+  tunnelRespawnTimer = t;
+  timers.add(t);
+}
+
+
 // caddy 的错误行是结构化 JSON：{"level":"error","logger":"http.log.error","msg":"..."}。
 // 注意：access log 写在**另一个文件**（RUN_DIR/access.log），caddy.log 里没有请求内容，
 // 所以远端无法伪造 error 行（复审 B-P2-8 核实过）。这里只认 http 日志器的 error/fatal。
@@ -1798,12 +2125,6 @@ function waitPortFree(port: number, tries = 10): Promise<boolean> {
   });
 }
 
-function procName(pid: number): string {
-  try {
-    const out = spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" });
-    return (out.stdout || "").trim().split("/").pop() || "";
-  } catch { return ""; }
-}
 
 function readPid(name: string): number {
   try { return Number(readFileSync(join(RUN_DIR, name + ".pid"), "utf8").trim()); } catch { return 0; }
@@ -1815,9 +2136,11 @@ function killChild(child: ChildProcess | null): void {
   const pid = child?.pid;
   if (!pid) return;
   try { process.kill(pid, "SIGTERM"); } catch { return; } // 已经没了
-  sleepSync(300); // 给它优雅退出的时间（只阻塞关停路径，不占事件循环线程）
+  sleepSync(300);
   if (!pidAlive(pid)) return;
   try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  // Issue #33 验收：SIGKILL 后有界等待真实退出（最多再等 500ms），调用方随后删记录时已退出
+  for (let i = 0; i < 10 && pidAlive(pid); i++) sleepSync(50);
 }
 
 // 同步小睡（仅关停路径用）：Atomics.wait 会**阻塞事件循环**（复审 P2-8：旧注释写错了）。
@@ -1947,41 +2270,108 @@ function saveSettings(): boolean {
   }
 }
 
-async function reapOrphans(ctx: AnyCtx): Promise<void> {
-  for (const name of ["caddy", "cloudflared"]) {
-    const pid = readPid(name);
-    if (pid > 0 && pidAlive(pid)) {
-      if (procName(pid) !== name) continue; // PID 复用给了别的程序——绝不误杀
-      try { process.kill(pid); say(ctx, "info", `[dsh-remote] reaped orphan ${name} (pid ${pid})`); } catch { /* gone */ }
-      rmSync(join(RUN_DIR, name + ".pid"));
-    }
-  }
-  // pid 文件丢失/损坏时的兜底：按 argv 形状找出本插件的残留进程。
-  // 事故 2026-11-28：DSH 被强杀后 caddy 变孤儿且 pid 文件已丢 → 端口 4080 被占 →
-  // 启动直接失败（「插件没生效」）。
-  // 形状匹配（不是子串匹配）：子串匹配会连用户的 curl/grep 一起杀掉（复审 P0-2）。
-  const psOut = spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" }).stdout || "";
-  const owned = findOwnedPids(psOut, {
+function ownedPidOptions(): OwnedPidOptions {
+  return {
     caddyConfigPath: join(RUN_DIR, "Caddyfile"),
     tunnelEntry: TUNNEL_ENTRY,
     tunnelConfigPath: namedConfigFile(),
     tunnelName: sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote",
+  };
+}
+
+/** 有界等待进程退出后按当前身份重新核验再决定是否 SIGKILL（Issue #33）。 */
+async function terminateOwnedVerified(pid: number, kind: "caddy" | "cloudflared", ctx: AnyCtx, reason: string, recStartToken = ""): Promise<boolean> {
+  if (!pidAlive(pid)) return true;
+  try { process.kill(pid, "SIGTERM"); say(ctx, "info", `[dsh-remote] reaped orphan ${kind} (pid ${pid}): ${reason}`); } catch { /* gone */ }
+  for (let i = 0; i < 20 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  if (!pidAlive(pid)) return true;
+  // SIGKILL 前重新核验身份（防等待期间 PID 复用误杀无关进程）
+  const stillOk = verifyCandidateIdentity({
+    kind,
+    recordPid: pid,
+    currentPid: pid,
+    recordStartToken: recStartToken,
+    currentStartToken: procStartTokenOf(pid),
+    currentArgv: procArgvTokens(pid),
+    opts: ownedPidOptions(),
+    hasOwnedLogFd: kind === "cloudflared" ? hasOwnedLogFd(pid) : undefined,
+    pidCwdMatches: kind === "caddy" ? procCwdMatches(pid) : null,
   });
-  for (const pid of owned) {
-    if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // 自己刚起的那个
-    try { process.kill(pid, "SIGTERM"); say(ctx, "info", `[dsh-remote] reaped orphan by argv (pid ${pid})`); } catch { /* gone */ }
-    // 等它真的死；不听话就 SIGKILL（复审 P1-4：只发 SIGTERM 会留下占端口的孤儿）
-    for (let i = 0; i < 15 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
-    if (pidAlive(pid)) {
-      try { process.kill(pid, "SIGKILL"); say(ctx, "warn", `[dsh-remote] orphan (pid ${pid}) ignored SIGTERM → SIGKILL`); } catch { /* gone */ }
+  if (stillOk) {
+    try { process.kill(pid, "SIGKILL"); say(ctx, "warn", `[dsh-remote] orphan (pid ${pid}) ignored SIGTERM → SIGKILL`); } catch { /* gone */ }
+    for (let i = 0; i < 10 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  }
+  return !pidAlive(pid);
+}
+
+async function reapOrphans(ctx: AnyCtx): Promise<void> {
+  const opts = ownedPidOptions();
+  // ① 有 pid 文件 / owner 记录的路径：精确 argv 形状 + startToken 核验（无 ps 时 procArgvTokens 走 /proc）
+  for (const name of ["caddy", "cloudflared"] as const) {
+    const pid = readPid(name);
+    let rec: ReturnType<typeof parsePidRecord> = null;
+    try { rec = parsePidRecord(readFileSync(join(RUN_DIR, name + ".owner.json"), "utf8")); } catch { /* absent */ }
+    if (pid > 0 && pidAlive(pid) && rec?.pid !== pid) rec = null; // owner 文件属于别的 pid（如记录滞后），仅当辅助不盲信
+    if (pid > 0 && pidAlive(pid)) {
+      if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // S3-B1：本代正在使用的进程绝不是孤儿，绝不回收自己
+      const ok = verifyCandidateIdentity({
+        kind: name,
+        recordPid: pid,
+        currentPid: pid,
+        recordStartToken: rec?.startToken || "",
+        currentStartToken: procStartTokenOf(pid),
+        currentArgv: procArgvTokens(pid),
+        opts,
+        hasOwnedLogFd: name === "cloudflared" ? hasOwnedLogFd(pid) : undefined,
+        pidCwdMatches: name === "caddy" ? procCwdMatches(pid) : null,
+      });
+      if (ok) {
+        const gone = await terminateOwnedVerified(pid, name, ctx, "pid 记录身份匹配", rec?.startToken || "");
+        // Issue #33：只有确认进程真的退出后才删除身份记录（防止没杀成反而丢掉回收凭据）
+        if (gone) {
+          try { rmSync(join(RUN_DIR, name + ".pid"), { force: true }); } catch { /* absent */ }
+          removeOwnerRecordIfMatch(name, pid);
+        } else {
+          pushEvent("down", `孤儿 ${name} (pid ${pid}) 未能终止——保留身份记录供下次重试`);
+        }
+      } else {
+        // 身份不符绝不杀：清掉已过期指向其它进程的 pid 文件以免误导，并留事件说明
+        try { if (readPid(name) === pid) { rmSync(join(RUN_DIR, name + ".pid"), { force: true }); removeOwnerRecordIfMatch(name, pid); } } catch { /* absent */ }
+        pushEvent("config", `跳过孤儿回收：pid ${pid} 身份未通过本插件核验（不杀）`);
+      }
     }
   }
-  if (owned.length) await waitPortFree(GATE_PORT, 20);
-  if (!(await waitPortFree(GATE_PORT))) {
-    throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关在跑：先 dsh-web stop）— fail loud，不抢端口`);
+  // ② 无 pid 文件兜底：优先 ps 枚举，ps 不可用时自动用 /proc 全表枚举（Debian slim 无 procps 环境），
+  //    形状匹配沿用 findOwnedPids（子串误杀 curl/grep 已在测试锁死）；cloudflared 额外要求本插件日志 fd 归属证据。
+  let psOut = "";
+  try {
+    const r = spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" });
+    if (!r.error && r.status === 0) psOut = String(r.stdout || "");
+  } catch { /* ps 不可用 */ }
+  const procTable = procfsProcessTable();
+  const combined = psOut && procTable ? psOut + "\n" + procTable : (psOut || procTable);
+  const owned = [...new Set(findOwnedPids(combined, opts))];
+  let reapedCount = 0;
+  for (const pid of owned) {
+    if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue; // 自己刚起的那个
+    const av = procArgvTokens(pid);
+    const kindGuess = av && av[0] ? (av[0].includes("cloudflared") ? "cloudflared" : av[0].includes("caddy") ? "caddy" : null) : null;
+    if (!kindGuess) { pushEvent("config", `候选进程 (pid ${pid}) 无法读取完整 argv——不杀`); continue; }
+    const isCf = kindGuess === "cloudflared";
+    // cloudflared 命令行参数是通用形状时必须有本插件日志 fd 证据；caddy 已精确锁定本插件 Caddyfile + cwd（/proc 可读时）
+    const strongEnough = isCf ? hasOwnedLogFd(pid) : (procCwdMatches(pid) !== false);
+    if (!strongEnough) {
+      pushEvent("config", `无 pid 记录的候选进程 (pid ${pid}) 归属证据不足——不杀，请人工确认`);
+      continue;
+    }
+    const ok = await terminateOwnedVerified(pid, isCf ? "cloudflared" : "caddy", ctx, "argv/fd 强归属匹配");
+    if (ok) reapedCount++;
   }
-  // 9091 是本插件专属：上一代 fiber 释放有延迟 —— 但 login server 的 listen 自带 EADDRINUSE 重试，
-  // 自己的 server 正占着这个端口时干等 3 秒纯属浪费（复审 P2-6）
+  if (reapedCount > 0) await waitPortFree(GATE_PORT, 15);
+  // S3-B1 配套：端口被本代自己的密码门监听不是「外来占用」（自愈重启路径），仅 foreign 占用才 fail loud
+  if ((await portBusy(GATE_PORT)) && !(gen.caddy?.pid && pidAlive(gen.caddy.pid))) {
+    throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关或未知进程在跑：请人工确认占用者后处理）— fail loud，不抢端口`);
+  }
   if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
 
@@ -2033,15 +2423,23 @@ function killCfLogin(): void {
 
 function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.caddy?.pid && pidAlive(g.caddy.pid)) return; // 幂等（S3-B1/M2 根治）：本代密码门已存活绝不重复拉起
   const caddyfile = join(RUN_DIR, "Caddyfile");
   caddyStartedAt = Date.now();
   // 原子写：宿主在写一半时被杀 → 截断的 Caddyfile 会让下次启动用坏配置（复审 B-P2-10）
   try {
+    mkdirSync(RUN_DIR, { recursive: true });
     const tmp = caddyfile + ".tmp";
     writeFileSync(tmp, renderCaddyfile());
     renameSync(tmp, caddyfile);
-  } catch {
-    writeFileSync(caddyfile, renderCaddyfile()); // 兜底直写
+  } catch (firstErr) {
+    // 兜底直写同样必须 try/catch：respawn 定时器调用本函数时，二次裸抛会成 uncaughtException 打挂宿主（Issue #90）
+    try {
+      mkdirSync(RUN_DIR, { recursive: true });
+      writeFileSync(caddyfile, renderCaddyfile()); // 兜底直写
+    } catch (secondErr) {
+      throw new Error("Caddyfile 写入失败：" + (secondErr as Error).message + "（初次错误：" + (firstErr as Error).message + "）");
+    }
   }
   g.caddy = spawn(findBinary(cfg, "caddy"), ["run", "--config", caddyfile], {
     cwd: RUN_DIR,
@@ -2049,6 +2447,7 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
     stdio: ["ignore", "ignore", "ignore"],
   });
   try { writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid)); } catch { /* 写失败只丢兜底能力（复审 P2-1） */ }
+  writeOwnerRecord("caddy", g.caddy.pid, findBinary(cfg, "caddy"), ["run", "--config", caddyfile]);
   g.caddy.on("error", (e) => { pushEvent("down", "caddy 启动失败：" + e.message); say(ctx, "error", "[dsh-remote] caddy error: " + e.message); });
   const child = g.caddy; // 身份校验用（复审 P2-7）
   // 用 close 而不是 exit：spawn 失败（二进制缺失 ENOENT）只触发 error+close，
@@ -2056,7 +2455,7 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   child.on("close", () => {
     // 只删「还属于自己」的 pid 文件：两代共用同一个文件，
     // 旧代的 exit 若无条件删，会把新一代刚写的 pid 抹掉（复审三轮：代际隔离用例不稳定）
-    try { if (readPid("caddy") === child.pid) rmSync(join(RUN_DIR, "caddy.pid"), { force: true }); } catch { /* absent */ }
+    try { if (readPid("caddy") === child.pid) { rmSync(join(RUN_DIR, "caddy.pid"), { force: true }); removeOwnerRecordIfMatch("caddy", child.pid); } } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉
     if (!alive()) return; // fiber 已死（宿主关停中）：不重拉不通知
     if (g.caddy !== child) return; // 已经换了一代进程
@@ -2079,13 +2478,14 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
     const delay = respawnDelayMs(gateFailStreak - 1);
     pushEvent("down", `密码门（caddy）退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${gateFailStreak} 次）`);
     openIncident(ctx, reason, gateFailStreak, "密码门");
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g); }, delay);
+    const t = setTimeout(() => { timers.delete(t); try { if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g); } catch (e) { pushEvent("down", "密码门重拉异常已拦截：" + (e as Error).message); } }, delay);
     timers.add(t);
   });
 }
 
 function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {}): void {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return; // 幂等（S3-B1/M2 根治）：本代隧道已存活绝不重复拉起
   let bootAnnounce = opts.boot === true; // DSH 本体启动带起的第一次推送：标题用「DSH 已启动」（蓝色），与手动开启区分
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   const logFile = join(RUN_DIR, "cloudflared.log");
@@ -2094,10 +2494,12 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
   try { out = openSync(logFile, "a"); } catch { out = -1; }
   // 上一轮的地址随进程一起失效了：先删掉，别让页面/CLI 继续显示死链
   try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
+  const quickArgs = ["tunnel", "--url", TUNNEL_ENTRY, "--no-autoupdate", "--protocol", "http2"];
   g.tunnel = spawn(findBinary(cfg, "cloudflared"),
-    ["tunnel", "--url", TUNNEL_ENTRY, "--no-autoupdate", "--protocol", "http2"],
+    quickArgs,
     { stdio: ["ignore", out >= 0 ? out : "ignore", out >= 0 ? out : "ignore"] });
   try { writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid)); } catch { /* 写失败只丢兜底能力 */ }
+  writeOwnerRecord("cloudflared", g.tunnel.pid, findBinary(cfg, "cloudflared"), quickArgs);
   say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${g.tunnel.pid})`);
 
   const startedAt = Date.now();
@@ -2109,7 +2511,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     // 进程已死就别再从上一轮的旧日志里捞地址：否则 currentUrl 会被填成死链，
     // 稳定窗口也会在「隧道已死」的时刻被武装 → 推出一条假的「已恢复」（复审 P1-1）
     if (!child.pid || !pidAlive(child.pid)) return;
-    const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+    const text = safeReadLogTail(logFile); // Issue #90：安全尾读，绝不裸 readFileSync
     // 只认真隧道地址：失败日志里的 api.trycloudflare.com 是 API 端点（事故 2026-11-28）
     const found = extractTunnelUrl(text);
     if (found) {
@@ -2117,7 +2519,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
       if (announced) bootAnnounce = false; // 首次捕获已消费：之后地址变化走 changed
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
-      writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+      safeWriteUrl(captured.currentUrl); // Issue #90：写失败内部降级不抛出
       lastFailReason = "";
       if (incident.open) {
         // 故障事件进行中：等稳定窗口（30s 不断）再报「已恢复」——抖动一次刷一条。
@@ -2150,7 +2552,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
   child.on("close", () => {
     if (out >= 0) { try { closeSync(out); } catch { /* closed */ } out = -1; }
     // 同上：pid 文件是共用的，只删自己那份
-    try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
+    try { if (readPid("cloudflared") === child.pid) { rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); removeOwnerRecordIfMatch("cloudflared", child.pid); } } catch { /* absent */ }
     if (stopping) return; // 命令式停止：不是崩溃，不重拉不通知
     if (!alive()) return; // fiber 已死（宿主关停中）：不重拉不通知
     if (g.tunnel !== child) return; // 已经换了一代进程 —— 不是这一代的崩溃
@@ -2161,10 +2563,11 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     failStreak += 1;
     // 又死了：稳定窗口重新开始算
     if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
-    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    const reason = describeTunnelFailure(safeReadLogTail(logFile));
     lastFailReason = reason;
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; } // 不重拉就别再轮询已死进程的地址（审查 P2）
+      clearTunnelRespawnTimer();
       pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
       say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
       openIncident(ctx, reason, failStreak, "隧道");
@@ -2175,8 +2578,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     const delay = respawnDelayMs(failStreak - 1);
     pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
     openIncident(ctx, reason, failStreak, "隧道");
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCloudflared(ctx, g); }, delay);
-    timers.add(t);
+    armTunnelRespawn(ctx, g, delay);
   });
 }
 
@@ -2238,6 +2640,7 @@ export function ensureNamedTunnelReady(cfgNow: Config, bin: string): NamedPrefli
 
 async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean; throwOnError?: boolean; surface?: boolean } = {}): Promise<void> {
   const alive = () => fiberAlive?.() ?? false;
+  if (g.tunnel?.pid && pidAlive(g.tunnel.pid)) return; // 幂等（S3-B1/M2 根治）：本代隧道已存活绝不重复拉起
   let bootAnnounce = opts.boot === true;
   const tunnelName = sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote";
   const fixedUrl = "https://" + String(cfg.tunnelHostname || "").trim().toLowerCase();
@@ -2267,6 +2670,7 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
   g.tunnel = spawn(findBinary(cfg, "cloudflared"), args,
     { stdio: ["ignore", out >= 0 ? out : "ignore", out >= 0 ? out : "ignore"] });
   try { writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid)); } catch { /* 写失败只丢兜底能力 */ }
+  writeOwnerRecord("cloudflared", g.tunnel.pid, findBinary(cfg, "cloudflared"), args);
   say(ctx, "info", `[dsh-remote] cloudflared (named) spawning (pid ${g.tunnel.pid}, tunnel ${tunnelName})`);
 
   const startedAt = Date.now();
@@ -2276,14 +2680,14 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
   currentUrl = "";
   urlTimer = setInterval(() => {
     if (!child.pid || !pidAlive(child.pid)) return;
-    const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+    const text = safeReadLogTail(logFile); // Issue #90
     // 地址是固定的，判据换成「隧道已注册」：注册成功才对外宣告（半注册状态不发死链）
     if (logHasRegisteredConnection(text)) {
       const captured = applyCapturedUrl(fixedUrl, lastAnnouncedUrl);
       if (announced) bootAnnounce = false;
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
-      writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+      safeWriteUrl(captured.currentUrl); // Issue #90
       lastFailReason = "";
       if (incident.open) {
         if (!stabilityTimer) armStabilityTimer(ctx, g);
@@ -2308,7 +2712,7 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
   const child = g.tunnel;
   child.on("close", () => {
     if (out >= 0) { try { closeSync(out); } catch { /* closed */ } out = -1; }
-    try { if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); } catch { /* absent */ }
+    try { if (readPid("cloudflared") === child.pid) { rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true }); removeOwnerRecordIfMatch("cloudflared", child.pid); } } catch { /* absent */ }
     if (stopping) return;
     if (!alive()) return;
     if (g.tunnel !== child) return;
@@ -2317,10 +2721,11 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
     try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
     failStreak += 1;
     if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
-    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    const reason = describeTunnelFailure(safeReadLogTail(logFile));
     lastFailReason = reason;
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      clearTunnelRespawnTimer();
       pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
       say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
       openIncident(ctx, reason, failStreak, "隧道");
@@ -2329,11 +2734,7 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
     const delay = respawnDelayMs(failStreak - 1);
     pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
     openIncident(ctx, reason, failStreak, "隧道");
-    const t = setTimeout(() => {
-      timers.delete(t);
-      if (alive() && cfg.autoRestart !== false && !g.dead) void spawnNamedCloudflared(ctx, g).catch(() => {});
-    }, delay);
-    timers.add(t);
+    armTunnelRespawn(ctx, g, delay);
   });
 }
 
@@ -2417,8 +2818,9 @@ function armStabilityTimer(ctx: AnyCtx, g: GenState): void {
 // ---------- 命令式启停（toggle 用；不动 profile = 不触发条目重启） ----------
 
 async function startTunnel(ctx: AnyCtx): Promise<void> {
-  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 已在跑（双击防抖）
+  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid) && gen.caddy?.pid && pidAlive(gen.caddy.pid)) return; // 门与隧道都活着才早退（S3-m1）
   stopping = false;
+  stopInProgress = false;
   // 组件缺失 = 明确报错引导安装（负责人 2026-12-16 要求：首次配置时一起装好），而不是 spawn ENOENT 的天书
   const missing = (["cloudflared", "caddy"] as const).filter((n) => binaryMissing(n, cfg));
   if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
@@ -2426,8 +2828,24 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
   // await 期间宿主可能已经关停：这时再 spawn 出来的子进程没人持有句柄 → 永远不会被回收，
   // 还会占着 4080（复审 B-P0-3）
   if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
+  lastFailReason = ""; // 新一次手动启动清掉上次失败原因，避免新启动误显成 error
   spawnCaddy(ctx, gen);
   spawnHostWatchdog(ctx, gen); // 宿主崩溃时收掉隧道/密码门（先于隧道拉起：pid 文件是它运行时才读的）
+  // Issue #33：先等 Caddy 监听就绪或确认退出，再起 cloudflared 指向门（避免门没起来隧道空转）
+  const gateUp = await waitForGateListening({
+    checkBusy: portBusy,
+    isAlive: () => !!gen.caddy?.pid && pidAlive(gen.caddy.pid) && gen.caddy.exitCode === null && hostAlive(),
+    port: GATE_PORT,
+    timeoutMs: 4000, // 真实 Caddy 本地监听毫秒级；4s 足够且不拖垮上层超时预算（S3-M1）
+  });
+  if (!gateUp) {
+    // 只收自己这一代尚未就绪的 Caddy，绝不调 stopTunnel 置全局 stopping（否则会压掉 Caddy close 回调的故障通知）
+    killChild(gen.caddy);
+    gen.caddy = null;
+    stopping = false;
+    throw new Error(`密码门（caddy）在超时内未能监听 ${GATE_PORT}——已取消隧道拉起，请查看 caddy 日志`);
+  }
+  if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return; // 修门后隧道原本活着：不重拉第二个隧道
   // 模式分发：quick = 原样；named = 先预检（授权/域名/建隧道/DNS/config）再拉起，
   // 预检失败向上抛——toggle 的 500 会把人话错误带回管理页
   if ((cfg.tunnelMode || "quick") === "named") {
@@ -2438,8 +2856,11 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
 }
 
 function stopTunnel(ctx: AnyCtx): void {
+  stopInProgress = true;
   killCfLogin(); // 等授权的 login 进程也一并收掉（隧道没在跑时点停止同样成立）
-  if (!gen.tunnel && !gen.caddy) { currentUrl = ""; return; }
+  clearTunnelRespawnTimer();
+  if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+  if (!gen.tunnel && !gen.caddy) { currentUrl = ""; stopInProgress = false; return; }
   stopping = true;
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
@@ -2455,7 +2876,8 @@ function stopTunnel(ctx: AnyCtx): void {
   // 事件状态一并复位：手动 stop→start 之后若又失败，必须能再推一条「已断开」（复审 P1-2）
   incident = newIncidentState();
   failStreak = 0; gateFailStreak = 0;
-  for (const f of ["caddy.pid", "cloudflared.pid", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
+  for (const f of ["caddy.pid", "cloudflared.pid", "caddy.owner.json", "cloudflared.owner.json", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
+  stopInProgress = false; // 停止完成后 phase 回 stopped
   pushEvent("down", "远程访问已停止（链接已失效）");
   say(ctx, "info", "[dsh-remote] tunnel + gate stopped by owner");
 }
@@ -2489,7 +2911,7 @@ export function renderCaddyfile(): string {
 	# rc_session = 签名会话令牌（v1.<exp>.<sig>）：门只做格式匹配，签名与过期在插件侧 /rc-api 校验（审查 #47）
 	# rc_session 存在才走门（无 cookie → 登录页）；门内先 forward_auth 到插件做真实校验
 	# （签名 + 过期），伪造/过期/重置前令牌一律 401（审查三轮 P1-1：格式匹配 ≠ 授权）。
-	@authed header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+	@authed header_regexp Cookie rc_session=v1[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+
 	@login path /rc-login
 	@api path /rc-api/*
 	@localapi remote_ip 127.0.0.1
@@ -2534,7 +2956,7 @@ export function renderCaddyfile(): string {
 	# API/RPC 无 Cookie 或 Cookie 格式不符：直接 JSON 401，不进 HTML 登录页（Issue #35）
 	@rcRpcNoAuth {
 		path /api /api/*
-		not header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+		not header_regexp Cookie rc_session=v1[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+
 	}
 	handle @rcRpcNoAuth {
 		header Content-Type "application/json; charset=utf-8"
@@ -2621,20 +3043,43 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       // 跟随启动模式：每次宿主启动自动拉起隧道（URL 捕获后会经飞书推送 started 通知）；
       // 手动模式：隧道保持停止，等用户在管理面点「启动」。
       if (cfg.autoStart !== true) return; // idle：管理面在，隧道不在
-      await reapOrphans(ctx);
-      if (!isAlive()) return;
-      stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
-      spawnCaddy(ctx, myGen);
-      spawnHostWatchdog(ctx, myGen); // 宿主崩溃时由看门狗收掉隧道/密码门（不占进程）
-      // 模式分发（与 startTunnel 同构）：named 预检失败只留事件与页面横幅——
-      // 授权是主人的一次性主动动作，开机循环推飞书只会变成噪音
-      if ((cfg.tunnelMode || "quick") === "named") {
-        await spawnNamedCloudflared(ctx, myGen, { boot: true, surface: false });
-      } else {
-        spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
-      }
-      cfg = { ...cfg, enabled: true } as Config; // autoStart 拉起后同步状态（审查 #48：cfg 与实际一致）
-      saveSettings();
+      // Issue #33：autoStart 与手动 toggle 共享串行队列；且启动验证通过后才把 enabled=true 落盘。
+      await withLifecycleLock(async () => {
+        if (!isAlive()) return;
+        await reapOrphans(ctx);
+        if (!isAlive()) return;
+        stopping = false; // 新一代不是「手动停止」状态：退出回调要能重拉、要能通知（复审 B-P2-3）
+        spawnCaddy(ctx, myGen);
+        spawnHostWatchdog(ctx, myGen); // 宿主崩溃时由看门狗收掉隧道/密码门（不占进程）
+        const gateUp = await waitForGateListening({
+          checkBusy: portBusy,
+          isAlive: () => !myGen.dead && !!myGen.caddy?.pid && pidAlive(myGen.caddy.pid) && myGen.caddy.exitCode === null,
+          port: GATE_PORT,
+          timeoutMs: 6000,
+        });
+        if (!gateUp || !isAlive()) {
+          // 不调 stopTunnel 不设全局 stopping：Caddy 若已崩溃退出，其自身 close 回调负责推 1 条「已断开」与退避重拉；
+          // 本分支只确保「门未就绪绝不拉起 cloudflared」。若后来手动点启动，startTunnel 会重新走完整就绪链。
+          if (!isAlive()) return;
+          killChild(myGen.caddy);
+          myGen.caddy = null;
+          pushEvent("down", "开机拉起：密码门（caddy）未在超时内监听就绪，未拉起 cloudflared");
+          return;
+        }
+        // 模式分发（与 startTunnel 同构）：named 预检失败只留事件与页面横幅——
+        // 授权是主人的一次性主动动作，开机循环推飞书只会变成噪音
+        if ((cfg.tunnelMode || "quick") === "named") {
+          await spawnNamedCloudflared(ctx, myGen, { boot: true, surface: false });
+        } else {
+          spawnCloudflared(ctx, myGen, { boot: true }); // DSH 本体启动：首推「DSH 已启动」（蓝）
+        }
+        if (myGen.tunnel?.pid && pidAlive(myGen.tunnel.pid)) {
+          cfg = { ...cfg, enabled: true } as Config; // autoStart 实际拉起成功才同步 enabled（审查 #48 / Issue #33）
+          saveSettings();
+        } else {
+          pushEvent("down", "开机拉起隧道进程未存活——保留 enabled=false 如实反映未运行");
+        }
+      });
     };
     boot().catch((e) => {
       say(ctx, "error", "[dsh-remote] 启动失败：" + (e as Error).message);
@@ -2655,6 +3100,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       }
       shutdownNotified = false; // 新一代（HMR / 重启）重新武装
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      clearTunnelRespawnTimer();
       if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
       for (const t of timers) clearTimeout(t);
       timers.clear();
@@ -2669,7 +3115,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       if (incidentTimer) { clearInterval(incidentTimer); timers.delete(incidentTimer); incidentTimer = null; }
       incident = newIncidentState();
       failStreak = 0; gateFailStreak = 0;
-      for (const f of ["caddy.pid", "cloudflared.pid", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
+      for (const f of ["caddy.pid", "cloudflared.pid", "caddy.owner.json", "cloudflared.owner.json", "url"]) { try { rmSync(join(RUN_DIR, f)); } catch { /* absent */ } }
       say(ctx, "info", "[dsh-remote] tunnel + gate + login server stopped, state cleaned");
     };
   });

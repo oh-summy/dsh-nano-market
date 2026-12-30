@@ -89,6 +89,11 @@ const zh = {
   loadingUsers: "正在读取通讯录…",
   noUsers: "没有匹配的人或群",
   directoryUnavailable: "读不到飞书通讯录——可能是应用没有通讯录权限，或本机 9092 端口的目录服务没启动。",
+  directoryCodeLabel: "错误码：",
+  directoryLogIdLabel: "log_id（提工单凭据）：",
+  directoryDetailLabel: "错误详情：",
+  directoryHelpsLabel: "官方帮助：",
+  directoryUnresolvedNote: "找到 {n} 条成员记录但缺少 open_id（可能缺用户 ID 字段权限、数据范围不含或已离职）——可在后台核对通讯录字段权限，或手填 open_id。",
   useManager: "用管理员",
   managerPrefix: "管理员",
   selectedUser: "已选",
@@ -198,6 +203,11 @@ const en = {
   loadingUsers: "Reading the directory…",
   noUsers: "No matching people or groups",
   directoryUnavailable: "The Feishu directory cannot be read — the app may lack directory permission, or the directory service on local port 9092 is not running.",
+  directoryCodeLabel: "Error code: ",
+  directoryLogIdLabel: "log_id (for support ticket): ",
+  directoryDetailLabel: "Error detail: ",
+  directoryHelpsLabel: "Official docs: ",
+  directoryUnresolvedNote: "Found {n} member record(s) without an open_id (missing user-ID field permission, out of the data scope, or resigned) — check directory field permissions in the admin console, or paste an open_id manually.",
   useManager: "Use manager",
   managerPrefix: "Manager",
   selectedUser: "Selected",
@@ -282,6 +292,72 @@ function readList(text) {
 function grantToList(currentText, openId) {
   const list = String(currentText || "").split("\n").map((item) => item.trim()).filter(Boolean);
   return (list.includes(openId) ? list : [...list, openId]).join("\n");
+}
+
+// Issue #42：官方帮助域名白名单——只有这些前缀的 URL 才渲染成链接（防 javascript: XSS）。
+const DIRECTORY_HELP_URL_PREFIXES = ["https://open.feishu.cn/", "https://open.larksuite.com/"];
+
+function isOfficialHelpUrl(url) {
+  return typeof url === "string" && DIRECTORY_HELP_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
+}
+
+/**
+ * unavailable 时的诊断块：结构化原因（state.reason）+ 官方帮助链接（state.detail.helps）。
+ * 纯函数：接受快照式 state，测试可直接传 fixture 调用，不依赖组件状态。
+ */
+function directoryDiagnosticNodes(state, t) {
+  const nodes = [];
+  // Issue #42 复审：顶层 code 与飞书 log_id 必须在界面真正展示出来（排障/提工单凭据，不再只丢在 state 里）
+  if (state && state.code !== undefined && state.code !== null) {
+    nodes.push(jsxs("div", { className: "cl-users-detail", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryCodeLabel") }),
+      jsx("span", { children: String(state.code) }),
+    ] }, "cl-code"));
+  }
+  if (state?.detail?.logId) {
+    nodes.push(jsxs("div", { className: "cl-users-detail", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryLogIdLabel") }),
+      jsx("span", { children: String(state.detail.logId) }),
+    ] }, "cl-logid"));
+  }
+  if (state && state.reason) {
+    nodes.push(jsxs("div", { className: "cl-users-detail", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryDetailLabel") }),
+      jsx("span", { children: String(state.reason) }),
+    ] }, "cl-detail"));
+  }
+  const helps = Array.isArray(state?.detail?.helps) ? state.detail.helps : [];
+  const official = helps.filter((item) => isOfficialHelpUrl(item && item.url));
+  if (official.length > 0) {
+    nodes.push(jsxs("div", { className: "cl-users-helps", children: [
+      jsx("span", { className: "cl-users-detail-label", children: t("directoryHelpsLabel") }),
+      ...official.map((item, index) => jsx("a", {
+        href: item.url,
+        target: "_blank",
+        rel: "noreferrer",
+        children: item.description || item.url,
+      }, item.url + ":" + index)),
+    ] }, "cl-helps"));
+  }
+  return nodes;
+}
+
+/** unavailable 提示块：保留 directoryUnavailable 标题 + 结构化诊断与官方链接。 */
+function directoryUnavailableNode(state, t) {
+  return jsxs("div", { className: "cl-users-note warn", children: [
+    jsx("div", { children: t("directoryUnavailable") }),
+    // Issue #42：真正渲染结构化原因与官方帮助链接，而不是只留泛化提示。
+    ...directoryDiagnosticNodes(state, t),
+  ] });
+}
+
+/** 有成员匹配到记录但缺 open_id 时的如实提示（不伪装成「无权限」）。 */
+function unresolvedNoteNode(count, t) {
+  return jsx("p", {
+    className: "cl-users-note warn",
+    role: "status",
+    children: t("directoryUnresolvedNote").replace("{n}", String(count)),
+  });
 }
 
 function definition(field) {
@@ -999,7 +1075,8 @@ function GuideDialog({ onClose, t }) {
 
 /** 统一搜索：一个人、一个群、一个 id 都能搜到，命中即授权。 */
 function DirectoryPicker({ value, onEdit, t, disabled }) {
-  const [state, setState] = React.useState({ status: "idle", users: [], chats: [], manager: null, reason: "" });
+  // Issue #42：快照里保留结构化诊断（reason/detail）与 unresolvedCount，渲染层如实展示。
+  const [state, setState] = React.useState({ status: "idle", users: [], chats: [], manager: null, reason: "", code: null, detail: null, unresolvedCount: 0 });
   const [query, setQuery] = React.useState("");
 
   const load = React.useCallback(async () => {
@@ -1009,12 +1086,39 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
       if (!response.ok) throw new Error("HTTP " + response.status);
       const body = await response.json();
       if (body && body.ok) {
-        setState({ status: "ready", users: body.users || [], chats: body.chats || [], manager: body.manager || null, reason: "" });
+        setState({
+          status: "ready",
+          users: body.users || [],
+          chats: body.chats || [],
+          manager: body.manager || null,
+          reason: (body && body.reason) || "",
+          code: body && body.code != null ? body.code : null,
+          detail: (body && body.detail) || null,
+          unresolvedCount: Number((body && body.unresolvedCount) || 0),
+        });
         return;
       }
-      setState({ status: "unavailable", users: [], chats: [], manager: null, reason: (body && body.reason) || "directory unavailable" });
+      setState({
+        status: "unavailable",
+        users: [],
+        chats: [],
+        manager: null,
+        reason: (body && body.reason) || "directory unavailable",
+        code: body && body.code != null ? body.code : null,
+        detail: (body && body.detail) || null,
+        unresolvedCount: 0,
+      });
     } catch (error) {
-      setState({ status: "unavailable", users: [], chats: [], manager: null, reason: (error && error.message) || "directory unavailable" });
+      setState({
+        status: "unavailable",
+        users: [],
+        chats: [],
+        manager: null,
+        reason: (error && error.message) || "directory unavailable",
+        code: null,
+        detail: null,
+        unresolvedCount: 0,
+      });
     }
   }, []);
 
@@ -1059,7 +1163,7 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
   const body = state.status === "loading"
     ? jsx("div", { className: "cl-users-note", children: t("loadingUsers") })
     : state.status === "unavailable"
-      ? jsx("div", { className: "cl-users-note warn", children: t("directoryUnavailable") })
+      ? directoryUnavailableNode(state, t)
       : users.length === 0 && chats.length === 0
         ? jsx("div", { className: "cl-users-note", children: t("noUsers") })
         : jsxs("div", { className: "cl-users-list", children: [
@@ -1108,6 +1212,7 @@ function DirectoryPicker({ value, onEdit, t, disabled }) {
       jsx("span", { className: "cl-users-label", children: t("pickUser") }),
       head,
       body,
+      state.status === "ready" && state.unresolvedCount > 0 ? unresolvedNoteNode(state.unresolvedCount, t) : null,
       jsx("p", { className: "cl-users-note", children: t("pickUserHint") }),
     ],
   });
@@ -1218,3 +1323,10 @@ function apply(ctx) {
     }, LarkConfigCard),
   )), "connect-lark: settings page");
 }
+
+// Issue #42：诊断渲染是纯函数，显式挂到 module.exports 供测试与宿主复用
+// （lib 包装脚本只追加 apply/inject/grantToList，这里的导出随源码自带）。
+exports.isOfficialHelpUrl = isOfficialHelpUrl;
+exports.directoryDiagnosticNodes = directoryDiagnosticNodes;
+exports.directoryUnavailableNode = directoryUnavailableNode;
+exports.unresolvedNoteNode = unresolvedNoteNode;

@@ -110,6 +110,13 @@ The bundle ships disabled (`cordis.patch.yml`: `enabled: false`). Flip it to `tr
 - 端口硬约束：整条链路写死 DSH 默认端口 **3080**（插件 Caddy 上游 `UPSTREAM_HOST`），改端口会打断链路。
 - **launchd 协同**（装了开机自启 agent 的 macOS）：DSH 的启停只归一方管理，绝不双实例——`start` 在 DSH 未运行时优先 `bootstrap` 重新装载 agent（由 launchd 拉起）；`stop` 停隧道后 `bootout` 卸载 agent（否则 KeepAlive 会立刻复活 DSH，「已停止」就是假的）；无 agent 的机器由 CLI 直接 detached 拉起。
 
+### 进程身份与启停安全（v0.7.3）
+
+- **精简容器（无 `ps`/`lsof`）**：插件与 `dsh-web` CLI 在 `ps`/`lsof` 不可用时自动降级读取 Linux `/proc`（`cmdline` NUL 参数、`stat` `starttime` 启动令牌、socket inode 属主），macOS 保留 `ps`/`lsof` 链；所有内核来源均不可用或身份不明时一律 fail closed 不杀进程、不抢端口。
+- **绝不凭进程名回收**：caddy 必须精确匹配 `--config` 为本插件 `Caddyfile`，cloudflared 须匹配完整参数形状并在遗留无记录时具备本插件日志 fd 归属证据；PID 复用（`starttime` 不一致）一律不杀。身份记录写为原子 `*.owner.json`，确认进程退出后才删记录。
+- **幂等启停与互斥**：CLI 开关隧道发送显式 `{ enabled: true }` / `{ enabled: false }` 请求，不会因隧道处于崩溃退避窗口而误把开关关掉；`dsh-web start` 带跨进程启动锁（防 PID 复用误判与偷锁竞态）与端口预检，launchd 托管下不裸拉第二个 `dsh web`。
+- **Caddy 就绪检查点与串行队列**：启动隧道前先等 Caddy 监听就绪，Caddy 未就绪绝不拉 cloudflared；`boot(autoStart)` 与手动启停共用串行队列；`named` 预检失败不会把 `enabled=true` 写入配置，`/rc-api/state` 额外提供 `enabled` 与 `phase` 字段。
+
 ## How it works
 
 ```

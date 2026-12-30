@@ -114,20 +114,53 @@ test("the tab uses the host's own components and tokens, not a look of its own",
   assert.doesNotMatch(source, /jsx[s]?\([^)]*\},\s*\[/);
 });
 
-test("the read-failure state keeps controls in place, says it once, and offers a retry", () => {
+test("the four bundle-read states never fake an OFF switch or an uninstalled plugin, and offer a retry", () => {
   const source = readFileSync(join(pkgDir, "client-src/client.js"), "utf8");
-  // 长解释只在横幅里出现一次（读取失败时不再闪「未安装」，开关保持原位）
+  // 四态单一事实源：bundlesState ∈ loading/ready/stale/unknown；缓存只给 stale 视觉水合。
+  assert.match(source, /const \[bundlesState, setBundlesState\] = useState/);
+  assert.match(source, /const bundlesFresh = bundlesState === "ready"/);
+  assert.doesNotMatch(source, /bundlesLoaded|setBundlesFresh/);
+  assert.doesNotMatch(source, /stateKnown:/, "旧 stateKnown 布尔已删除（不能用 entries 缓存冒充 bundles 已知）");
+  // loading / unknown / stale 走中性占位 (stateControl)，只有 ready 才渲染 Switch。
+  assert.match(source, /const switchEl = ready\s*\n\s*\? jsx\(P\.Switch/);
+  assert.match(source, /stateControl\(\{ t, bundlesState, status, pending: bundlesPending, retrying: refreshing, onRetry \}\)/);
+  assert.match(source, /data-bundles-state/);
+  assert.match(source, /t\("stateLoading"\)/);
+  assert.match(source, /t\("stateUnknown"\)/);
+  assert.match(source, /t\("stateStale"\)/);
+  assert.match(source, /t\("stateStaleHint"\)/);
+  // 长解释只在横幅里出现一次（读取失败时不再闪「未安装」）
   assert.match(source, /t\("unknownState"\)/);
-  // 开关单一渲染，无「状态未知」占位分支（负责人 2026-11-23：进页即插件+开关，不留占位）
+  // 旧契约「任何状态都渲染同一个 Switch，unknown 时 disabled 变灰」已按 #37 验收标准删除：
+  // checked:false 的禁用开关会被读成 OFF；改为不渲染 Switch（见上）/ 不渲染「未安装」。
   assert.doesNotMatch(source, /status === "unknown"\s*\n\s*\? jsx\(P\.Switch/);
-  // 锁定条件单一实现（market-logic 的 switchLockedOut）：读取失败/未装入/宿主内置/只读/忙碌都不得操作
-  assert.match(source, /switchLockedOut\(\{ working, locked, status, readFailed, fresh: bundlesFresh \}\)/);
-  assert.match(source, /disabled: working \|\| !marketFresh/);
+  assert.doesNotMatch(source, /status === "unknown"\s*\n\s*\? jsx\(P\.Switch[\s\S]*disabled: switchLockedOut/);
+  // 锁定条件单一实现（market-logic 的 switchLockedOut）：只有 ready 才可能解锁（state !== ready 一律锁）。
+  assert.match(source, /switchLockedOut\(\{ working, locked, status, state: bundlesState \}\)/);
+  assert.doesNotMatch(source, /readFailed/);
+  // 列表与详情的更新门控：本轮市场索引 + 本机清单都 ready 才放行。
+  assert.match(source, /disabled: working \|\| !marketFresh \|\| !ready/);
+  assert.match(source, /disabled: working \|\| busy !== "" \|\| bundlesPending \|\| !marketFresh \|\| !ready/);
+  assert.match(source, /disabled: working \|\| busy !== "" \|\| !ready/);
   // 横幅带重试入口，且重试有进行中文案
   assert.match(source, /nmk-retry/);
   assert.match(source, /t\("retrying"\)/);
   // 图标加载失败回退宿主默认图形，不留碎图
   assert.match(source, /onError: \(\) => setFailed\(true\)/);
+});
+
+test("zh and en dictionaries expose the exact same key set (including the four-state copy)", () => {
+  const source = readFileSync(join(pkgDir, "client-src/client.js"), "utf8");
+  const keys = (name) => {
+    const block = source.match(new RegExp("const " + name + " = \\{([\\s\\S]*?)\\n\\};"))[1];
+    return [...block.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)].map((m) => m[1]).sort();
+  };
+  const zhKeys = keys("zh");
+  const enKeys = keys("en");
+  assert.deepEqual(zhKeys, enKeys);
+  for (const key of ["stateLoading", "stateUnknown", "stateStale", "stateStaleHint", "stateStaleEnabled", "stateStaleOff", "stateStaleNotInstalled"]) {
+    assert.ok(zhKeys.includes(key), "missing dictionary key: " + key);
+  }
 });
 
 test("bundle patch inserts the plugin without a second enable switch", () => {

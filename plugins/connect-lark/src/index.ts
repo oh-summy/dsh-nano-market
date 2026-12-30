@@ -190,6 +190,15 @@ function loopbackOrigins(): string[] {
   return origins;
 }
 
+/** Issue #95：本机通讯录目录服务（9092）的允许 Origin 集合——绝不包含 opaque "null"，由 apply 与行为回归测试共用。 */
+export function directoryAllowedOrigins(ctx: AnyCtx): Set<string> {
+  const allowed = new Set<string>();
+  for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) {
+    if (candidate && candidate !== "null") allowed.add(candidate);
+  }
+  return allowed;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<Timed<T>> {
   return new Promise<Timed<T>>((resolve) => {
     let settled = false;
@@ -1040,6 +1049,15 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
    *  走宿主 settings 服务 → configEditor → profile patch → loader 热更新，
    *  与 Web 设置页的 form.actions().save() 完全同源（同一份 cordis.patch.yml 配置）。
    *  绝不自己写 patch 文件：那会绕过宿主的原子写 + HMR 序列化（曾导致配置被截断）。 */
+  // Issue #99：卡片快速连点会并发提交多个配置写事务；宿主 dsh-hmr 互斥锁对
+  // 嵌套/时序冲突直接 reject（"HMR transactions cannot be nested"），不排队重试。
+  // 把所有配置写串行化：并发调用在此排队，绝不并发进宿主事务。
+  let configWriteChain: Promise<unknown> = Promise.resolve();
+  const withConfigWriteLock = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = configWriteChain.then(fn, fn);
+    configWriteChain = next.then(() => undefined, () => undefined);
+    return next;
+  };
   const writePluginConfig = async (patch: Partial<ResolvedConfig>): Promise<void> => {
     const settings = ctx.get?.("settings") as any;
     if (!settings?.mutate) throw new Error("宿主 settings 服务不可用，无法保存配置");
@@ -1049,7 +1067,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       path: [field],
       value: value === "" ? undefined : value,
     }));
-    await settings.mutate(ns, ops);
+    await withConfigWriteLock(() => settings.mutate(ns, ops));
   };
 
   /** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
@@ -1058,18 +1076,18 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
    *  两步分开报错：配置保存失败 ≠ 会话投影失败。权限切换可能被宿主拒绝
    *  （持久终端开着时不能改 sandbox 模式——真机实证 2026-11-17），此时配置已保存，
    *  新会话/关闭终端后按新配置生效，必须如实告知而不是笼统说「设置未生效」。 */
-  const applyDimension = async (chan: LarkChannel, chatId: string, controlName: string, partial: Partial<ResolvedConfig>, dedupKey?: string): Promise<void> => {
+  const applyDimension = async (chan: LarkChannel, chatId: string, controlName: string, partial: Partial<ResolvedConfig>, dedupKey?: string, cardMessageId?: string): Promise<void> => {
     try {
       // 1) 写配置（唯一事实源）。工作区切换 → **默认开启新对话**（负责人 2026-11-18 需求；
       //    历史可在「对话」下拉接回）。立即在新工作区创建全新会话并绑定——不清绑定等
       //    下一条消息（那会落回确定性会话 = 接回旧历史，与「默认新开」语义冲突）。
       await writePluginConfig(partial);
-      if (controlName === "workspace") { console.log("[probe-branch] enter");
+      if (controlName === "workspace") {
         const fromCwd = currentCwd(chatId);
         const fromWsTitle = (settingsData?.workspaces ?? []).find((w) => w.path === fromCwd)?.title
           ?? fromCwd.split("/").filter(Boolean).pop() ?? fromCwd;
         plainWorkspaceTitle = fromWsTitle;
-        console.log("[probe-branch] before clear"); clearSessionBinding(chatId); console.log("[probe-branch] after clear");
+        clearSessionBinding(chatId);
         const newCwd = partial.defaultPath || fromCwd;
         try {
           const created: any = await ctx.sessionController.create({ cwd: newCwd });
@@ -1089,11 +1107,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
               .slice(0, 12)
               .map((s) => ({ sessionId: s.sessionId, title: s.title, updatedAt: s.updatedAt }));
             try {
-              console.log("[probe-branch] before send");
               const sent = await withTimeout(chan.send(chatId, { card: buildWorkspaceSwitchCard(plainWorkspaceTitle, toWsTitle, wsSessions) }), 8_000);
               // withTimeout 超时返回 {ok:false} 而不抛——显式转 throw，让降级文案可达（审查 P2-1）
               if (!sent?.ok) throw new Error("workspace switch card send timeout");
-            } catch (sendError) { console.log("[probe-branch] send catch:", (sendError as Error).message);
+            } catch (sendError) {
               ctx.logger?.warn?.("[connect-lark] workspace switch card send failed: " + (sendError as Error).message);
               await sendBounded(chan, chatId, "🔄 **已切换工作区** · " + nowStamp() + "\n从 **" + (plainWorkspaceTitle || "未知") + "** 切换至 **" + toWsTitle + "** · 已开启新对话（不继承历史）\n可在「会话设置 → 对话」下拉接回之前工作区的历史会话");
             }
@@ -1141,9 +1158,6 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         // 投影失败也释放 dedup 键：配置已保存但当前会话未生效，重试是用户最可能
         // 的动作，不能被 60s dedup 静默吞掉（审查 P2-3）
         if (dedupKey) dedupTable.delete(dedupKey);
-        // 投影失败也释放 dedup 键：配置已保存但当前会话未生效，重试是用户最可能
-        // 的动作，不能被 60s dedup 静默吞掉（审查 P2-3）
-        if (dedupKey) dedupTable.delete(dedupKey);
         void Promise.resolve(chan.send(chatId, {
           markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 配置已保存但当前会话未切换" + (controlName === "permission" ? "权限" : "") + "：" + (e as Error).message + "\n新对话（或宿主开放该权限档后）会按新配置生效",
         })).catch(() => {});
@@ -1152,6 +1166,11 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + (e as Error).message);
       // 失败释放 dedup 键：让用户 60s 内可以直接重试（审查 P1-5）
       if (dedupKey) dedupTable.delete(dedupKey);
+      // Issue #99：卡片控件是乐观回显——写失败必须把设置卡片纠正为【实际生效值】，
+      // 否则用户看到"已切换到新模型"而配置其实没写成功（显示不等于实际）。
+      if (cardMessageId) {
+        void Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
+      }
       void Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + (e as Error).message + "（请重试）" })).catch(() => {});
     }
   };
@@ -1275,11 +1294,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       // 3) 授权用户目录（本机只读 HTTP 面）：配置页用同一个搜索框找人、找群。
       //    允许的来源 = 这个 DSH 实例自己的广告地址（隧道域名等）+ 回环地址。
       //    之前写死一份清单，Cloudflare 域名一换就 403，选择器直接废了。
+      //    Issue #95：绝不信任 "null"（沙箱页/本地文件/隐身窗口伪造的 Origin）——
+      //    白名单只收真实页面来源，Origin: null 一律 403。
       try {
-        const allowed = new Set<string>(["null"]);
-        for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) {
-          if (candidate) allowed.add(candidate);
-        }
+        const allowed = directoryAllowedOrigins(ctx); // Issue #95：统一由导出函数构造，杜绝 null origin
         directoryService = await startDirectoryService({
           allowedOrigins: allowed,
           directory: () => fetchDirectory((chan as any).rawClient),
@@ -1317,6 +1335,9 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         }
       };
       runManager = new RunManager({
+        peekSessionId: (chatId) => plain.agentOwnership === "attach-gui"
+          ? (plain.attachSessionId || "")
+          : (chatState(chatId).sessionId || deterministicSessionId(chatId, currentCwd(chatId))),
         resolveAgent: async (chatId, title) => {
           const existing = runManager?.getSlot(chatId);
           if (plain.agentOwnership === "attach-gui") {
@@ -1346,7 +1367,14 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           };
           // 快路径：同一会话 id 且 agent 还活着 → 直接复用。
           // 模型/强度/权限是【会话投影】（applyDimension 已写），不再因配置指纹变化而重建会话。
-          if (existing?.agent && existing.sessionId === expectedSessionId) {
+          // 存活校验（Issue #96 复审）：注册表里该会话必须还是这个 agent——
+          // 已被外部销毁（get 落空）或替换时不得复用死 agent，落入下方重建流程。
+          // ctx.agents.get 不存在（旧宿主/mock）时跳过校验。
+          const registryAlive = existing?.agent && typeof ctx.agents?.get === "function"
+            ? ctx.agents.get(expectedSessionId) === existing.agent
+            : true;
+          if (existing?.agent && existing.sessionId === expectedSessionId &&
+              registryAlive) {
             // 安全修复（Issue #34 复审 P1-1）：Web 热改权限不会重建 slot，快路径也必须按当前配置核对权限。
             // follow-dsh 不覆盖；目标预设未注册或宿主拒绝切换时 fail loud 冒泡——绝不在「界面以为已安全收窄」下带 danger 运行。
             applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
@@ -1354,10 +1382,14 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
             await present(existing.sessionId);
             return { agent: existing.agent, sessionId: existing.sessionId, handle: existing.handle };
           }
-          // 会话 id 变化（切工作区/新对话）或 agent 已不在：释放旧 handle，新建/恢复（不 force-push 配置）。
+          // 会话 id 变化（切工作区/新对话）、注册表已换 agent，或 agent 已不在：
+          // 释放旧 handle，新建/恢复（不 force-push 配置）。
           if (existing?.handle) {
-            try { await Promise.resolve(existing.handle.dispose()); } catch { /* already gone */ }
-            existing.handle = null;
+            // Issue #96：同会话可能被其它 chat 绑定复用（「对话」下拉共享 sessionId）——
+            // 不能直接 dispose 共享 live agent，交给 RunManager 统一移交或释放。
+            let releaseResult: "transferred" | "disposed" | "kept" = "disposed";
+            try { releaseResult = (await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId)) ?? "disposed"; } catch { /* already gone */ }
+            if (releaseResult !== "kept") existing.handle = null; // 若同一 handle 仍被其它 slot 持有，仅丢失引用不影响（由持有 slot 负责）
             existing.agent = null;
             existing.sessionId = "";
           }
@@ -1745,7 +1777,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           // 写插件配置（与 Web 设置页同一份）+ 让当前会话立即生效（失败发通知）。
           // 透传 dedup 键：失败时释放，允许用户立即重试（审查 P1-5）。
           // 工作区切换的记录（可交互卡片）由 applyDimension 发送——此处不回 toast。
-          void applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option);
+          void applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option, evt.messageId);
           if (controlName === "workspace") return;
           const dimLabels: Record<string, string> = { workspace: "工作区", model: "模型", effort: "思考强度", permission: "权限" };
           const field: string = controlName;
@@ -1964,8 +1996,8 @@ export { cwdTag } from "./overrides.js";
 export { loadStates, saveStates, defaultStatePath, type ChatState, type ChatStateMap } from "./session-map.js";
 export { admitImage, buildImageContent, IMAGE_UNSUPPORTED_REPLY, downloadImageBounded, downloadInboundImage, MAX_IMAGE_BYTES, FEISHU_CDN_HOSTS } from "./images.js";
 export { RunManager } from "./run.js";
-export { fetchDirectoryUsers, listDirectoryUsers } from "./users.js";
-export type { DirectoryUser, DirectoryResult } from "./users.js";
+export { fetchDirectoryUsers, listDirectoryUsers, formatDirectoryReason, describeUnresolvedUsers } from "./users.js";
+export type { DirectoryUser, DirectoryResult, Directory, DirectoryHelpLink, DirectoryErrorDetail, DirectoryDiagnostic } from "./users.js";
 export { startDirectoryService, DIRECTORY_PORT } from "./directory-service.js";
 export type { DirectoryService } from "./directory-service.js";
 export type { RunSlot, RunState, RunManagerOptions } from "./run.js";

@@ -686,16 +686,16 @@ var RunManager = class {
 		}
 		slot.lastActiveAt = Date.now();
 		slot.state = "running";
+		slot.pendingSessionId = this.opts.peekSessionId?.(chatId) || "";
 		try {
-			const { agent, sessionId, handle } = await this.opts.resolveAgent(chatId, title);
+			const resolved = await this.opts.resolveAgent(chatId, title);
+			slot.pendingSessionId = "";
+			const { agent, sessionId, handle } = resolved;
 			if (this.disposed) {
-				if (handle) await handle.dispose();
+				if (handle && handle !== slot.handle) await handle.dispose().catch(() => {});
 				throw new Error("RunManager is disposed");
 			}
-			if ([...this.slots.values()].some((other) => other !== slot && other.sessionId === sessionId && (other.state === "running" || other.state === "cancelling"))) {
-				if (handle) await handle.dispose();
-				throw new Error("Session is already running in another chat");
-			}
+			if ([...this.slots.values()].some((other) => other !== slot && (other.sessionId || other.pendingSessionId) === sessionId && (other.state === "running" || other.state === "cancelling"))) throw new Error("Session is already running in another chat");
 			slot.agent = agent;
 			slot.handle = handle;
 			slot.sessionId = sessionId;
@@ -747,6 +747,7 @@ var RunManager = class {
 			this.opts.followup(agent, this.opts.buildMessage(content, source));
 			return slot;
 		} catch (error) {
+			slot.pendingSessionId = "";
 			this.cleanup(chatId);
 			slot.state = "idle";
 			slot.streamDone?.();
@@ -846,9 +847,44 @@ var RunManager = class {
 	async disposeSlot(chatId) {
 		const slot = this.slots.get(chatId);
 		if (!slot) return;
-		this.cleanup(chatId);
-		if (slot.handle) await Promise.resolve(slot.handle.dispose()).catch(() => {});
 		this.slots.delete(chatId);
+		this.cleanup(chatId);
+		const handle = slot.handle;
+		slot.handle = null;
+		if (handle) await this.releaseSharedHandle(handle, slot.sessionId || slot.pendingSessionId || "", chatId);
+	}
+	/**
+	* 释放一个 agent handle：先检查同会话是否还有其它 slot 在用（Issue #96）。
+	*
+	* 两个 chat 绑定同一 sessionId（「对话」下拉复用同一会话）时，后绑定的 slot
+	* 经 createOrResumeAgent 复用 live agent、handle 为 null——唯一的 handle 留在
+	* 先创建的 slot 上。此时直接 dispose() 会停掉共享 agent，杀掉另一端正在运行
+	* 的回合，且对方 slot 从此持有死 agent。因此：
+	*   - 有其它 slot 共用该会话 → 移交给其中第一个没有 handle 的 slot，绝不 dispose；
+	*   - 共用者全都有 handle → 不移交也不 dispose（各自的 handle 各自管）；
+	*   - 没有任何其它共用者 → 才真正 dispose（资源不泄漏）。
+	*
+	* @param handle 要释放的 handle（调用方保证非空）
+	* @param fromSessionId 该 handle 所属的会话 id
+	* @param excludeChatId 持有者的 chatId（移交目标不找自己）
+	* @returns 三态字符串："transferred" = 已移交其它共用 slot；"disposed" = 已安全销毁；"kept" = 仍被其它 slot 引用未动
+	*/
+	async releaseSharedHandle(handle, fromSessionId, excludeChatId) {
+		const sharers = [...this.slots.values()].filter((slot) => slot.chatId !== excludeChatId && (slot.sessionId || slot.pendingSessionId) === fromSessionId);
+		if (sharers.length === 0) {
+			await Promise.resolve(handle.dispose()).catch(() => {});
+			return "disposed";
+		}
+		const target = sharers.find((slot) => !slot.handle);
+		if (target) {
+			target.handle = handle;
+			return "transferred";
+		}
+		if (sharers.every((slot) => slot.handle && slot.handle !== handle)) {
+			await Promise.resolve(handle.dispose()).catch(() => {});
+			return "disposed";
+		}
+		return "kept";
 	}
 	/** Wait for in-flight runs to settle before teardown.
 	* Used by config-save cleanup so a turn is not cancelled mid-reply.
@@ -898,14 +934,18 @@ var RunManager = class {
 			} catch {}
 		}
 		for (const chatId of this.slots.keys()) this.cleanup(chatId);
-		for (const slot of this.slots.values()) {
-			try {
-				if (slot.handle) await slot.handle.dispose();
-			} catch (e) {
-				failures.push(e);
-			}
-			slot.state = "idle";
+		const handles = /* @__PURE__ */ new Set();
+		for (const slot of this.slots.values()) if (slot.handle) {
+			handles.add(slot.handle);
 			slot.handle = null;
+		}
+		for (const handle of handles) try {
+			await handle.dispose();
+		} catch (e) {
+			failures.push(e);
+		}
+		for (const slot of this.slots.values()) {
+			slot.state = "idle";
 			slot.cancelController = null;
 		}
 		this.slots.clear();
@@ -917,17 +957,138 @@ var RunManager = class {
 	}
 };
 // src/users.ts
+/** 官方文档域名白名单：只有这些前缀的 URL 才渲染为可点击链接（防 javascript: XSS）。 */
+const DIRECTORY_HELP_URL_PREFIXES = ["https://open.feishu.cn/", "https://open.larksuite.com/"];
 /** 飞书该接口的 page_size 上限是 50，超过就 400。 */
 const PAGE_SIZE = 50;
 /** 最多翻几页：通讯录很大时不至于把整本拉下来。 */
 const MAX_PAGES = 4;
+/** 典型的通讯录权限错误码（不武断映射：只有出现它们或显式 violations 才走权限分类）。 */
+const PERMISSION_DENIED_CODES = /* @__PURE__ */ new Set([99991672, 99991679]);
+function firstString(source, keys) {
+	if (!source || typeof source !== "object") return "";
+	const record = source;
+	for (const key of keys) {
+		const value = record[key];
+		if (typeof value === "string" && value) return value;
+	}
+	return "";
+}
+/** permission_violations[] 项：兼容字符串或含 scope/action 字段的对象。 */
+function normalizeViolations(raw) {
+	if (!Array.isArray(raw)) return [];
+	const out = [];
+	for (const item of raw) {
+		if (typeof item === "string") {
+			const text = item.trim();
+			if (text) out.push(text);
+			continue;
+		}
+		if (item && typeof item === "object") {
+			const text = [firstString(item, [
+				"scope",
+				"name",
+				"permission"
+			]), firstString(item, [
+				"action",
+				"op",
+				"type"
+			])].filter(Boolean).join(":");
+			if (text) out.push(text);
+		}
+	}
+	return out;
+}
+/** helps[] 项：兼容 {url|link, description|text} 对象与纯字符串 URL；只保留官方域名。 */
+function normalizeHelps(raw) {
+	if (!Array.isArray(raw)) return [];
+	const out = [];
+	for (const item of raw) {
+		let url = "";
+		let description = "";
+		if (typeof item === "string") url = item;
+		else if (item && typeof item === "object") {
+			url = firstString(item, ["url", "link"]);
+			description = firstString(item, [
+				"description",
+				"text",
+				"msg"
+			]);
+		}
+		url = url.trim();
+		if (!url) continue;
+		if (!DIRECTORY_HELP_URL_PREFIXES.some((prefix) => url.startsWith(prefix))) continue;
+		out.push({
+			url,
+			...description ? { description } : {}
+		});
+	}
+	return out;
+}
+/** 40004 + no dept authority 的官方口径：不是缺某个 API scope，而是数据权限范围不够。 */
+const DEPT_AUTHORITY_HINT = "通讯录数据权限范围（可见部门/人员范围）不足：目标部门不在应用的通讯录数据权限范围内；若需覆盖全员请在飞书后台调整通讯录权限范围并发布版本/通过审核生效";
+/** 显式权限错误的口径：列缺失 scope，且说明列表接口接受多种权限组合。 */
+const SCOPE_HINT = "缺少通讯录 API 权限：列表接口支持多种通讯录只读权限组合（不一定是单一 scope），请在飞书后台为应用开通以下缺失的权限并通过审核";
+/**
+* 把飞书错误结构整理成可读 reason + 结构化 detail（Issue #42，SDK/raw 两路径共用）。
+*
+* 兼容三种输入：
+*   - 直接的飞书 body / SDK 返回：{ code, msg, error: { message, log_id, permission_violations, helps } }
+*   - Axios 风格抛错：err.response.data 才是飞书 body；
+*   - 普通Error（网络失败等）：保留 message。
+* 未知结构保留原文（msg / Error message / fallback），不编造原因、不武断归因。
+*/
+function formatDirectoryReason(input, fallback = "directory request failed") {
+	let payload = input;
+	if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+		const nested = payload.response;
+		if (nested && typeof nested === "object" && nested.data !== void 0) payload = nested.data;
+	}
+	if (payload instanceof Error) payload = { message: payload.message };
+	const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : void 0;
+	const code = typeof record?.code === "number" ? record.code : void 0;
+	const errorObj = record?.error && typeof record.error === "object" ? record.error : void 0;
+	const msg = firstString(record, ["msg", "message"]) || firstString(errorObj, ["message"]);
+	const logId = firstString(errorObj, ["log_id", "logId"]) || firstString(record, ["log_id", "logId"]);
+	const violations = normalizeViolations(errorObj?.permission_violations ?? record?.permission_violations);
+	const helps = normalizeHelps(errorObj?.helps ?? record?.helps);
+	const detail = {
+		...msg ? { msg } : {},
+		...logId ? { logId } : {},
+		...violations.length > 0 ? { permissionViolations: violations } : {},
+		...helps.length > 0 ? { helps } : {}
+	};
+	const original = [code !== void 0 ? "code " + code : "", msg].filter(Boolean).join(" ");
+	let reason;
+	if (code === 40004 && /no dept authority/i.test([msg, firstString(errorObj, ["message"])].join(" "))) reason = DEPT_AUTHORITY_HINT + (original ? "（原始错误：" + original + "）" : "");
+	else if (violations.length > 0 || code !== void 0 && PERMISSION_DENIED_CODES.has(code)) reason = SCOPE_HINT + (violations.length > 0 ? "：" + violations.join("、") : "") + (original ? "（原始错误：" + original + "）" : "");
+	else if (msg) reason = msg;
+	else if (record) reason = fallback;
+	else reason = String(payload ?? "") || fallback;
+	return {
+		reason,
+		...code !== void 0 ? { code } : {},
+		...Object.keys(detail).length > 0 ? { detail } : {}
+	};
+}
+/** 全部条目缺 open_id 时的如实说明（不是权限/网络失败，不该伪装成 unavailable）。 */
+function describeUnresolvedUsers(count) {
+	return "查询成功，但有 " + String(count) + " 个成员记录缺少 open_id（可能缺用户 ID 字段权限、数据范围不含或已离职）——可在后台核对通讯录字段权限，或手填 open_id";
+}
+/** 把诊断里的可选字段平铺进返回对象（保持 reason 之外不破坏既有使用方）。 */
+function diagnosticFields(result) {
+	const fields = {};
+	if (result.code !== void 0) fields.code = result.code;
+	if (result.detail) fields.detail = result.detail;
+	return fields;
+}
 /**
 * 拉取可授权用户列表。
 *
 * @param token - 飞书 tenant_access_token
 * @param fetchImpl - 注入的 fetch，便于测试
 * @param timeoutMs - 单次请求超时
-* @returns 用户列表与管理员；失败时 ok=false 且带原因
+* @returns 用户列表与管理员；失败时 ok=false 且带原因（含结构化诊断）
 */
 async function listDirectoryUsers(token, fetchImpl = fetch, timeoutMs = 8e3) {
 	const url = "https://open.feishu.cn/open-apis/contact/v3/users/find_by_department?user_id_type=open_id&department_id=0&page_size=" + String(PAGE_SIZE);
@@ -943,14 +1104,22 @@ async function listDirectoryUsers(token, fetchImpl = fetch, timeoutMs = 8e3) {
 		} catch {
 			parsed = void 0;
 		}
-		if (!response.ok || !parsed || parsed.code !== 0) return {
-			ok: false,
-			users: [],
-			reason: parsed?.msg || "HTTP " + String(response.status)
-		};
+		if (!response.ok || !parsed || parsed.code !== 0) {
+			const diagnostic = formatDirectoryReason(parsed ?? { message: "HTTP " + String(response.status) }, "HTTP " + String(response.status));
+			return {
+				ok: false,
+				users: [],
+				reason: diagnostic.reason,
+				...diagnosticFields(diagnostic)
+			};
+		}
 		const users = [];
+		let unresolvedCount = 0;
 		for (const item of parsed?.data?.items ?? []) {
-			if (!item?.open_id) continue;
+			if (!item?.open_id) {
+				unresolvedCount += 1;
+				continue;
+			}
 			const avatar = item.avatar;
 			const avatarUrl = typeof avatar === "object" && avatar !== null ? String(avatar.avatar_240 ?? avatar.avatar_640 ?? "") : typeof avatar === "string" ? avatar : "";
 			users.push({
@@ -962,16 +1131,26 @@ async function listDirectoryUsers(token, fetchImpl = fetch, timeoutMs = 8e3) {
 			});
 		}
 		const manager = users.find((user) => user.isManager);
+		if (users.length === 0 && unresolvedCount > 0) return {
+			ok: true,
+			users: [],
+			unresolvedCount,
+			reason: describeUnresolvedUsers(unresolvedCount),
+			...manager ? { manager } : {}
+		};
 		return {
 			ok: true,
 			users,
+			...unresolvedCount > 0 ? { unresolvedCount } : {},
 			...manager ? { manager } : {}
 		};
 	} catch (error) {
+		const diagnostic = formatDirectoryReason(error, "directory request failed");
 		return {
 			ok: false,
 			users: [],
-			reason: error?.message || "directory request failed"
+			reason: diagnostic.reason,
+			...diagnosticFields(diagnostic)
 		};
 	}
 }
@@ -979,12 +1158,13 @@ async function listDirectoryUsers(token, fetchImpl = fetch, timeoutMs = 8e3) {
 * 通过飞书 SDK 拉取可授权用户（SDK 自带 token 缓存，调用方无需持密钥）。
 *
 * @param client - 飞书 SDK 客户端（通常是 channel.rawClient）
-* @returns 用户列表与租户管理员；失败时 ok=false 且带原因
+* @returns 用户列表与租户管理员；失败时 ok=false 且带原因（含结构化诊断）
 */
 async function fetchDirectoryUsers(client) {
 	const users = [];
 	let manager;
-	let lastReason = "directory unavailable";
+	let diagnostic = { reason: "directory unavailable" };
+	let unresolvedCount = 0;
 	try {
 		let pageToken = "";
 		for (let page = 0; page < MAX_PAGES; page++) {
@@ -995,12 +1175,15 @@ async function fetchDirectoryUsers(client) {
 				...pageToken ? { page_token: pageToken } : {}
 			} });
 			if (response?.code !== 0) {
-				lastReason = response?.msg || lastReason;
+				diagnostic = formatDirectoryReason(response, diagnostic.reason);
 				break;
 			}
 			const items = response?.data?.items ?? [];
 			for (const item of items) {
-				if (!item?.open_id) continue;
+				if (!item?.open_id) {
+					unresolvedCount += 1;
+					continue;
+				}
 				const user = {
 					name: String(item.name ?? item.en_name ?? item.open_id),
 					openId: String(item.open_id),
@@ -1014,21 +1197,34 @@ async function fetchDirectoryUsers(client) {
 			pageToken = String(response?.data?.page_token ?? "");
 			if (!pageToken) break;
 		}
-		if (users.length === 0 && !manager) return {
-			ok: false,
-			users: [],
-			reason: lastReason
-		};
+		if (users.length === 0) {
+			if (unresolvedCount > 0) return {
+				ok: true,
+				users: [],
+				unresolvedCount,
+				reason: describeUnresolvedUsers(unresolvedCount),
+				...manager ? { manager } : {}
+			};
+			return {
+				ok: false,
+				users: [],
+				reason: diagnostic.reason,
+				...diagnosticFields(diagnostic)
+			};
+		}
 		return {
 			ok: true,
 			users,
+			...unresolvedCount > 0 ? { unresolvedCount } : {},
 			...manager ? { manager } : {}
 		};
 	} catch (error) {
+		const failed = formatDirectoryReason(error, "directory request failed");
 		return {
 			ok: false,
 			users: [],
-			reason: error?.message || "directory request failed"
+			reason: failed.reason,
+			...diagnosticFields(failed)
 		};
 	}
 }
@@ -1063,7 +1259,7 @@ async function fetchDirectoryChats(client) {
 * 一次拿到人和群：配置页用同一个搜索框找人、找群。
 *
 * @param client - 飞书 SDK 客户端（通常是 channel.rawClient）
-* @returns 通讯录 + 群聊目录；失败时 ok=false 且带原因
+* @returns 通讯录 + 群聊目录；失败时 ok=false 且带原因（含结构化诊断）
 */
 async function fetchDirectory(client) {
 	const users = await fetchDirectoryUsers(client);
@@ -1071,14 +1267,17 @@ async function fetchDirectory(client) {
 		ok: false,
 		users: [],
 		chats: [],
-		reason: users.reason
+		reason: users.reason,
+		...diagnosticFields(users)
 	};
 	const chats = await fetchDirectoryChats(client);
 	return {
 		ok: true,
 		users: users.users,
 		chats,
-		...users.manager ? { manager: users.manager } : {}
+		...users.manager ? { manager: users.manager } : {},
+		...users.unresolvedCount !== void 0 ? { unresolvedCount: users.unresolvedCount } : {},
+		...users.reason ? { reason: users.reason } : {}
 	};
 }
 // src/directory-service.ts
@@ -1387,6 +1586,12 @@ function loopbackOrigins() {
 	const origins = [];
 	for (let port = 3e3; port <= 9200; port++) origins.push("http://127.0.0.1:" + String(port), "http://localhost:" + String(port));
 	return origins;
+}
+/** Issue #95：本机通讯录目录服务（9092）的允许 Origin 集合——绝不包含 opaque "null"，由 apply 与行为回归测试共用。 */
+function directoryAllowedOrigins(ctx) {
+	const allowed = /* @__PURE__ */ new Set();
+	for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) if (candidate && candidate !== "null") allowed.add(candidate);
+	return allowed;
 }
 function withTimeout(promise, ms) {
 	return new Promise((resolve) => {
@@ -2170,6 +2375,12 @@ function apply(ctx, config = {}) {
 	*  走宿主 settings 服务 → configEditor → profile patch → loader 热更新，
 	*  与 Web 设置页的 form.actions().save() 完全同源（同一份 cordis.patch.yml 配置）。
 	*  绝不自己写 patch 文件：那会绕过宿主的原子写 + HMR 序列化（曾导致配置被截断）。 */
+	let configWriteChain = Promise.resolve();
+	const withConfigWriteLock = (fn) => {
+		const next = configWriteChain.then(fn, fn);
+		configWriteChain = next.then(() => void 0, () => void 0);
+		return next;
+	};
 	const writePluginConfig = async (patch) => {
 		const settings = ctx.get?.("settings");
 		if (!settings?.mutate) throw new Error("宿主 settings 服务不可用，无法保存配置");
@@ -2179,7 +2390,7 @@ function apply(ctx, config = {}) {
 			path: [field],
 			value: value === "" ? void 0 : value
 		}));
-		await settings.mutate(ns, ops);
+		await withConfigWriteLock(() => settings.mutate(ns, ops));
 	};
 	/** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
 	*  - 配置写：writePluginConfig → 宿主 settings.mutate → profile patch → loader 热更新；
@@ -2187,16 +2398,13 @@ function apply(ctx, config = {}) {
 	*  两步分开报错：配置保存失败 ≠ 会话投影失败。权限切换可能被宿主拒绝
 	*  （持久终端开着时不能改 sandbox 模式——真机实证 2026-11-17），此时配置已保存，
 	*  新会话/关闭终端后按新配置生效，必须如实告知而不是笼统说「设置未生效」。 */
-	const applyDimension = async (chan, chatId, controlName, partial, dedupKey) => {
+	const applyDimension = async (chan, chatId, controlName, partial, dedupKey, cardMessageId) => {
 		try {
 			await writePluginConfig(partial);
 			if (controlName === "workspace") {
-				console.log("[probe-branch] enter");
 				const fromCwd = currentCwd(chatId);
 				plainWorkspaceTitle = (settingsData?.workspaces ?? []).find((w) => w.path === fromCwd)?.title ?? fromCwd.split("/").filter(Boolean).pop() ?? fromCwd;
-				console.log("[probe-branch] before clear");
 				clearSessionBinding(chatId);
-				console.log("[probe-branch] after clear");
 				const newCwd = partial.defaultPath || fromCwd;
 				try {
 					const created = await ctx.sessionController.create({ cwd: newCwd });
@@ -2223,10 +2431,8 @@ function apply(ctx, config = {}) {
 							updatedAt: s.updatedAt
 						}));
 						try {
-							console.log("[probe-branch] before send");
 							if (!(await withTimeout(chan.send(chatId, { card: buildWorkspaceSwitchCard(plainWorkspaceTitle, toWsTitle, wsSessions) }), 8e3))?.ok) throw new Error("workspace switch card send timeout");
 						} catch (sendError) {
-							console.log("[probe-branch] send catch:", sendError.message);
 							ctx.logger?.warn?.("[connect-lark] workspace switch card send failed: " + sendError.message);
 							await sendBounded(chan, chatId, "🔄 **已切换工作区** · " + nowStamp() + "\n从 **" + (plainWorkspaceTitle || "未知") + "** 切换至 **" + toWsTitle + "** · 已开启新对话（不继承历史）\n可在「会话设置 → 对话」下拉接回之前工作区的历史会话");
 						}
@@ -2257,12 +2463,12 @@ function apply(ctx, config = {}) {
 			} catch (e) {
 				ctx.logger?.warn?.("[connect-lark] config saved but session projection failed: " + e.message);
 				if (dedupKey) dedupTable.delete(dedupKey);
-				if (dedupKey) dedupTable.delete(dedupKey);
 				Promise.resolve(chan.send(chatId, { markdown: "✅ 已保存到插件配置（Web 设置页同步可见）\n⚠️ 配置已保存但当前会话未切换" + (controlName === "permission" ? "权限" : "") + "：" + e.message + "\n新对话（或宿主开放该权限档后）会按新配置生效" })).catch(() => {});
 			}
 		} catch (e) {
 			ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + e.message);
 			if (dedupKey) dedupTable.delete(dedupKey);
+			if (cardMessageId) Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
 			Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + e.message + "（请重试）" })).catch(() => {});
 		}
 	};
@@ -2357,10 +2563,8 @@ function apply(ctx, config = {}) {
 			}
 			if (!currentAlive()) return;
 			try {
-				const allowed = /* @__PURE__ */ new Set(["null"]);
-				for (const candidate of [advertisedOrigin(ctx), ...loopbackOrigins()]) if (candidate) allowed.add(candidate);
 				directoryService = await startDirectoryService({
-					allowedOrigins: allowed,
+					allowedOrigins: directoryAllowedOrigins(ctx),
 					directory: () => fetchDirectory(chan.rawClient)
 				});
 				ctx.logger?.info?.("[connect-lark] user directory on 127.0.0.1:" + directoryService.port);
@@ -2398,6 +2602,7 @@ function apply(ctx, config = {}) {
 				}
 			};
 			runManager = new RunManager({
+				peekSessionId: (chatId) => plain.agentOwnership === "attach-gui" ? plain.attachSessionId || "" : chatState(chatId).sessionId || deterministicSessionId(chatId, currentCwd(chatId)),
 				resolveAgent: async (chatId, title) => {
 					const existing = runManager?.getSlot(chatId);
 					if (plain.agentOwnership === "attach-gui") {
@@ -2425,7 +2630,8 @@ function apply(ctx, config = {}) {
 							ctx.logger?.warn?.("[connect-lark] session presentation failed: " + error.message);
 						}
 					};
-					if (existing?.agent && existing.sessionId === expectedSessionId) {
+					const registryAlive = existing?.agent && typeof ctx.agents?.get === "function" ? ctx.agents.get(expectedSessionId) === existing.agent : true;
+					if (existing?.agent && existing.sessionId === expectedSessionId && registryAlive) {
 						applyOwnedPermissionToAgent(ctx, existing.agent, plain.permissionPreset, "existing");
 						registerMediaTool(existing.agent, chatId, existing.sessionId);
 						await present(existing.sessionId);
@@ -2436,10 +2642,11 @@ function apply(ctx, config = {}) {
 						};
 					}
 					if (existing?.handle) {
+						let releaseResult = "disposed";
 						try {
-							await Promise.resolve(existing.handle.dispose());
+							releaseResult = await runManager?.releaseSharedHandle(existing.handle, existing.sessionId, chatId) ?? "disposed";
 						} catch {}
-						existing.handle = null;
+						if (releaseResult !== "kept") existing.handle = null;
 						existing.agent = null;
 						existing.sessionId = "";
 					}
@@ -2790,7 +2997,7 @@ function apply(ctx, config = {}) {
 							content: "当前模型不支持该思考强度，请先切换模型"
 						} };
 					}
-					applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option);
+					applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option, evt.messageId);
 					if (controlName === "workspace") return;
 					const dimLabels = {
 						workspace: "工作区",
@@ -3001,4 +3208,4 @@ const CONTRACT_NOTES = {
 	whitelistFailClosed: "accessMode=app (default) defers to the Feishu app scope; accessMode=list allows only the grants plus the tenant manager",
 	streaming: "channel.stream(to, { markdown: async (c) => { c.append(delta) } }) — SDK-owned CardKit"
 };
-export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, applyOwnedPermissionToAgent, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, resolvePermissionAction, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };
+export { CANCEL_SETTINGS_VALUE, CONTRACT_NOTES, Config, DEFAULT_OPTION_VALUE, DIRECTORY_PORT, FEISHU_CDN_HOSTS, IMAGE_UNSUPPORTED_REPLY, MAX_IMAGE_BYTES, RunManager, admitImage, apply, applyOwnedPermissionToAgent, buildApprovalCard, buildApprovalFinalCard, buildImageContent, buildSettingsPanel, buildUserMessage, createOrResumeAgent, currentModelValue, cwdTag, defaultStatePath, describeUnresolvedUsers, directoryAllowedOrigins, downloadImageBounded, downloadInboundImage, effortOptions, fetchDirectoryUsers, fetchModelCatalog, formatDirectoryReason, inject, listDirectoryUsers, loadStates, modelOptions, passesWhitelist, plainConfig, resolveAgentModelOptions, resolveAppSecret, resolvePermissionAction, richCard, saveStates, settingsStatusLine, startDirectoryService, streamMarkdown };

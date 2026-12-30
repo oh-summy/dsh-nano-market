@@ -175,10 +175,13 @@ writeFileSync(join(BIN_DIR, "cloudflared"), cloudflaredScript[MODE] || cloudflar
 chmodSync(join(BIN_DIR, "cloudflared"), 0o755);
 
 // orphan 模式：假密码门**忽略 SIGTERM** —— 只有升级到 SIGKILL 才收得掉
+// Issue #33：正常模式下的假密码门真实监听 TEST_GATE_PORT（就绪检查点 waitForGateListening 据此判定就绪），
+// 同时保持 shell 包装 pid 稳定并在收到 TERM 时连带收掉监听子进程。
+const LISTEN_GATE_SH = "#!/bin/sh\nnode -e 'require(\"node:http\").createServer((q,r)=>{r.writeHead(200);r.end(\"ok\")}).listen(" + TEST_GATE_PORT + ",\"127.0.0.1\")' &\nCPID=$!\ntrap 'kill $CPID 2>/dev/null; exit 0' TERM INT\nwait $CPID\n";
 const caddyScript = {
   gate: "#!/bin/sh\nexit 1\n",
   orphan: "#!/bin/sh\ntrap '' TERM\nexec sleep 600\n",
-  default: "#!/bin/sh\nexec sleep 600\n",
+  default: LISTEN_GATE_SH,
 };
 writeFileSync(join(BIN_DIR, "caddy"), caddyScript[MODE] || caddyScript.default);
 chmodSync(join(BIN_DIR, "caddy"), 0o755);

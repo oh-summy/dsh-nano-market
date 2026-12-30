@@ -142,8 +142,10 @@ const TabEntry = ctx.registered[0].component;
 const props = { update: () => {}, openPackage: () => {}, install: () => {} };
 const ticks = async (n = 6) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
 
-function collect(tree, within = null, acc = { rows: {} }) {
+function collect(tree, within = null, acc = { rows: {}, texts: [] }) {
+  if (typeof tree === "string") { acc.texts.push(tree); return acc; }
   if (!tree || typeof tree !== "object") return acc;
+  acc.texts ||= [];
   const props = tree.props || {};
   // 函数组件：真实调用（渲染探针的核心——组件体内的 ReferenceError 只有调用才会暴露）
   if (typeof tree.type === "function" && !tree.type.__primName) {
@@ -153,6 +155,13 @@ function collect(tree, within = null, acc = { rows: {} }) {
     return collect(out, within, acc);
   }
   const pkg = props["data-plugin-package"] || within;
+  // loading/stale 时卡片没有 Switch/Button —— 遇到 data-plugin-package 就登记一行，
+  // 否则「没有开关」这件事在探针里看不见（旧断言正是这么漏掉假 OFF 的）。
+  if (pkg) {
+    const row = (acc.rows[pkg] ||= { switches: [], buttons: [] });
+    if (props["data-plugin-status"] !== undefined) row.status = props["data-plugin-status"];
+    if (props["data-bundles-state"] !== undefined) row.state = props["data-bundles-state"];
+  }
   if (tree.type && tree.type.__primName === "Switch") {
     (acc.rows[pkg] ||= { switches: [], buttons: [] }).switches.push({ checked: Boolean(props.checked), disabled: Boolean(props.disabled) });
   }
@@ -162,6 +171,7 @@ function collect(tree, within = null, acc = { rows: {} }) {
   const kids = props.children;
   if (Array.isArray(kids)) { for (const kid of kids) collect(kid, pkg, acc); }
   else if (kids && typeof kids === "object") { collect(kids, pkg, acc); }
+  else if (typeof kids === "string") acc.texts.push(kids);
   return acc;
 }
 function render(override) {
@@ -170,7 +180,8 @@ function render(override) {
   return TabEntry({ ...props, ...(override || {}) });
 }
 
-test("渲染探针：非空快照首渲染不抛错、无安装按钮、水合窗口开关禁用（fail-closed）", async () => {
+test("渲染探针：loading 首屏不抛错、无安装按钮、不渲染 checked:false 的假 OFF 开关", async () => {
+  storage.clear();
   const tree = render(); // 旧代码在此处抛 freshConfirmed ReferenceError（一轮 P0）
   const acc = collect(tree);
   // 自我列出修复后市场行不含 nano-market 自己；期望行集合动态对齐构建期内联快照中的所有非自身插件
@@ -182,8 +193,14 @@ test("渲染探针：非空快照首渲染不抛错、无安装按钮、水合�
   assert.equal(acc.rows["@oh-summy/nano-market"], undefined);
   for (const row of Object.values(acc.rows)) {
     assert.equal(row.buttons.filter((b) => b.label === "install").length, 0, "不得再有安装按钮");
-    for (const sw of row.switches) assert.equal(sw.disabled, true, "水合窗口（fresh=false）开关必须禁用");
+    assert.equal(row.status, "loading", "从未成功读过清单 = loading，不得当成 not-installed");
+    assert.equal(row.state, "loading");
+    assert.equal(row.switches.length, 0, "loading 不渲染 Switch（checked:false 会被读成 OFF）");
   }
+  const hasText = (needle) => acc.texts.some((text) => String(text).includes(needle));
+  assert.ok(hasText("stateLoading"), "显示中性「读取中…」占位");
+  assert.ok(!hasText("stateStaleNotInstalled"), "loading 绝不能显示「未安装」");
+  assert.ok(acc.texts.includes("retry"), "卡片内有重试入口");
 });
 
 test("渲染探针：实时数据到达后开关解锁、可更新行出现可用更新按钮", async () => {
@@ -221,7 +238,7 @@ test("渲染探针：0.2.x 旧宿主（0 参签名）经回退路径也能读到
   listBundlesMode = "ok";
 });
 
-test("渲染探针：清单读取失败 → 开关重新禁用（不按陈旧状态操作）", async () => {
+test("渲染探针：清单读取失败但有上次成功快照 → stale 保留上次已知、无 Switch、可重试", async () => {
   listBundlesMode = "fail";
   const tree1 = render();
   collect(tree1);
@@ -231,7 +248,15 @@ test("渲染探针：清单读取失败 → 开关重新禁用（不按陈旧状
   const tree2 = render();
   const acc = collect(tree2);
   assert.ok(Object.keys(acc.rows).length >= 1, "读取失败路径也必须渲染出插件行（不得被边界吞成空树）");
-  for (const row of Object.values(acc.rows)) for (const sw of row.switches) assert.equal(sw.disabled, true);
+  for (const row of Object.values(acc.rows)) {
+    assert.equal(row.state, "stale", "有上次成功快照 + 本次失败 = stale");
+    assert.equal(row.switches.length, 0, "stale 不渲染实时 Switch（不按过期状态操作）");
+  }
+  const hasText = (needle) => acc.texts.some((text) => String(text).includes(needle));
+  assert.ok(hasText("stateStale"), "显示「状态可能过期」徽标");
+  assert.ok(hasText("stateStaleHint"), "横幅说明上次已知状态可能过期");
+  assert.ok(hasText("stateStaleEnabled"), "上次成功快照里的启用状态仍在");
+  assert.ok(acc.texts.includes("retry"), "重试入口仍在");
   listBundlesMode = "ok";
 });
 

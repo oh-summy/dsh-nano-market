@@ -31,6 +31,7 @@ export interface RunSlot {
   chatId: string;
   agent: unknown;            // the Agent driving this run
   sessionId: string;         // session id for event filtering
+  pendingSessionId?: string;  // resolveAgent 在途时预期的 sessionId（防句柄释放漏看在途绑定，Issue #96 复审）
   handle: { dispose: () => Promise<void> } | null;  // for owned-per-chat
   state: RunState;
   cancelController: AbortController | null;
@@ -73,6 +74,8 @@ export interface RunSlot {
 export interface RunManagerOptions {
   /** Resolve or create an agent for a chat. Returns agent, sessionId, and optional handle. */
   resolveAgent: (chatId: string, title?: string) => Promise<{ agent: unknown; sessionId: string; handle: RunSlot["handle"] }>;
+  /** 可选：同步推导该 chat 即将绑定的 sessionId，供在途 slot 的归属与并发检查使用（Issue #96）。 */
+  peekSessionId?: (chatId: string) => string;
   /** Build a user message from content. */
   buildMessage: (content: unknown, source: { kind: string }) => unknown;
   /** Subscribe to agent events for incremental text. */
@@ -200,17 +203,21 @@ export class RunManager {
     // must queue, not create a second writer for the same session.
     slot.lastActiveAt = Date.now();
     slot.state = "running";
+    slot.pendingSessionId = this.opts.peekSessionId?.(chatId) || "";
     try {
-      const { agent, sessionId, handle } = await this.opts.resolveAgent(chatId, title);
+      const resolved = await this.opts.resolveAgent(chatId, title);
+      slot.pendingSessionId = "";
+      const { agent, sessionId, handle } = resolved;
       if (this.disposed) {
-        if (handle) await handle.dispose();
+        if (handle && handle !== slot.handle) await handle.dispose().catch(() => {});
         throw new Error("RunManager is disposed");
       }
       const busy = [...this.slots.values()].some((other) =>
-        other !== slot && other.sessionId === sessionId &&
+        other !== slot && (other.sessionId || other.pendingSessionId) === sessionId &&
         (other.state === "running" || other.state === "cancelling"));
       if (busy) {
-        if (handle) await handle.dispose();
+        // Issue #96 复审 Blocker：此处绝不可 dispose handle！resolveAgent 快路径返回的可能正是本 slot 已有句柄
+        // 或属于正在运行该共享会话的另一 chat 的 live agent 句柄，dispose 会直接把正在跑的回合杀掉。
         throw new Error("Session is already running in another chat");
       }
       slot.agent = agent;
@@ -266,6 +273,7 @@ export class RunManager {
       this.opts.followup(agent, this.opts.buildMessage(content, source));
       return slot;
     } catch (error) {
+      slot.pendingSessionId = ""; // S1-⑥：失败路径也清空，防后续 releaseSharedHandle 误把空闲槽当共用者
       this.cleanup(chatId);
       slot.state = "idle";
       slot.streamDone?.();
@@ -346,9 +354,50 @@ export class RunManager {
   private async disposeSlot(chatId: string): Promise<void> {
     const slot = this.slots.get(chatId);
     if (!slot) return;
-    this.cleanup(chatId);
-    if (slot.handle) { await Promise.resolve(slot.handle.dispose()).catch(() => {}); }
+    // 先同步从 map 摘除再 await（Issue #96 复审 Major）：否则 await handle.dispose() 期间新消息会复用这张正在销毁的 slot，
+    // await 返回后盲删 map 会把已重新进入 running 的新 slot 删掉。
     this.slots.delete(chatId);
+    this.cleanup(chatId);
+    const handle = slot.handle;
+    slot.handle = null;
+    if (handle) await this.releaseSharedHandle(handle, slot.sessionId || slot.pendingSessionId || "", chatId);
+  }
+
+  /**
+   * 释放一个 agent handle：先检查同会话是否还有其它 slot 在用（Issue #96）。
+   *
+   * 两个 chat 绑定同一 sessionId（「对话」下拉复用同一会话）时，后绑定的 slot
+   * 经 createOrResumeAgent 复用 live agent、handle 为 null——唯一的 handle 留在
+   * 先创建的 slot 上。此时直接 dispose() 会停掉共享 agent，杀掉另一端正在运行
+   * 的回合，且对方 slot 从此持有死 agent。因此：
+   *   - 有其它 slot 共用该会话 → 移交给其中第一个没有 handle 的 slot，绝不 dispose；
+   *   - 共用者全都有 handle → 不移交也不 dispose（各自的 handle 各自管）；
+   *   - 没有任何其它共用者 → 才真正 dispose（资源不泄漏）。
+   *
+   * @param handle 要释放的 handle（调用方保证非空）
+   * @param fromSessionId 该 handle 所属的会话 id
+   * @param excludeChatId 持有者的 chatId（移交目标不找自己）
+   * @returns 三态字符串："transferred" = 已移交其它共用 slot；"disposed" = 已安全销毁；"kept" = 仍被其它 slot 引用未动
+   */
+  async releaseSharedHandle(handle: NonNullable<RunSlot["handle"]>, fromSessionId: string, excludeChatId?: string): Promise<"transferred" | "disposed" | "kept"> {
+    // sharer 匹配同时看已落地 sessionId 与在途 pendingSessionId（防 B 正在 resolveAgent(S) 时 A 释放 handle 误判无共用者）
+    const sharers = [...this.slots.values()].filter((slot) =>
+      slot.chatId !== excludeChatId && (slot.sessionId || slot.pendingSessionId) === fromSessionId);
+    if (sharers.length === 0) {
+      await Promise.resolve(handle.dispose()).catch(() => {});
+      return "disposed";
+    }
+    const target = sharers.find((slot) => !slot.handle);
+    if (target) {
+      target.handle = handle;
+      return "transferred";
+    }
+    // 共用者都持有各自 handle：若没有任何一个持有的是同一个 handle 对象，说明本 handle 为独立拥有，dispose 掉避免泄漏（Issue #96 复审 Minor）
+    if (sharers.every((slot) => slot.handle && slot.handle !== handle)) {
+      await Promise.resolve(handle.dispose()).catch(() => {});
+      return "disposed";
+    }
+    return "kept"; // 同一个 handle 对象仍被其它 slot 持有：不移交也不销毁，由该持有 slot 继续拥有
   }
 
   /** Wait for in-flight runs to settle before teardown.
@@ -397,14 +446,21 @@ export class RunManager {
     }
     // Clean up subscriptions for all slots.
     for (const chatId of this.slots.keys()) this.cleanup(chatId);
+    // Issue #96：两 slot 共用同一 sessionId 时 handle 是同一个对象——按身份去重，
+    // 保证每个 handle 恰好 dispose 一次（不重复、不遗漏）。
+    const handles = new Set<NonNullable<RunSlot["handle"]>>();
     for (const slot of this.slots.values()) {
+      if (slot.handle) { handles.add(slot.handle); slot.handle = null; }
+    }
+    for (const handle of handles) {
       try {
-        if (slot.handle) await slot.handle.dispose();
+        await handle.dispose();
       } catch (e) {
         failures.push(e as Error);
       }
+    }
+    for (const slot of this.slots.values()) {
       slot.state = "idle";
-      slot.handle = null;
       slot.cancelController = null;
     }
     this.slots.clear();
