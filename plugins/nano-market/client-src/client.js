@@ -34,6 +34,16 @@ const zh = {
   updateTitle: "更新 {name} {version}",
   empty: "这个市场还没有注册任何插件。",
   unknownState: "读取已安装清单失败，暂不显示启用状态。",
+  stateLoading: "读取中…",
+  stateUnknown: "状态未知",
+  stateStale: "状态可能过期",
+  stateRefreshing: "正在刷新…",
+  stateCachedHint: "正在刷新上次已知的本机插件清单，确认前暂不能操作。",
+  stateStaleHint: "读取本机插件清单失败，显示的是上次已知状态（可能已过期）；启停与更新已暂时禁用。",
+  stateStaleEnabled: "上次已知：已启用",
+  stateStaleOff: "上次已知：已停用",
+  stateStaleNotInstalled: "上次已知：未安装",
+  stateStaleProvided: "上次已知：宿主提供",
   retry: "重试",
   retrying: "重试中…",
   marketRefreshFailed: "市场索引暂时读不到：",
@@ -80,6 +90,16 @@ const en = {
   updateTitle: "Update {name} {version}",
   empty: "This market has no plugins yet.",
   unknownState: "The installed list could not be read, so the enable state is hidden.",
+  stateLoading: "Reading…",
+  stateUnknown: "State unknown",
+  stateStale: "May be out of date",
+  stateRefreshing: "Refreshing…",
+  stateCachedHint: "Refreshing the last known plugin list; actions stay disabled until it is confirmed.",
+  stateStaleHint: "Could not read the installed plugin list; showing the last known state (may be out of date). Toggling and updating are disabled.",
+  stateStaleEnabled: "Last known: enabled",
+  stateStaleOff: "Last known: not enabled",
+  stateStaleNotInstalled: "Last known: not installed",
+  stateStaleProvided: "Last known: provided by host",
   retry: "Retry",
   retrying: "Retrying…",
   marketRefreshFailed: "The market index could not be read: ",
@@ -142,6 +162,8 @@ const CSS = `
 
 .nmk-versionTag{font-variant-numeric:tabular-nums;flex:none;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
 .nmk-statusTag{height:18px;padding:0 7px;font-size:10px;line-height:1;flex:none}
+.nmk-stateCtl{display:inline-flex;align-items:center;gap:8px;flex:none}
+.nmk-staleText{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
 .nmk-msg{color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;margin:0}
 .nmk-msg.err{color:var(--dsw-alias-state-error-primary)}
 .nmk-notice{display:flex;align-items:center;gap:10px;margin:0;padding:9px 12px;border-radius:var(--dsw-radius-md);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent);color:var(--dsw-alias-label-secondary);font-size:12.5px;line-height:1.6}
@@ -204,6 +226,38 @@ function managementText(error, t) {
   return t(key);
 }
 
+function staleStatusText(status, t) {
+  if (status === "enabled") return t("stateStaleEnabled");
+  if (status === "installed-off") return t("stateStaleOff");
+  if (status === "provided") return t("stateStaleProvided");
+  return t("stateStaleNotInstalled");
+}
+
+// 非 ready 时占住原开关的位置：不渲染 ON/OFF Switch（checked:false 会被读成 OFF），
+// 只给中性占位 + 重试；stale 另外展示上次已知状态与「状态可能过期」徽标。
+function stateControl({ t, bundlesState, status, pending, retrying, onRetry }) {
+  const retry = jsx("button", {
+    type: "button",
+    className: "nmk-retry",
+    disabled: Boolean(retrying),
+    onClick: onRetry,
+    children: retrying ? t("retrying") : t("retry"),
+  });
+  if (bundlesState === "stale") {
+    return jsxs("span", { className: "nmk-stateCtl", "data-bundles-state": "stale", children: [
+      jsx("span", { className: "nmk-staleText", children: staleStatusText(status, t) }),
+      jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateStale") }),
+      pending ? jsx("span", { className: "nmk-versionTag", children: t("stateRefreshing") }) : null,
+      retry,
+    ] });
+  }
+  const label = bundlesState === "loading" ? t("stateLoading") : t("stateUnknown");
+  return jsxs("span", { className: "nmk-stateCtl", "data-bundles-state": bundlesState, children: [
+    jsx(P.Tag, { tone: "neutral", className: "nmk-statusTag", children: label }),
+    retry,
+  ] });
+}
+
 // 图标加载失败时回退到宿主默认插件图形，不留碎图或空框（远端 icons 偶发不可达）。
 function CardIcon({ src }) {
   const [failed, setFailed] = useState(false);
@@ -212,16 +266,14 @@ function CardIcon({ src }) {
 }
 
 /** 一张市场卡片：与宿主「已安装」页签的卡片同构。 */
-function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, bundlesFresh, marketFresh, onToggle, onOpen, onUpdateNpm, update }) {
+function MarketCard({ entry, bundle, t, resolve, busy, bundlesState, bundlesPending, marketFresh, refreshing, onToggle, onOpen, onUpdateNpm, update, onRetry }) {
   const working = busy === entry.name;
   const title = resolve(entry.title) || entry.name || "";
   const version = entry.versions?.find((item) => item.version === entry.defaultVersion) || entry.versions?.[0];
-  // 启停状态只看本机已安装清单（宿主 installation.status 只说装没装，不分启用/停用）。
-  const status = stateKnown
-    ? bundle?.installed
-      ? (bundle.enabled ? "enabled" : "installed-off")
-      : (bundle?.availability === "installation" ? "provided" : "not-installed")
-    : "unknown";
+  // 启停状态只看本机安装清单四态（宿主 installation.status 只说装没装，不分启用/停用）。
+  // loading/unknown 用占位 status，绝不能拿空 bundles 推成「未安装」。
+  const status = bundleStatusOf(bundlesState, bundle);
+  const ready = bundlesState === "ready";
   const canUpdate = entry.installation?.status === "update-available";
   const installed = status === "enabled" || status === "installed-off";
   const locked = bundle?.readOnlyReason !== undefined || (bundle?.error !== undefined && status !== "enabled");
@@ -236,24 +288,28 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
   const titleRow = jsxs("div", { className: "nmk-titleRow", children: [
     jsx("button", { type: "button", className: "nmk-cardOpen nmk-cardTitle", onClick: onOpen, children: title }),
     (bundle?.version || version?.version) ? jsx("span", { className: "nmk-versionTag", children: bundle?.version || version?.version }) : null,
-    // 唯一的状态徽章：「未启用」——解释开关为什么不起作用。打开态与加载态不显示任何徽章。
-    status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
+    // 唯一的状态徽章：「未启用」——解释开关为什么不起作用。只有实时 ready 才显示；
+    // stale 的上次已知状态由 stateControl 的「上次已知：…」标签表达。
+    ready && status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
     updateBadge,
   ] });
   const main = jsx("div", { className: "nmk-cardMain", children: [
     titleRow,
     jsx("p", { className: "nmk-cardDesc", children: resolve(entry.description) }),
   ] });
-  const switchEl = jsx(P.Switch, {
-    checked: status === "enabled",
-    label: t("switchAria", { name: title }),
-    // 未装入的个别插件（罕见形态：跟随 nano-market 更新时装入）开关禁用；
-    // 清单读取失败禁用（不按陈旧/未知状态操作，审查 P1-2）；
-    // 水合窗口（本轮实时清单未确认）同样禁用——fail-closed（审查二轮 P1-3）；禁用无占位文字，版式不变。
-    disabled: switchLockedOut({ working, locked, status, readFailed, fresh: bundlesFresh }),
-    ...(bundle?.readOnlyReason === undefined ? {} : { title: readOnlyText(bundle.readOnlyReason, t) }),
-    onChange: onToggle,
-        });
+  // 四态契约：只有 ready 才渲染 ON/OFF Switch；loading/unknown/stale 用中性占位替位，
+  // 避免 checked:false 的禁用开关被读成「OFF」。stale 仍展示上次已知状态，但所有写操作禁用。
+  const switchEl = ready
+    ? jsx(P.Switch, {
+        checked: status === "enabled",
+        label: t("switchAria", { name: title }),
+        // 未装入的个别插件（罕见形态：跟随 nano-market 更新时装入）开关禁用；
+        // 忙/只读同样锁定（switchLockedOut 单一实现；非 ready 分支根本不进来）。
+        disabled: switchLockedOut({ working, locked, status, state: bundlesState }),
+        ...(bundle?.readOnlyReason === undefined ? {} : { title: readOnlyText(bundle.readOnlyReason, t) }),
+        onChange: onToggle,
+      })
+    : stateControl({ t, bundlesState, status, pending: bundlesPending, retrying: refreshing, onRetry });
   // 已安装且有更新：宿主 slot 契约给了 update 执行器（走页面自带的更新对话框）就上按钮；
   // 没给（老版宿主）则维持现状——只有「可更新」徽章，不渲染点不动的假按钮。
   // 载荷 = PluginTabUpdate（slot 契约）；spec 用目标版本的 install.spec（官方 DiscoverSection 同一取法）。
@@ -262,7 +318,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
     ? jsx(P.Button, {
         variant: "outline",
         size: "sm",
-        disabled: working || !marketFresh, // 更新等本轮实时索引确认（审查 P1-3：缓存只管视觉）
+        disabled: working || !marketFresh || !ready, // 更新等本轮实时索引 + 本机清单确认（缓存/过期只管视觉）
         "aria-label": t("updateTitle", { name: title, version: updateTargetPayload.version }),
         onClick: () => update(updateTargetPayload),
         children: t("update"),
@@ -271,7 +327,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
       ? jsx(P.Button, {
           variant: "outline",
           size: "sm",
-          disabled: working || busy !== "",
+          disabled: working || busy !== "" || !marketFresh || !ready,
           "aria-label": t("updateTitle", { name: title, version: npmPlan.version }),
           onClick: () => onUpdateNpm(entry),
           children: working ? t("updating") : t("update"),
@@ -289,6 +345,7 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
     key: entry.name,
     "data-plugin-package": entry.name,
     "data-plugin-status": status,
+    "data-bundles-state": bundlesState,
     children: head,
   });
 }
@@ -352,14 +409,15 @@ function NanoMarketTab(props) {
   const lang = ctx?.locale?.getSnapshot?.()?.active === "en" ? "en" : "zh";
   const resolve = useCallback((text) => ctx?.locale?.resolveText?.(text) || localized(text, lang), [ctx, lang]);
 
-  // 首屏水合：分字段校验（结构 + 各自 TTL），只取「看得对」的视觉呈现；
-  // 操作资格由 bundlesFresh/marketFresh 门控——本轮实时数据确认前一律禁用（审查 P1-3 定版）。
+  // 首屏水合：entries 与 bundles 分字段判定（互不冒充）。bundlesState 是本机安装清单的唯一事实源：
+  // 有缓存只先展示 stale 的「上次已知」，绝不冒充 ready；没有缓存就是 loading（不是「未安装」）。
   const cachedEntries = parseEntriesCache(readCacheField(ENTRIES_CACHE_KEY));
   const cachedBundles = parseBundlesCache(readCacheField(BUNDLES_CACHE_KEY));
   const [entries, setEntries] = useState(() => normalizeEntries(cachedEntries?.entries ?? SNAPSHOT.entries));
   const [bundles, setBundles] = useState(() => cachedBundles?.bundles ?? {});
-  const [bundlesLoaded, setBundlesLoaded] = useState(() => Boolean(cachedEntries || cachedBundles));
-  const [bundlesFresh, setBundlesFresh] = useState(false); // 本轮 listBundles 确认后开关才可操作（审查 P1-3）
+  // 四态单一事实源：loading / ready / stale / unknown。
+  const [bundlesState, setBundlesState] = useState(() => (cachedBundles ? "stale" : "loading"));
+  const [bundlesPending, setBundlesPending] = useState(true); // 本轮 listBundles 在途（只用于「正在刷新…」文案）
   const [marketFresh, setMarketFresh] = useState(false); // 本轮 search 确认后更新按钮才可操作（审查 P1-3）
   const [bundleError, setBundleError] = useState("");
   const [marketError, setMarketError] = useState("");
@@ -368,6 +426,8 @@ function NanoMarketTab(props) {
   const bundlesGen = useRef(0); // 请求代次：只采纳最新一次请求的结果（审查 P1-4；二轮 P0-1 定版：两刷新独立计数）
   const marketGen = useRef(0); // 市场搜索独立代次（二轮 P0-2：绝不共用计数器）
   const mountedRef = useRef(true);
+  const hasBundleSnapshot = useRef(Boolean(cachedBundles)); // 仅「成功读过或有效缓存」才算有上次成功快照
+  const bundlesFresh = bundlesState === "ready"; // 派生（保留旧命名；单一事实源是 bundlesState）
   useEffect(() => () => { mountedRef.current = false; }, []);
 
   // 状态提示是瞬时的：过几秒自己消失，不长期占着版面。
@@ -380,24 +440,35 @@ function NanoMarketTab(props) {
   // 本机已安装清单（本地 IPC，毫秒级）。
   const refreshBundles = useCallback(async () => {
     const gen = ++bundlesGen.current;
-    setBundlesFresh(false); // 每轮开始先清：等待/失败期间不按旧状态操作（审查三轮 P1-1）
+    setBundlesPending(true);
+    // 请求在途：有快照按 stale（上次已知、可能过期）展示，从未成功过则 loading。
+    setBundlesState(hasBundleSnapshot.current ? "stale" : "loading");
     try {
       const answer = await listBundlesCompat(ctx.remote); // 签名兼容：新旧宿主都能读到清单
       if (gen !== bundlesGen.current || !mountedRef.current) return; // 过期响应/已卸载：不覆盖新状态
+      // ok:false / 非数组（如 HTML 响应）都交给下面同一 catch：进 stale/unknown，绝不清空快照。
       if (!answer || answer.ok === false) throw new Error(answer?.error?.message || "listBundles failed");
+      const list = answer.value;
+      if (!Array.isArray(list)) throw new Error("listBundles returned an invalid bundle list");
       const byName = {};
-      for (const bundle of answer.value || []) byName[bundle.name] = bundle;
+      for (const bundle of list) {
+        if (!bundle || typeof bundle !== "object" || typeof bundle.name !== "string") {
+          throw new Error("listBundles returned an invalid bundle entry");
+        }
+        byName[bundle.name] = bundle;
+      }
+      hasBundleSnapshot.current = true;
       setBundles(byName);
       setBundleError("");
-      setBundlesLoaded(true);
-      setBundlesFresh(true);
+      setBundlesState("ready");
+      setBundlesPending(false);
       writeBundlesCache(byName);
     } catch (error) {
       if (gen !== bundlesGen.current || !mountedRef.current) return;
-      // 读不到清单 = 不知道谁装了：开关禁用（不按陈旧/未知状态操作），只说明原因。
+      // 有上次成功快照 → stale（继续展示、禁止写操作）；没有 → unknown。两者都不清空 bundles。
       setBundleError(error?.message || String(error));
-      setBundlesLoaded(true);
-      setBundlesFresh(false);
+      setBundlesState(hasBundleSnapshot.current ? "stale" : "unknown");
+      setBundlesPending(false);
     }
   }, [ctx]);
 
@@ -517,6 +588,8 @@ function NanoMarketTab(props) {
   }
 
   const toggle = (entry, next) => {
+    // 只有本轮 listBundles 成功确认（ready）才允许写；stale/unknown/loading 一律拒绝。
+    if (bundlesState !== "ready") return;
     void run(entry.name, () => ctx.remote.pluginManager.setBundleEnabled(entry.name, next), next ? "enableFailed" : "disableFailed");
   };
 
@@ -524,7 +597,7 @@ function NanoMarketTab(props) {
   // 仅当本轮实时索引确认（marketFresh）且本机 bundle.update === "registry" 且市场版本更高时执行。
   async function runNpmUpdate(entry) {
     const plan = canRegistryUpdate(entry, bundles[entry.name], marketFresh);
-    if (!plan) return;
+    if (!plan || bundlesState !== "ready") return;
     setBusy(entry.name);
     setMessage(null);
     try {
@@ -565,9 +638,15 @@ function NanoMarketTab(props) {
   };
   const detailName = typeof props.openPage === "function" ? detailNameFromPage(props.page) : null;
 
+  // 错误统一进四态横幅：unknown=无快照，stale=有上次成功快照（提示「可能已过期」）。
+  const bundleNoticeText = bundlesState === "unknown"
+    ? t("unknownState")
+    : bundlesState === "stale"
+      ? (bundleError ? t("stateStaleHint") : t("stateCachedHint"))
+      : null;
   const statusBlocks = [
-    bundleError ? jsx("div", { key: "bErr", className: "nmk-notice", children: [
-      jsx("span", { children: t("unknownState") + "（" + (bundleError || "") + "）" }),
+    bundleNoticeText !== null ? jsx("div", { key: "bErr", className: "nmk-notice", children: [
+      jsx("span", { children: bundleNoticeText + (bundleError ? "（" + bundleError + "）" : "") }),
       jsx("button", { type: "button", className: "nmk-retry", disabled: refreshing, onClick: () => void retryReads(), children: refreshing ? t("retrying") : t("retry") }),
     ] }) : null,
     marketError ? jsx("div", { key: "mErr", className: "nmk-notice", children: [
@@ -599,29 +678,27 @@ function NanoMarketTab(props) {
     const working = busy === entry.name;
     const title = resolve(entry.title) || entry.name;
     const version = presentedVersion(entry);
-    const stateKnownDetail = bundlesLoaded && !bundleError;
-    const status = stateKnownDetail
-      ? bundle?.installed
-        ? (bundle.enabled ? "enabled" : "installed-off")
-        : (bundle?.availability === "installation" ? "provided" : "not-installed")
-      : "unknown";
+    const status = bundleStatusOf(bundlesState, bundle);
+    const ready = bundlesFresh;
     const installed = status === "enabled" || status === "installed-off";
     const locked = bundle?.readOnlyReason !== undefined || (bundle?.error !== undefined && status !== "enabled");
     const npmPlan = canRegistryUpdate(entry, bundle, marketFresh);
     const gitPayload = installed && entry.installation?.status === "update-available" ? updatePayloadOf(entry) : null;
     const gitTarget = !gitPayload && installed && bundle?.update === "git" && isPinnedGitSpec(version?.install?.spec) ? { packageName: entry.name, version: version.version, spec: version.install.spec } : null;
     const hostGitTarget = gitPayload || gitTarget;
-    const switchEl = jsx(P.Switch, {
-      checked: status === "enabled",
-      label: t("switchAria", { name: title }),
-      disabled: switchLockedOut({ working, locked, status, readFailed: Boolean(bundleError), fresh: bundlesFresh }),
-      onChange: (next) => toggle(entry, next),
-    });
+    const switchEl = ready
+      ? jsx(P.Switch, {
+          checked: status === "enabled",
+          label: t("switchAria", { name: title }),
+          disabled: switchLockedOut({ working, locked, status, state: bundlesState }),
+          onChange: (next) => toggle(entry, next),
+        })
+      : stateControl({ t, bundlesState, status, pending: bundlesPending, retrying: refreshing, onRetry: () => void retryReads() });
     const detailUpdateBtn = (npmPlan
-      ? jsx(P.Button, { variant: "primary", size: "sm", disabled: working || busy !== "", onClick: () => void runNpmUpdate(entry), children: working ? t("updating") : (t("update") + " " + npmPlan.version) })
+      ? jsx(P.Button, { variant: "primary", size: "sm", disabled: working || busy !== "" || !ready, onClick: () => void runNpmUpdate(entry), children: working ? t("updating") : (t("update") + " " + npmPlan.version) })
       : null);
     const hostGitBtn = (!npmPlan && typeof props.update === "function" && hostGitTarget)
-      ? jsx(P.Button, { variant: "outline", size: "sm", disabled: working, onClick: () => props.update(hostGitTarget), children: t("update") })
+      ? jsx(P.Button, { variant: "outline", size: "sm", disabled: working || !marketFresh || !ready, onClick: () => props.update(hostGitTarget), children: t("update") })
       : null;
 
     return jsxs("div", { className: "nmk-panel", children: [
@@ -630,14 +707,14 @@ function NanoMarketTab(props) {
         jsx("button", { type: "button", className: "nmk-linkBtn", onClick: closeDetail, children: "‹ " + t("detailBack") }),
         jsx("span", { className: "nmk-versionTag", children: t("title") }),
       ] }),
-      jsxs("section", { className: "nmk-detailCard", "data-plugin-package": entry.name, "data-detail-view": "1", children: [
+      jsxs("section", { className: "nmk-detailCard", "data-plugin-package": entry.name, "data-detail-view": "1", "data-bundles-state": bundlesState, children: [
         jsxs("div", { className: "nmk-detailHero", children: [
           jsx("span", { className: "nmk-cardIcon", children: jsx(CardIcon, { src: bundle?.meta?.icon || entry.icon }) }),
           jsxs("div", { className: "nmk-cardMain", children: [
             jsxs("div", { className: "nmk-titleRow", children: [
               jsx("h3", { className: "nmk-detailTitle", children: title }),
               (bundle?.version || version?.version) ? jsx("span", { className: "nmk-versionTag", children: bundle?.version || version?.version }) : null,
-              status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
+              ready && status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
               (npmPlan || hostGitTarget) ? jsx(P.Tag, { tone: "info", className: "nmk-statusTag", children: t("stateUpdate") }) : null,
             ] }),
             jsx("p", { className: "nmk-detailDesc", children: resolve(entry.description) }),
@@ -653,7 +730,7 @@ function NanoMarketTab(props) {
           switchEl,
           detailUpdateBtn,
           hostGitBtn,
-          (!detailUpdateBtn && !hostGitBtn && installed && !switchLockedOut({ working, locked, status, readFailed: Boolean(bundleError), fresh: bundlesFresh }) && version?.version)
+          (!detailUpdateBtn && !hostGitBtn && installed && !switchLockedOut({ working, locked, status, state: bundlesState }) && version?.version)
             ? jsx("span", { className: "nmk-versionTag", children: bundle?.version && isNewerVersion(bundle.version, version.version) === false ? "✓ " + bundle.version : "" })
             : null,
         ] }),
@@ -681,15 +758,16 @@ function NanoMarketTab(props) {
             t,
             resolve,
             busy,
-            stateKnown: bundlesLoaded && !bundleError,
-            readFailed: Boolean(bundleError),
-            bundlesFresh,
+            bundlesState,
+            bundlesPending,
             marketFresh,
+            refreshing,
             key: entry.name,
             onToggle: (next) => toggle(entry, next),
             onOpen: () => openDetail(entry.name),
             onUpdateNpm: (targetEntry) => void runNpmUpdate(targetEntry),
             update: typeof props.update === "function" ? (target) => props.update(target) : undefined,
+            onRetry: () => void retryReads(),
           })) }),
     ] }),
     ...statusBlocks,
