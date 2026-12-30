@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import z from "@deepseek-ai/schemastery";
+import marketSnapshot from "./market-snapshot.json" with { type: "json" };
 
 type AnyCtx = any;
 
@@ -27,6 +28,15 @@ export const Config = z.object({});
 const SELF = "@oh-summy/nano-market";
 const WAIT_PLUGIN_MANAGER_MS = 60000;
 const WAIT_STEP_MS = 3000;
+
+// Issue #100 预发实测修正：listBundles 返回的是宿主【全部】bundle（含官方可选组件），
+// 直接过滤会越界安装宿主组件。自动安装的清单必须限定为本市场注册的插件
+// （构建期内嵌快照的 entries 名单；版本仍取宿主实时 installTarget.spec 保证最新）。
+const MARKET_PLUGIN_NAMES: ReadonlySet<string> = new Set(
+  (Array.isArray(marketSnapshot?.entries) ? marketSnapshot.entries : [])
+    .map((e: any) => String(e?.name || ""))
+    .filter((n: string) => n && n !== SELF)
+);
 
 function logFile(): string {
   try {
@@ -72,7 +82,7 @@ async function autoInstallMarketPlugins(ctx: AnyCtx): Promise<void> {
     return;
   }
   const wanted = (bundles || []).filter((b) =>
-    b && b.name && b.name !== SELF && !b.installed && b.installTarget?.spec
+    b && b.name && MARKET_PLUGIN_NAMES.has(b.name) && !b.installed && b.installTarget?.spec
   );
   if (!wanted.length) {
     log("all market plugins already installed - nothing to do");

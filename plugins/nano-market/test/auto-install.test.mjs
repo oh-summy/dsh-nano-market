@@ -88,3 +88,35 @@ test("#100: single install failure does not break the rest and is logged for ret
   assert.ok(calls.warns.join(" ").includes("simulated network failure"), "失败被记录（下次宿主启动重试）");
   assert.ok(calls.installs[1].spec.includes("connect-lark"), "失败后仍继续安装后续插件");
 });
+
+test("#100 staging fix: host official components must NEVER be auto-installed - only market-registered plugins", async () => {
+  const calls2 = { installs: [] };
+  const bundles = [
+    { name: "@oh-summy/nano-market", installed: true, installTarget: { spec: "@oh-summy/nano-market@9.9.9" } },
+    { name: "@deepseek-ai/dsh-subagent-claude-code", installed: false, installTarget: { spec: "@deepseek-ai/dsh-subagent-claude-code@0.4.0-rc.1" } },
+    { name: "@deepseek-ai/dsh-subagent-codex", installed: false, installTarget: { spec: "@deepseek-ai/dsh-subagent-codex@0.4.0-rc.1" } },
+    { name: "@oh-summy/dsh-remote", installed: false, installTarget: { spec: "@oh-summy/dsh-remote@0.7.3" } },
+    { name: "@oh-summy/connect-lark", installed: false, installTarget: { spec: "@oh-summy/connect-lark@0.4.3" } },
+  ];
+  const ctx = {
+    logger: { info: () => {}, warn: (m) => calls2.warns.push(String(m)) },
+    get(key) {
+      if (key === "pluginManager") {
+        return {
+          listBundles: async () => JSON.parse(JSON.stringify(bundles)),
+          installBundle: async (spec) => { calls2.installs.push(spec); return { ok: true }; },
+        };
+      }
+      return undefined;
+    },
+  };
+  apply(ctx);
+  for (let i = 0; i < 60; i++) {
+    if (calls2.installs.length >= 2) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.deepEqual(calls2.installs, [
+    "@oh-summy/dsh-remote@0.7.3",
+    "@oh-summy/connect-lark@0.4.3",
+  ], "只自动安装本市场注册的插件，宿主官方组件绝不越界安装");
+});
