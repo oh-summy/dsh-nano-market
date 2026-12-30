@@ -8,46 +8,92 @@
 // 「已安装」页自行启用（宿主原生开关，与 Nano Market 页签开关同一套 RPC）。
 // 版本用宿主实时算好的 installTarget.spec（永远最新可装版本，不依赖内嵌快照）。
 // 幂等：只装未安装的；单个失败不影响其余，失败留待下次宿主启动重试。
+//
+// 可观测性：自动安装全程追加写入独立日志文件（~/.dsh/logs/nano-market-autoinstall.log，
+// 0600），不依赖宿主 logger 的去向，实测与排障都有确定可见的记录。
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import z from "@deepseek-ai/schemastery";
+
 type AnyCtx = any;
 
 export const inject = [] as const;
-
-import z from "@deepseek-ai/schemastery";
 
 // 空 schema：插件没有服务端配置项。cordis 会调用 Config 的标准校验接口，
 // 所以这里必须给出 schemastery schema，不能省略。
 export const Config = z.object({});
 
 const SELF = "@oh-summy/nano-market";
+const WAIT_PLUGIN_MANAGER_MS = 60000;
+const WAIT_STEP_MS = 3000;
+
+function logFile(): string {
+  try {
+    const dir = path.join(os.homedir(), ".dsh", "logs");
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, "nano-market-autoinstall.log");
+  } catch { return "/tmp/nano-market-autoinstall.log"; }
+}
+
+function alog(file: string, msg: string): void {
+  try {
+    fs.appendFileSync(file, new Date().toISOString() + " " + msg + "\n", { mode: 0o600 });
+  } catch { /* 日志失败绝不影响主流程 */ }
+}
+
+async function waitForPluginManager(ctx: AnyCtx, log: (m: string) => void): Promise<any> {
+  const deadline = Date.now() + WAIT_PLUGIN_MANAGER_MS;
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    attempt++;
+    const pm: any = ctx.get?.("pluginManager");
+    if (pm?.installBundle && pm?.listBundles) {
+      log("pluginManager service ready after " + attempt + " attempt(s)");
+      return pm;
+    }
+    await new Promise((r) => setTimeout(r, WAIT_STEP_MS));
+  }
+  log("pluginManager service NOT available within " + WAIT_PLUGIN_MANAGER_MS + "ms - auto-install skipped");
+  return null;
+}
 
 async function autoInstallMarketPlugins(ctx: AnyCtx): Promise<void> {
-  const pm: any = ctx.get?.("pluginManager");
-  if (!pm?.installBundle || !pm?.listBundles) {
-    ctx.logger?.warn?.("[nano-market] pluginManager service unavailable - auto-install skipped");
+  const file = logFile();
+  const log = (m: string) => alog(file, m);
+  log("=== auto-install session start ===");
+  const pm: any = await waitForPluginManager(ctx, log);
+  if (!pm) return;
+  let bundles: Array<any> = [];
+  try {
+    bundles = await pm.listBundles({});
+  } catch (err) {
+    log("listBundles failed: " + String((err as Error)?.message || err));
     return;
   }
-  const bundles: Array<any> = await pm.listBundles({});
   const wanted = (bundles || []).filter((b) =>
     b && b.name && b.name !== SELF && !b.installed && b.installTarget?.spec
   );
-  if (!wanted.length) return;
-  ctx.logger?.info?.(
-    "[nano-market] auto-installing market plugins (default disabled): "
-    + wanted.map((b) => b.installTarget.spec).join(", ")
-  );
+  if (!wanted.length) {
+    log("all market plugins already installed - nothing to do");
+    return;
+  }
+  log("auto-installing: " + wanted.map((b) => b.installTarget.spec).join(", "));
   const failed: string[] = [];
   for (const b of wanted) {
     try {
       await pm.installBundle(b.installTarget.spec, { activate: true });
-      ctx.logger?.info?.("[nano-market] auto-installed " + b.installTarget.spec);
+      log("auto-installed " + b.installTarget.spec);
     } catch (err) {
-      failed.push(b.installTarget.spec + ": " + (err as Error).message);
+      failed.push(b.installTarget.spec + ": " + String((err as Error)?.message || err));
     }
   }
   if (failed.length) {
-    ctx.logger?.warn?.("[nano-market] auto-install partial failure (retry on next host start): " + failed.join("; "));
+    const msg = "auto-install partial failure (retry on next host start): " + failed.join(" | ");
+    log("PARTIAL FAILURE: " + failed.join(" | "));
+    ctx.logger?.warn?.("[nano-market] " + msg);
   } else {
-    ctx.logger?.info?.("[nano-market] market plugins auto-install complete (all default disabled)");
+    log("market plugins auto-install complete (all default disabled)");
   }
 }
 
