@@ -502,6 +502,7 @@ interface GenState {
 }
 let gen: GenState = { dead: false, caddy: null, tunnel: null, server: null, watchdog: null };
 let urlTimer: NodeJS.Timeout | null = null;
+let tunnelRespawnTimer: NodeJS.Timeout | null = null; // 隧道退避重拉专用句柄（模式切换/停止时精准清理，Issue #94）
 let stopping = false; // 命令式停止中：子进程 exit 回调不得当作崩溃重拉
 let fiberAlive: (() => boolean) | null = null; // 当前 fiber 的生命旗标（spawn 系函数经它判定是否续命）
 const timers = new Set<NodeJS.Timeout>(); // respawn 定时器登记：disposer 统一清理（第 2 轮自审 P0-1）
@@ -1263,6 +1264,10 @@ function startLoginServer(ctx: AnyCtx): http.Server {
         const lock = failCounts.get(ip);
         if (lock && lock.count >= LOGIN_MAX_FAILS && lock.until > Date.now()) { res.writeHead(429); res.end("locked"); return; }
         const supplied = String(new URLSearchParams(await readBody(req)).get("password") || "");
+        // Issue #93：慢请求体并发时，各 handler 都在 await 前读了同一旧快照 → 并发写回同一计数绕过 5 次锁定。
+        // 在 await 之后同步重读最新计数再判 429 与累加（JS 单线程内读-判-写原子完成）。
+        const lockNow = failCounts.get(ip);
+        if (lockNow && lockNow.count >= LOGIN_MAX_FAILS && lockNow.until > Date.now()) { res.writeHead(429); res.end("locked"); return; }
         if (timingSafeEq(supplied, password)) {
           failCounts.delete(ip);
           // rc_session = 带过期时间的签名令牌：服务端校验签名与 exp（审查 #47）
@@ -1275,7 +1280,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           res.end();
           return;
         }
-        const count = (lock?.count ?? 0) + 1;
+        const count = (lockNow?.count ?? 0) + 1;
         failCounts.set(ip, { count, until: count >= LOGIN_MAX_FAILS ? Date.now() + LOGIN_LOCK_MS : 0 });
         if (failCounts.size > 200) for (const [k, v] of failCounts) if (v.until < Date.now()) failCounts.delete(k); // 防慢泄漏
         pushEvent("auth", "登录失败（" + (count >= LOGIN_MAX_FAILS ? "已锁 5 分钟" : count + "/5") + "）");
@@ -1545,17 +1550,32 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           // 旧子进程的 close 由 g.tunnel !== child 代际守卫挡住——不按崩溃处理（不重拉、不通知）。
           const newMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
           const prevMode = (prevCfg.tunnelMode || "quick") === "named" ? "named" : "quick";
-          if (fields.tunnelMode !== undefined && newMode !== prevMode && gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) {
-            stopping = true; // 旧子进程 close 期间不得当作崩溃
-            killChild(gen.tunnel);
-            gen.tunnel = null;
+          if (fields.tunnelMode !== undefined && newMode !== prevMode) {
+            // Issue #94：切换模式无条件清旧模式残留的退避重拉定时器与 URL 轮询，
+            // 否则隧道处于崩溃退避（已死）时切模式，旧定时器到期会按闭包硬编码模式静默拉起旧隧道。
+            clearTunnelRespawnTimer();
+            if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+            const wasAlive = Boolean(gen.tunnel?.pid && pidAlive(gen.tunnel.pid));
+            if (wasAlive) {
+              stopping = true; // 旧子进程 close 期间不得当作崩溃
+              killChild(gen.tunnel);
+              gen.tunnel = null;
+            }
             currentUrl = ""; // 旧地址随旧模式作废
             try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
-            // named 预检失败只进横幅/事件（surface:false）——用户此刻就在管理页操作，循环推卡是噪音
-            if (newMode === "named") void spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
-            else spawnCloudflared(ctx, gen);
-            stopping = false; // 新子进程照常受重拉/通知管辖
-            pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：旧模式隧道已停，按新模式重新拉起`);
+            // 期望开启（cfg.enabled）时按新模式立即拉起；原本就是关断态则保持关断不擅自开启。
+            if (cfg.enabled === true) {
+              stopping = true;
+              try {
+                if (newMode === "named") void spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
+                else spawnCloudflared(ctx, gen);
+              } catch (spawnErr) {
+                pushEvent("down", "按新隧道模式启动失败：" + (spawnErr as Error).message);
+              } finally {
+                stopping = false; // 新子进程照常受重拉/通知管辖
+              }
+            }
+            pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：${wasAlive || cfg.enabled === true ? "已按新模式处理" : "隧道保持关断，旧退避重拉已清除"}`);
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
@@ -1614,16 +1634,34 @@ function startLoginServer(ctx: AnyCtx): http.Server {
             res.end(JSON.stringify({ ok: true, pending: true, loginUrl: cfLoginUrl || null }));
             return;
           }
+          // Issue #91：cloudflared 缺失时 spawn 会异步 emit 无人监听的 error → uncaughtException 打挂宿主；先预检明确拒绝。
+          if (binaryMissing("cloudflared", cfg)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "未找到 cloudflared 组件——请在环境检查处先点「安装缺失组件」装好 cloudflared 后再发起授权" }));
+            return;
+          }
           const bin = findBinary(cfg, "cloudflared");
           const loginLog = join(RUN_DIR, "cloudflared-login.log");
           try { writeFileSync(loginLog, ""); } catch { /* 清空失败则落追加 */ }
           let lout = -1;
           try { lout = openSync(loginLog, "a"); } catch { lout = -1; }
           cfLoginUrl = "";
-          cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: ["ignore", lout >= 0 ? lout : "ignore", lout >= 0 ? lout : "ignore"] });
+          try {
+            cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: ["ignore", lout >= 0 ? lout : "ignore", lout >= 0 ? lout : "ignore"] });
+          } catch (spawnErr) {
+            if (lout >= 0) { try { closeSync(lout); } catch { /* closed */ } }
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "启动 cloudflared 授权失败：" + (spawnErr as Error).message }));
+            return;
+          }
           try { writeFileSync(join(RUN_DIR, "cf-login.pid"), String(cfLoginChild.pid)); } catch { /* 兜底能力丢失 */ }
           say(ctx, "info", `[dsh-remote] cloudflared tunnel login spawning (pid ${cfLoginChild.pid})`);
           const child = cfLoginChild;
+          // Issue #91：必须监听 error（ENOENT/权限/二进制损坏），防止 EventEmitter 无监听 error 抛出 uncaughtException。
+          child.on("error", (err) => {
+            pushEvent("down", "cloudflared 授权进程异常：" + err.message);
+            say(ctx, "error", "[dsh-remote] cf-login child error: " + err.message);
+          });
           child.on("close", () => { if (lout >= 0) { try { closeSync(lout); } catch { /* closed */ } lout = -1; } });
           // 长驻等待授权（人在浏览器里操作）：unref 不吊住宿主事件循环
           child.unref?.();
@@ -1647,7 +1685,7 @@ function startLoginServer(ctx: AnyCtx): http.Server {
           let loginUrl = "";
           for (let i = 0; i < 8 && child.pid && pidAlive(child.pid); i++) {
             await new Promise((r) => setTimeout(r, 1000));
-            loginUrl = extractLoginUrl(existsSync(loginLog) ? readFileSync(loginLog, "utf8") : "");
+            loginUrl = extractLoginUrl(tailFile(loginLog, 64 * 1024));
             if (loginUrl) break;
           }
           cfLoginUrl = loginUrl;
@@ -1770,6 +1808,58 @@ function tailFile(path: string, bytes: number): string {
     }
   } catch { return ""; }
 }
+
+/** 安全读取 cloudflared 日志尾部（Issue #90）：全程 try/catch 且最多读末尾 256KB，绝不整文件灌入内存或抛异常打挂宿主。 */
+export function safeReadLogTail(logPath: string): string {
+  return tailFile(logPath, 256 * 1024);
+}
+
+/** 安全原子写隧道 URL（Issue #90）：磁盘满/目录不可写等异常只在内部降级吞掉，绝不逃进 setInterval 导致宿主 exit(1)。 */
+export function safeWriteUrl(urlValue: string, dir: string = RUN_DIR): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, "url");
+    const tmp = target + ".tmp";
+    writeFileSync(tmp, urlValue + "\n");
+    renameSync(tmp, target);
+  } catch { /* 写 url 失败仅丢断线兜底能力，下个 2s 周期会重试 */ }
+}
+
+/** 当前应启动的隧道模式（纯函数，供 respawn 定时器到期时按现场 cfg 分发，Issue #94）。 */
+export function currentTunnelKind(c: { tunnelMode?: string }): "quick" | "named" {
+  return c.tunnelMode === "named" ? "named" : "quick";
+}
+
+function clearTunnelRespawnTimer(): void {
+  if (tunnelRespawnTimer) {
+    clearTimeout(tunnelRespawnTimer);
+    timers.delete(tunnelRespawnTimer);
+    tunnelRespawnTimer = null;
+  }
+}
+
+/** 统一调度隧道退避重拉：到期按现场 cfg.tunnelMode 分发，且回调体全部包 try/catch（Issue #90 / #94）。 */
+function armTunnelRespawn(ctx: AnyCtx, g: GenState, delay: number): void {
+  clearTunnelRespawnTimer();
+  const t = setTimeout(() => {
+    timers.delete(t);
+    if (tunnelRespawnTimer === t) tunnelRespawnTimer = null;
+    try {
+      if (!aliveRef() || cfg.autoRestart === false || g.dead || stopping) return;
+      if (currentTunnelKind(cfg) === "named") {
+        void spawnNamedCloudflared(ctx, g, { surface: false }).catch(() => {});
+      } else {
+        spawnCloudflared(ctx, g);
+      }
+    } catch (err) {
+      pushEvent("down", "隧道重拉调度异常已拦截（未影响宿主）：" + (err as Error).message);
+    }
+  }, delay);
+  tunnelRespawnTimer = t;
+  timers.add(t);
+}
+
+function aliveRef(): boolean { return fiberAlive?.() ?? false; }
 
 // caddy 的错误行是结构化 JSON：{"level":"error","logger":"http.log.error","msg":"..."}。
 // 注意：access log 写在**另一个文件**（RUN_DIR/access.log），caddy.log 里没有请求内容，
@@ -2037,11 +2127,18 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
   caddyStartedAt = Date.now();
   // 原子写：宿主在写一半时被杀 → 截断的 Caddyfile 会让下次启动用坏配置（复审 B-P2-10）
   try {
+    mkdirSync(RUN_DIR, { recursive: true });
     const tmp = caddyfile + ".tmp";
     writeFileSync(tmp, renderCaddyfile());
     renameSync(tmp, caddyfile);
-  } catch {
-    writeFileSync(caddyfile, renderCaddyfile()); // 兜底直写
+  } catch (firstErr) {
+    // 兜底直写同样必须 try/catch：respawn 定时器调用本函数时，二次裸抛会成 uncaughtException 打挂宿主（Issue #90）
+    try {
+      mkdirSync(RUN_DIR, { recursive: true });
+      writeFileSync(caddyfile, renderCaddyfile()); // 兜底直写
+    } catch (secondErr) {
+      throw new Error("Caddyfile 写入失败：" + (secondErr as Error).message + "（初次错误：" + (firstErr as Error).message + "）");
+    }
   }
   g.caddy = spawn(findBinary(cfg, "caddy"), ["run", "--config", caddyfile], {
     cwd: RUN_DIR,
@@ -2079,7 +2176,7 @@ function spawnCaddy(ctx: AnyCtx, g: GenState): void {
     const delay = respawnDelayMs(gateFailStreak - 1);
     pushEvent("down", `密码门（caddy）退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${gateFailStreak} 次）`);
     openIncident(ctx, reason, gateFailStreak, "密码门");
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g); }, delay);
+    const t = setTimeout(() => { timers.delete(t); try { if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g); } catch (e) { pushEvent("down", "密码门重拉异常已拦截：" + (e as Error).message); } }, delay);
     timers.add(t);
   });
 }
@@ -2109,7 +2206,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     // 进程已死就别再从上一轮的旧日志里捞地址：否则 currentUrl 会被填成死链，
     // 稳定窗口也会在「隧道已死」的时刻被武装 → 推出一条假的「已恢复」（复审 P1-1）
     if (!child.pid || !pidAlive(child.pid)) return;
-    const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+    const text = safeReadLogTail(logFile); // Issue #90：安全尾读，绝不裸 readFileSync
     // 只认真隧道地址：失败日志里的 api.trycloudflare.com 是 API 端点（事故 2026-11-28）
     const found = extractTunnelUrl(text);
     if (found) {
@@ -2117,7 +2214,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
       if (announced) bootAnnounce = false; // 首次捕获已消费：之后地址变化走 changed
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
-      writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+      safeWriteUrl(captured.currentUrl); // Issue #90：写失败内部降级不抛出
       lastFailReason = "";
       if (incident.open) {
         // 故障事件进行中：等稳定窗口（30s 不断）再报「已恢复」——抖动一次刷一条。
@@ -2161,10 +2258,11 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     failStreak += 1;
     // 又死了：稳定窗口重新开始算
     if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
-    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    const reason = describeTunnelFailure(safeReadLogTail(logFile));
     lastFailReason = reason;
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; } // 不重拉就别再轮询已死进程的地址（审查 P2）
+      clearTunnelRespawnTimer();
       pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
       say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
       openIncident(ctx, reason, failStreak, "隧道");
@@ -2175,8 +2273,7 @@ function spawnCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: boolean } = {
     const delay = respawnDelayMs(failStreak - 1);
     pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
     openIncident(ctx, reason, failStreak, "隧道");
-    const t = setTimeout(() => { timers.delete(t); if (alive() && cfg.autoRestart !== false && !g.dead) spawnCloudflared(ctx, g); }, delay);
-    timers.add(t);
+    armTunnelRespawn(ctx, g, delay);
   });
 }
 
@@ -2276,14 +2373,14 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
   currentUrl = "";
   urlTimer = setInterval(() => {
     if (!child.pid || !pidAlive(child.pid)) return;
-    const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+    const text = safeReadLogTail(logFile); // Issue #90
     // 地址是固定的，判据换成「隧道已注册」：注册成功才对外宣告（半注册状态不发死链）
     if (logHasRegisteredConnection(text)) {
       const captured = applyCapturedUrl(fixedUrl, lastAnnouncedUrl);
       if (announced) bootAnnounce = false;
       announced = captured.currentUrl;
       currentUrl = captured.currentUrl;
-      writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+      safeWriteUrl(captured.currentUrl); // Issue #90
       lastFailReason = "";
       if (incident.open) {
         if (!stabilityTimer) armStabilityTimer(ctx, g);
@@ -2317,10 +2414,11 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
     try { rmSync(join(RUN_DIR, "url"), { force: true }); } catch { /* absent */ }
     failStreak += 1;
     if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
-    const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+    const reason = describeTunnelFailure(safeReadLogTail(logFile));
     lastFailReason = reason;
     if (cfg.autoRestart === false) {
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      clearTunnelRespawnTimer();
       pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
       say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
       openIncident(ctx, reason, failStreak, "隧道");
@@ -2329,11 +2427,7 @@ async function spawnNamedCloudflared(ctx: AnyCtx, g: GenState, opts: { boot?: bo
     const delay = respawnDelayMs(failStreak - 1);
     pushEvent("down", `cloudflared 退出，${Math.round(delay / 1000)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
     openIncident(ctx, reason, failStreak, "隧道");
-    const t = setTimeout(() => {
-      timers.delete(t);
-      if (alive() && cfg.autoRestart !== false && !g.dead) void spawnNamedCloudflared(ctx, g).catch(() => {});
-    }, delay);
-    timers.add(t);
+    armTunnelRespawn(ctx, g, delay);
   });
 }
 
@@ -2439,6 +2533,8 @@ async function startTunnel(ctx: AnyCtx): Promise<void> {
 
 function stopTunnel(ctx: AnyCtx): void {
   killCfLogin(); // 等授权的 login 进程也一并收掉（隧道没在跑时点停止同样成立）
+  clearTunnelRespawnTimer();
+  if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
   if (!gen.tunnel && !gen.caddy) { currentUrl = ""; return; }
   stopping = true;
   if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
@@ -2489,7 +2585,7 @@ export function renderCaddyfile(): string {
 	# rc_session = 签名会话令牌（v1.<exp>.<sig>）：门只做格式匹配，签名与过期在插件侧 /rc-api 校验（审查 #47）
 	# rc_session 存在才走门（无 cookie → 登录页）；门内先 forward_auth 到插件做真实校验
 	# （签名 + 过期），伪造/过期/重置前令牌一律 401（审查三轮 P1-1：格式匹配 ≠ 授权）。
-	@authed header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+	@authed header_regexp Cookie rc_session=v1[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+
 	@login path /rc-login
 	@api path /rc-api/*
 	@localapi remote_ip 127.0.0.1
@@ -2534,7 +2630,7 @@ export function renderCaddyfile(): string {
 	# API/RPC 无 Cookie 或 Cookie 格式不符：直接 JSON 401，不进 HTML 登录页（Issue #35）
 	@rcRpcNoAuth {
 		path /api /api/*
-		not header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+		not header_regexp Cookie rc_session=v1[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+
 	}
 	handle @rcRpcNoAuth {
 		header Content-Type "application/json; charset=utf-8"
@@ -2655,6 +2751,7 @@ export function apply(ctx: AnyCtx, config: Config = {}) {
       }
       shutdownNotified = false; // 新一代（HMR / 重启）重新武装
       if (urlTimer) { clearInterval(urlTimer); urlTimer = null; }
+      clearTunnelRespawnTimer();
       if (stabilityTimer) { clearTimeout(stabilityTimer); timers.delete(stabilityTimer); stabilityTimer = null; }
       for (const t of timers) clearTimeout(t);
       timers.clear();
