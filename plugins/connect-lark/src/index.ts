@@ -1049,6 +1049,15 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
    *  走宿主 settings 服务 → configEditor → profile patch → loader 热更新，
    *  与 Web 设置页的 form.actions().save() 完全同源（同一份 cordis.patch.yml 配置）。
    *  绝不自己写 patch 文件：那会绕过宿主的原子写 + HMR 序列化（曾导致配置被截断）。 */
+  // Issue #99：卡片快速连点会并发提交多个配置写事务；宿主 dsh-hmr 互斥锁对
+  // 嵌套/时序冲突直接 reject（"HMR transactions cannot be nested"），不排队重试。
+  // 把所有配置写串行化：并发调用在此排队，绝不并发进宿主事务。
+  let configWriteChain: Promise<unknown> = Promise.resolve();
+  const withConfigWriteLock = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = configWriteChain.then(fn, fn);
+    configWriteChain = next.then(() => undefined, () => undefined);
+    return next;
+  };
   const writePluginConfig = async (patch: Partial<ResolvedConfig>): Promise<void> => {
     const settings = ctx.get?.("settings") as any;
     if (!settings?.mutate) throw new Error("宿主 settings 服务不可用，无法保存配置");
@@ -1058,7 +1067,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       path: [field],
       value: value === "" ? undefined : value,
     }));
-    await settings.mutate(ns, ops);
+    await withConfigWriteLock(() => settings.mutate(ns, ops));
   };
 
   /** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
@@ -1067,7 +1076,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
    *  两步分开报错：配置保存失败 ≠ 会话投影失败。权限切换可能被宿主拒绝
    *  （持久终端开着时不能改 sandbox 模式——真机实证 2026-11-17），此时配置已保存，
    *  新会话/关闭终端后按新配置生效，必须如实告知而不是笼统说「设置未生效」。 */
-  const applyDimension = async (chan: LarkChannel, chatId: string, controlName: string, partial: Partial<ResolvedConfig>, dedupKey?: string): Promise<void> => {
+  const applyDimension = async (chan: LarkChannel, chatId: string, controlName: string, partial: Partial<ResolvedConfig>, dedupKey?: string, cardMessageId?: string): Promise<void> => {
     try {
       // 1) 写配置（唯一事实源）。工作区切换 → **默认开启新对话**（负责人 2026-11-18 需求；
       //    历史可在「对话」下拉接回）。立即在新工作区创建全新会话并绑定——不清绑定等
@@ -1157,6 +1166,11 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + (e as Error).message);
       // 失败释放 dedup 键：让用户 60s 内可以直接重试（审查 P1-5）
       if (dedupKey) dedupTable.delete(dedupKey);
+      // Issue #99：卡片控件是乐观回显——写失败必须把设置卡片纠正为【实际生效值】，
+      // 否则用户看到"已切换到新模型"而配置其实没写成功（显示不等于实际）。
+      if (cardMessageId) {
+        void Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
+      }
       void Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + (e as Error).message + "（请重试）" })).catch(() => {});
     }
   };
@@ -1763,7 +1777,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           // 写插件配置（与 Web 设置页同一份）+ 让当前会话立即生效（失败发通知）。
           // 透传 dedup 键：失败时释放，允许用户立即重试（审查 P1-5）。
           // 工作区切换的记录（可交互卡片）由 applyDimension 发送——此处不回 toast。
-          void applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option);
+          void applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option, evt.messageId);
           if (controlName === "workspace") return;
           const dimLabels: Record<string, string> = { workspace: "工作区", model: "模型", effort: "思考强度", permission: "权限" };
           const field: string = controlName;

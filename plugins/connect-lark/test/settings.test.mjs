@@ -174,8 +174,8 @@ test("modelOptions flattens provider groups; effortOptions follow the current mo
 
 // ============ apply 集成（cardAction 流程） ============
 
-async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", senderAllowlist = [], resolveAgentReturnsAgent = false, catalog: catalogOverride, defaultPermission = "workspace-write", persistFails = false, failCreatesFrom = 0, failSessionCreates = false, failSessionCreatesFrom = 1, mutateFails = false, failCardSends = false, historySessions = [], historyTitleOf = (sid) => sid, configOverride = {} } = {}) {
-  const calls = { sends: [], cards: [], selects: [], presetSets: [], disposes: [], followups: [], resolveSessions: [], registered: [], updates: [], creates: [], sessionCreates: [], boots: 0, configEditorEdits: 0, configMutations: [], createSeq: 0, prepended: [] };
+async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", senderAllowlist = [], resolveAgentReturnsAgent = false, catalog: catalogOverride, defaultPermission = "workspace-write", persistFails = false, failCreatesFrom = 0, failSessionCreates = false, failSessionCreatesFrom = 1, mutateFails = false, failCardSends = false, historySessions = [], historyTitleOf = (sid) => sid, configOverride = {}, mutateDelayMs = 0 } = {}) {
+  const calls = { sends: [], cards: [], selects: [], presetSets: [], disposes: [], followups: [], resolveSessions: [], registered: [], updates: [], creates: [], sessionCreates: [], boots: 0, configEditorEdits: 0, configMutations: [], mutateInFlight: 0, mutateMaxInFlight: 0, createSeq: 0, prepended: [] };
   // per-chat 状态文件（一等公民维度的持久化落点）——插件经 CONNECT_LARK_SESSION_MAP 指向这里
   const stateFile = makeStateFile();
   process.env.CONNECT_LARK_SESSION_MAP = stateFile.file;
@@ -268,6 +268,9 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
         return {
           async mutate(ns, ops) {
             if (mutateFails) throw new Error("simulated config-save failure");
+            calls.mutateInFlight++;
+            calls.mutateMaxInFlight = Math.max(calls.mutateMaxInFlight, calls.mutateInFlight);
+            if (mutateDelayMs) await new Promise((r) => setTimeout(r, mutateDelayMs));
             calls.configMutations.push({ ns, ops });
             // 落盘模拟：宿主把新值并回 profile patch → loader 热更新（volatile）
             // → 插件重新读取配置快照。emit 触发插件的 volatile-update 监听器。
@@ -280,6 +283,7 @@ async function makeSettingsHarness({ ownedPerChat = true, accessMode = "app", se
               paths.push([field]);
             }
             emit("loader/volatile-update", paths);
+            calls.mutateInFlight--;
           },
         };
       }
@@ -1210,5 +1214,35 @@ test("apply: 新对话 on a genuinely blank bound session is a no-op", async () 
     const resp = await h.cardAction({ chatId: "oc-1", messageId: "card-2", operator: { openId: "ou-1" }, action: { name: "conversation", option: "__new_conversation__" } });
     assert.match(resp.toast.content, /已是新对话/, "blank bound session → no-op");
     assert.equal(h.calls.sessionCreates.length, 0, "no new session created");
+  } finally { await h.dispose(); }
+});
+
+
+test("apply: rapid card setting writes are serialized before the host HMR lock (Issue #99)", async () => {
+  const h = await makeSettingsHarness({ mutateDelayMs: 60 });
+  try {
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hello" });
+    await h.endTurn();
+    const p1 = h.cardAction({ chatId: "oc-1", messageId: "card-a", operator: { openId: "ou-1" }, action: { name: "permission", option: "workspace-write" } });
+    const p2 = h.cardAction({ chatId: "oc-1", messageId: "card-b", operator: { openId: "ou-1" }, action: { name: "permission", option: "read-only" } });
+    await Promise.all([p1, p2]);
+    const deadline = Date.now() + 3000;
+    while (h.calls.configMutations.length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    await settle();
+    assert.equal(h.calls.mutateMaxInFlight, 1, "concurrent config writes must be serialized (peak mutate concurrency = 1, no host HMR nested rejection)");
+    assert.equal(h.calls.configMutations.length, 2, "both writes queued and persisted (queued, not dropped)");
+  } finally { await h.dispose(); }
+});
+
+test("apply: a failed card setting write corrects the card to the actually effective values (Issue #99)", async () => {
+  const h = await makeSettingsHarness({ mutateFails: true });
+  try {
+    await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hello" });
+    await h.endTurn();
+    await h.cardAction({ chatId: "oc-1", messageId: "card-2", operator: { openId: "ou-1" }, action: { name: "permission", option: "workspace-write" } });
+    await settle();
+    const corrected = h.calls.updates.find((u) => u.messageId === "card-2" && u.card);
+    assert.ok(corrected, "a failed write must correct the settings card via updateCard (display == actual)");
+    assert.equal(h.calls.configMutations.length, 0, "config was truly not persisted - the corrected card therefore shows the actually effective values");
   } finally { await h.dispose(); }
 });

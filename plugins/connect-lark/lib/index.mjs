@@ -2375,6 +2375,12 @@ function apply(ctx, config = {}) {
 	*  走宿主 settings 服务 → configEditor → profile patch → loader 热更新，
 	*  与 Web 设置页的 form.actions().save() 完全同源（同一份 cordis.patch.yml 配置）。
 	*  绝不自己写 patch 文件：那会绕过宿主的原子写 + HMR 序列化（曾导致配置被截断）。 */
+	let configWriteChain = Promise.resolve();
+	const withConfigWriteLock = (fn) => {
+		const next = configWriteChain.then(fn, fn);
+		configWriteChain = next.then(() => void 0, () => void 0);
+		return next;
+	};
 	const writePluginConfig = async (patch) => {
 		const settings = ctx.get?.("settings");
 		if (!settings?.mutate) throw new Error("宿主 settings 服务不可用，无法保存配置");
@@ -2384,7 +2390,7 @@ function apply(ctx, config = {}) {
 			path: [field],
 			value: value === "" ? void 0 : value
 		}));
-		await settings.mutate(ns, ops);
+		await withConfigWriteLock(() => settings.mutate(ns, ops));
 	};
 	/** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
 	*  - 配置写：writePluginConfig → 宿主 settings.mutate → profile patch → loader 热更新；
@@ -2392,7 +2398,7 @@ function apply(ctx, config = {}) {
 	*  两步分开报错：配置保存失败 ≠ 会话投影失败。权限切换可能被宿主拒绝
 	*  （持久终端开着时不能改 sandbox 模式——真机实证 2026-11-17），此时配置已保存，
 	*  新会话/关闭终端后按新配置生效，必须如实告知而不是笼统说「设置未生效」。 */
-	const applyDimension = async (chan, chatId, controlName, partial, dedupKey) => {
+	const applyDimension = async (chan, chatId, controlName, partial, dedupKey, cardMessageId) => {
 		try {
 			await writePluginConfig(partial);
 			if (controlName === "workspace") {
@@ -2462,6 +2468,7 @@ function apply(ctx, config = {}) {
 		} catch (e) {
 			ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + e.message);
 			if (dedupKey) dedupTable.delete(dedupKey);
+			if (cardMessageId) Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
 			Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + e.message + "（请重试）" })).catch(() => {});
 		}
 	};
@@ -2990,7 +2997,7 @@ function apply(ctx, config = {}) {
 							content: "当前模型不支持该思考强度，请先切换模型"
 						} };
 					}
-					applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option);
+					applyDimension(chan, chatId, controlName, result.partial, evt.messageId + ":" + controlName + ":" + option, evt.messageId);
 					if (controlName === "workspace") return;
 					const dimLabels = {
 						workspace: "工作区",
