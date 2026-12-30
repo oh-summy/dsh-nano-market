@@ -90,10 +90,24 @@ export function parseBundlesCache(raw, now = Date.now(), ttlMs = STATE_CACHE_TTL
   if (!validSavedAt(raw, now, ttlMs)) return null;
   return { bundles: raw.bundles };
 }
-// 开关锁定条件单一实现：忙、只读、清单读取失败、宿主内置、未装入、本轮实时清单未确认——都不得操作
-// （审查 P1-2 + P1-3：缓存只负责视觉水合，操作资格等本轮 listBundles 返回）。
-export function switchLockedOut({ working, locked, status, readFailed, fresh }) {
-  return Boolean(working || locked || readFailed || !fresh || status === "provided" || status === "not-installed");
+// ---------- 本机安装清单四态（单一事实源） ----------
+// loading：从未成功读过清单，请求在途；
+// ready：本轮成功且新鲜（只有它允许启停/更新写操作）；
+// stale：有上次成功快照但本轮失败/未确认（保留展示，禁止写操作）；
+// unknown：本轮失败且没有任何快照。
+// 缓存水合只负责视觉：它是 stale（尚未本轮确认），不能冒充 ready。
+export function bundleStatusOf(bundlesState, bundle) {
+  if (bundlesState === "loading") return "loading";
+  if (bundlesState === "unknown") return "unknown";
+  if (bundle?.installed) return bundle.enabled ? "enabled" : "installed-off";
+  if (bundle?.availability === "installation") return "provided";
+  return "not-installed";
+}
+
+// 开关锁定条件单一实现：忙、只读、宿主内置、未装入，或清单不是 ready（loading/stale/unknown）一律不得操作。
+// 非 ready 时 UI 不渲染 Switch（另见 client.js 的中性占位分支），这里只是第二道闸。
+export function switchLockedOut({ working, locked, status, state }) {
+  return Boolean(working || locked || state !== "ready" || status === "provided" || status === "not-installed");
 }
 
 // ---------- Format-1 索引直读转换与更新能力判定（纯函数，无宿主依赖） ----------
