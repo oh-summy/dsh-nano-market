@@ -1,6 +1,6 @@
 {
   "name": "@oh-summy/data-voice",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "icon": "./icon.svg",
   "private": false,
   "description": "数说 · 数据分析工作台：接入本地文件（CSV/Excel/Parquet）、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
