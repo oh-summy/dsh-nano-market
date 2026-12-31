@@ -1081,26 +1081,18 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       path: [field],
       value: value === "" ? undefined : value,
     }));
-    await withConfigWriteLock(async () => {
-      // Issue #100（0.4.6）：宿主的其它 HMR 事务（与本插件无关的配置写）进行中时，
-      // settings.mutate 会抛 "HMR transactions cannot be nested"——本插件的串行队列
-      // 只能串行化自己的写，管不了别人的事务。撞锁时退避重试，等对方事务结束再进。
-      const backoff = [0, 200, 600, 1500];
-      let lastErr: unknown;
-      for (const delay of backoff) {
-        if (delay) await new Promise((r) => setTimeout(r, delay));
-        try {
-          return await settings.mutate(ns, ops);
-        } catch (err) {
-          lastErr = err;
-          const msg = String((err as Error)?.message || err);
-          if (!msg.includes("cannot be nested")) throw err; // 非撞锁错误：直接抛
-          blog("config write hit nested HMR lock (waited " + delay + "ms), retrying");
-        }
-      }
-      blog("config write still nested-locked after retries: " + String((lastErr as Error)?.message || lastErr));
-      throw lastErr;
-    });
+    // 宿主 hmr.runExclusive 的语义（审查 A 实证）：并发事务由宿主 operations 队列自动排队
+    //（不抛错）；只有调用链【已在宿主事务上下文内】（嵌套调用，如宿主 reload 风暴中的回调）
+    // 才立即 reject "cannot be nested"——嵌套是调用链的上下文属性（ALS store 粘性），
+    // 原地重试无法逃逸（0.4.6-beta 实证 4 次全败），故单次调用快速失败，
+    // 由 applyDimension 的文字提示引导用户重试（重试的卡片回调是新上下文，必成功）。
+    // withConfigWriteLock 仍保留：串行化本插件自己的并发写，绝不自行嵌套进宿主事务。
+    try {
+      await withConfigWriteLock(() => settings.mutate(ns, ops));
+    } catch (err) {
+      blog("config write failed: " + ((err as Error)?.stack || (err as Error)?.message || String(err)));
+      throw err;
+    }
   };
 
   /** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
