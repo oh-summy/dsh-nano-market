@@ -68,7 +68,9 @@ test("PTC 模式 rulesContext 黑洞修复：deferContext 自动把规则补到 
   const txt1 = sink[0].content.map((b) => b.text).join("");
   assert.ok(txt1.includes("【ORDER-111】") && txt1.includes("【SRC-999】"), "补注含 orders 与源级规则: " + txt1);
   assert.ok(!txt1.includes("【CUST-222】"), "未查询 customers 不带 customers 规则");
-  assert.ok(r1.rulesContext && r1.rulesContext.includes("【ORDER-111】"), "原有 rulesContext 字段保持兼容返回");
+  assert.equal(r1.rulesContext, undefined, "PTC 模式不再往返回对象冗余挂载全量 rulesContext（规则已由 deferContext 送达，防 inspect(r) 二次重复）");
+  const rDirect = await query.execute({ sourceId, sql: "SELECT COUNT(*) c FROM orders" });
+  assert.ok(rDirect.rulesContext && rDirect.rulesContext.includes("【ORDER-111】"), "非 PTC 直调 rulesContext 正常附带");
 
   // 第 2 次 PTC 查询同一张表：0 重复补注（省 token）
   await query.execute({ sourceId, sql: "SELECT SUM(pay) s FROM orders" }, ctx);

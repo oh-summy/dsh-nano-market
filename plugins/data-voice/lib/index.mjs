@@ -5405,8 +5405,12 @@ async function buildOfflineMissingRules(store, tenant, cfg, args, alreadyKeys) {
 }
 // src/session-rule-ledger.ts
 const MAX_TRACKED_SESSIONS = 256;
+const LOCK_TIMEOUT_MS = 2500;
 const ledgers = /* @__PURE__ */ new Map();
 const locks = /* @__PURE__ */ new Map();
+function normKey(sessionId) {
+	return String(sessionId == null ? "" : sessionId).trim();
+}
 function ruleKeySource(sourceId) {
 	return "src:" + String(sourceId || "");
 }
@@ -5414,34 +5418,53 @@ function ruleKeyTable(sourceId, tableId) {
 	return "tbl:" + String(sourceId || "") + ":" + String(tableId || "");
 }
 function getSessionRuleLedger(sessionId) {
-	const sid = String(sessionId || "").trim() || "__anon__";
-	let set = ledgers.get(sid);
-	if (!set) {
-		set = /* @__PURE__ */ new Set();
-		ledgers.set(sid, set);
-		while (ledgers.size > MAX_TRACKED_SESSIONS) {
-			const oldest = ledgers.keys().next().value;
-			if (oldest === void 0) break;
-			ledgers.delete(oldest);
+	const sid = normKey(sessionId);
+	if (!sid) return /* @__PURE__ */ new Set();
+	const existing = ledgers.get(sid);
+	if (existing) {
+		ledgers.delete(sid);
+		ledgers.set(sid, existing);
+		return existing;
+	}
+	const set = /* @__PURE__ */ new Set();
+	ledgers.set(sid, set);
+	while (ledgers.size > MAX_TRACKED_SESSIONS) {
+		let victim;
+		for (const k of ledgers.keys()) if (!locks.has(k)) {
+			victim = k;
+			break;
 		}
+		if (victim === void 0) break;
+		ledgers.delete(victim);
 	}
 	return set;
 }
 function sessionIdOfAgent(agent) {
 	const a = agent || {};
 	const sess = a.session;
-	return String(sess && sess.id || a.sessionId || "").trim();
+	return normKey(sess && sess.id || a.sessionId || "");
 }
-/** 按会话串行执行规则查重与 deferContext，防止并行 Promise.all 查询时重复注入同一规则 */
 function runWithSessionRuleLock(sessionId, fn) {
-	const key = String(sessionId || "__anon__");
+	const key = normKey(sessionId) || "__anon__";
 	const next = (locks.get(key) || Promise.resolve()).catch(() => void 0).then(fn);
-	const tail = next.then(() => void 0, () => void 0);
+	next.catch(() => void 0);
+	const raced = new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(/* @__PURE__ */ new Error("data-voice rule lock critical-section timeout")), LOCK_TIMEOUT_MS);
+		if (typeof timer.unref === "function") timer.unref();
+		next.then((v) => {
+			clearTimeout(timer);
+			resolve(v);
+		}, (e) => {
+			clearTimeout(timer);
+			reject(e);
+		});
+	});
+	const tail = raced.then(() => void 0, () => void 0);
 	locks.set(key, tail);
 	tail.then(() => {
 		if (locks.get(key) === tail) locks.delete(key);
 	});
-	return next;
+	return raced;
 }
 function buildRuleDeferMessage(text) {
 	return {
@@ -5811,7 +5834,7 @@ async function querySourceData(deps, args) {
 function makeQueryTool(deps) {
 	return {
 		name: "datavoice_query",
-		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只需 inspect 你要看的数据项（推荐 for (const r of q.results) r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)），无需手动 inspect rulesContext：本次涉及且当前会话尚未下发过的正式规则会由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只 inspect 你要看的数据行即可（推荐 for (const r of q.results) r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)），无需也不要去 inspect rulesContext：PTC 返回对象不重复挂全量 rulesContext，本次涉及且当前会话尚未下发过的正式规则由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。PTC 下建议把结果存到 globalThis.__dvData（按业务名存 q.results.find(x => x.name === '...')?.rows），跨步复用不串变量。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5907,28 +5930,34 @@ function makeQueryTool(deps) {
 				tenant: deps.tenant
 			}, safeArgs);
 			try {
-				const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
-				const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
-				if (rc.text) {
-					r.rulesContext = rc.text;
-					r.rulesTableIds = rc.tableIds;
-				}
-				const isPtcNested = Boolean(execCtx && execCtx.parent && typeof execCtx.deferContext === "function");
-				const agentObj = execCtx && execCtx.agent;
-				const sessObj = agentObj && agentObj.session;
-				const sessionId = String(sessObj && sessObj.id || agentObj && agentObj.sessionId || "");
-				if (isPtcNested && sessionId) await runWithSessionRuleLock(sessionId, async () => {
-					const ledger = getSessionRuleLedger(sessionId);
-					const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
-					if (missing.text) {
-						execCtx.deferContext(buildRuleDeferMessage(missing.text));
-						for (const k of missing.addedKeys) ledger.add(k);
+				const hasParent = Boolean(execCtx && execCtx.parent);
+				const canDefer = hasParent && typeof execCtx.deferContext === "function";
+				const sessionId = sessionIdOfAgent(execCtx && execCtx.agent);
+				if (canDefer) {
+					const runRuleInject = async () => {
+						const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+						const ledger = sessionId ? getSessionRuleLedger(sessionId) : /* @__PURE__ */ new Set();
+						const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
+						if (missing.text) {
+							await execCtx.deferContext(buildRuleDeferMessage(missing.text));
+							for (const k of missing.addedKeys || []) ledger.add(k);
+							r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
+						}
+					};
+					if (sessionId) await runWithSessionRuleLock(sessionId, runRuleInject);
+					else await runRuleInject();
+				} else if (!hasParent) {
+					const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+					const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
+					if (rc.text) {
+						r.rulesContext = rc.text;
+						r.rulesTableIds = rc.tableIds;
+						if (sessionId) await runWithSessionRuleLock(sessionId, async () => {
+							const ledger = getSessionRuleLedger(sessionId);
+							if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
+							for (const tid of rc.tableIds || []) ledger.add(ruleKeyTable(cfg.id, tid));
+						});
 					}
-				});
-				else if (sessionId && !isPtcNested) {
-					const ledger = getSessionRuleLedger(sessionId);
-					if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
-					for (const tid of rc.tableIds || []) ledger.add(ruleKeyTable(cfg.id, tid));
 				}
 			} catch {}
 			return toLossless(r);
@@ -11703,8 +11732,7 @@ function renderProfileRulesText(p, label) {
 	else out.push("- （暂无已批准正式规则）");
 	return out.join("\n");
 }
-/** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
-async function buildDataSourceContextText(store, refs, tenant = "default", onDeliveredKeys) {
+async function buildDataSourceContextPayload(store, refs, tenant) {
 	const all = await store.listSources();
 	const uniq = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -11764,25 +11792,28 @@ async function buildDataSourceContextText(store, refs, tenant = "default", onDel
 			lines.push("预读数据时遇到错误（可用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
 		}
 		lines.push("");
-		if (r.tableId) lines.push("【执行纪律】① 上方暗号/固定话术、计算公式、过滤条件与枚举口径是硬约束必须严格执行（涉及哪张表的数据就告知哪张表约定的暗号），无需再调 datavoice_read_profile 重读已注入规则。② 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中规则描述场景时才先确认；用户已给出明确指标/时间窗口/维度时直接按默认口径算完出结论，末尾用一行注明口径假设即可，严禁抛多道选择题问卷打断输出。③ 全量精确统计只走 datavoice_query（sourceId: \"" + cfg.id + "\"，支持一次传 queries: [{name, sql}] 批量合并多条 SQL 减少轮次；scope=full 即全量精确值，scope=sample 才是截断样本），严禁用 bash/read 翻底层原始 CSV 文件数行数。PTC 模式下插件会在你查询后自动补齐本次涉及且未下发过的表规则（看到补充块直接遵守，无需自己 inspect rulesContext）。results[] 每项字段为 name（等同 label）/columns/rows/rowCount/scope/error，直接 inspect（r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)，不要每次打印恒 undefined 的 r.error）。④ 【方法路由 · 优先加载方法论 Skill】无需加载「datavoice-table-matching」：体检/清洗排雷先加载「datavoice-processing」，指标/趋势/环比/漏斗留存加载「datavoice-analysis」，归因/活动效果加载「datavoice-insight」。加载 Skill 后直接用正文方法开算，无需额外 read data-profile-integration.md；差额/占比/环比优先用 Skill 脚本一次算准（支持 --input - 读 JSON stdin；路径前缀取 s.resourceBase.path，execFileSync 第一个参数必须写 process.execPath 而非裸 'node' 防沙箱 PATH 找不到），不在思考链里逐项手算。⑤ 报告面向业务用户用业务语言：结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，也不主动向用户推销「是否沉淀规则提案」（用户明确要求时除外）。");
-		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。");
+		if (r.tableId) lines.push("【执行纪律】① 上方暗号/固定话术、计算公式、过滤条件与枚举口径是硬约束必须严格执行（涉及哪张表的数据就告知哪张表约定的暗号），无需再调 datavoice_read_profile 重读已注入规则。② 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中规则描述场景时才先确认；用户已给出明确指标/时间窗口/维度时直接按默认口径算完出结论，末尾用一行注明口径假设即可，严禁抛多道选择题问卷打断输出。③ 全量精确统计只走 datavoice_query（sourceId: \"" + cfg.id + "\"，支持一次传 queries: [{name, sql}] 批量合并多条 SQL 减少轮次；scope=full 即全量精确值，scope=sample 才是截断样本），严禁用 bash/read 翻底层原始 CSV 文件数行数。PTC 模式下插件会在你查询后自动补齐本次涉及且未下发过的表规则（看到补充块直接遵守，无需自己 inspect rulesContext）。results[] 每项字段为 name（等同 label）/columns/rows/rowCount/scope/error，直接 inspect（r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)，不要每次打印恒 undefined 的 r.error）。④ 【方法路由 · 优先加载方法论 Skill】无需加载「datavoice-table-matching」：体检/清洗排雷先加载「datavoice-processing」，指标/趋势/环比/漏斗留存加载「datavoice-analysis」，归因/活动效果加载「datavoice-insight」。加载 Skill 后直接用正文方法开算，无需额外 read data-profile-integration.md；差额/占比/环比优先用 Skill 脚本一次算准（支持 --input - 读 JSON stdin；路径前缀取 s.resourceBase.path，execFileSync 第一个参数必须写 process.execPath 而非裸 'node' 防沙箱 PATH 找不到），不在思考链里逐项手算。⑤ 报告面向业务用户用业务语言：结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，也不主动向用户推销「是否沉淀规则提案」（用户明确要求时除外）。⑥ 宽泛开放问题控步数：用户只问「生意怎么样/帮我看看」时，要么一句话简短确认关注点，要么 3~5 步内做轻量快速概览（Skill 首次加载后用 globalThis.__dvSkillDir 存脚本目录不再重载，查询结果按业务名存 globalThis.__dvData 避免 r/r2/r3 串号，一次批量 SQL 拿核心趋势与结构即可，严禁十几步全表穷举）。");
+		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。⑦ 宽泛开放问题（如「生意怎么样」）要么一句话确认关注点，要么 3~5 步内轻量概览核心趋势与结构（Skill 路径存 globalThis.__dvSkillDir 复用不重载、查询结果按业务名存 globalThis.__dvData 防变量串号），严禁十几步全表穷举。");
 		blocks.push(lines.join("\n"));
 	}
-	if (onDeliveredKeys) try {
-		onDeliveredKeys(deliveredKeys);
-	} catch {}
-	if (!blocks.length) return "";
-	return [
-		"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
-		"",
-		"以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
-		"",
-		"<referenced-data-sources>",
-		"",
-		...blocks,
-		"",
-		"</referenced-data-sources>"
-	].join("\n");
+	if (!blocks.length) return {
+		text: "",
+		deliveredKeys
+	};
+	return {
+		text: [
+			"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
+			"",
+			"以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
+			"",
+			"<referenced-data-sources>",
+			"",
+			...blocks,
+			"",
+			"</referenced-data-sources>"
+		].join("\n"),
+		deliveredKeys
+	};
 }
 /** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
 async function expandDataSourceInMessages(messages, store, tenant = "default", onExpanded) {
@@ -11795,8 +11826,19 @@ async function expandDataSourceInMessages(messages, store, tenant = "default", o
 			out.push(m);
 			continue;
 		}
-		const nextMsg = messages[mi + 1];
-		if (!m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").includes("<data_source") && nextMsg && nextMsg.source && nextMsg.source.kind === "plugin:data-voice") {
+		const textSoFar = m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+		let hasSnapshotAfter = false;
+		for (let k = mi + 1; k < Math.min(messages.length, mi + 5); k++) {
+			const nx = messages[k];
+			if (!nx) break;
+			const nxText = Array.isArray(nx.content) ? nx.content.map((b) => b && b.text || "").join("\n") : String(nx.content || "");
+			if (nx.source && nx.source.kind === "plugin:data-voice" && nxText.includes("## 用户引用的数据源内容与数据档案快照")) {
+				hasSnapshotAfter = true;
+				break;
+			}
+			if (nx.source && nx.source.kind === "user") break;
+		}
+		if (!textSoFar.includes("<data_source") && hasSnapshotAfter) {
 			out.push(m);
 			continue;
 		}
@@ -11875,35 +11917,44 @@ async function expandDataSourceInMessages(messages, store, tenant = "default", o
 			...m,
 			content: newContent
 		});
+		const SNAP_HEADING = "## 用户引用的数据源内容与数据档案快照";
+		const mkPluginMsg = (txt) => ({
+			id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
+			role: "user",
+			source: {
+				kind: "plugin:data-voice",
+				form: "recall"
+			},
+			content: [{
+				type: "text",
+				text: txt
+			}]
+		});
 		try {
 			let preTimer;
 			const timeoutP = new Promise((resolve) => {
-				preTimer = setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3);
+				preTimer = setTimeout(() => resolve({
+					text: SNAP_HEADING + "\n\n（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询，表级规则会在查询后由插件自动补齐）",
+					deliveredKeys: /* @__PURE__ */ new Set(),
+					timedOut: true
+				}), 8e3);
+				if (typeof preTimer.unref === "function") preTimer.unref();
 			});
-			let deliveredRuleKeys = /* @__PURE__ */ new Set();
-			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs, tenant, (keys) => {
-				deliveredRuleKeys = new Set(keys);
-			}), timeoutP]).finally(() => {
+			const buildP = buildDataSourceContextPayload(store, pendingRefs, tenant).then((p) => ({
+				...p,
+				timedOut: false
+			}));
+			const won = await Promise.race([buildP, timeoutP]).finally(() => {
 				if (preTimer) clearTimeout(preTimer);
 			});
-			if (ctxText) {
-				out.push({
-					id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
-					role: "user",
-					source: {
-						kind: "plugin:data-voice",
-						form: "recall"
-					},
-					content: [{
-						type: "text",
-						text: ctxText
-					}]
-				});
-				if (typeof onExpanded === "function") try {
-					onExpanded(deliveredRuleKeys);
-				} catch {}
-			}
-		} catch {}
+			const bodyText = won.text || SNAP_HEADING + "\n\n（该引用暂无额外快照，可直接用 datavoice_query 查询；涉及表的正式规则会在查询后自动补齐）";
+			out.push(mkPluginMsg(bodyText));
+			if (!won.timedOut && won.text && typeof onExpanded === "function") try {
+				onExpanded(won.deliveredKeys);
+			} catch {}
+		} catch (err) {
+			out.push(mkPluginMsg(SNAP_HEADING + "\n\n预读快照生成异常，已跳过（不影响取数，可用 datavoice_query 直接查询，涉及表的正式规则会在查询后自动补齐）。"));
+		}
 	}
 	return changed ? out : messages;
 }
@@ -12390,7 +12441,7 @@ function apply(ctx, config = {}) {
 	const DATA_VOICE_PROMPT_GUIDE = [
 		"<data_source> 或 @名称 的数据源引用（数说 Data Profile）：",
 		"- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随 datavoice_query 自动附带：非 PTC 直接附在结果上方，PTC run_code 模式由插件自动补齐当前会话尚未下发过的规则并按表去重只发一次——只需 inspect 查询返回的 rows，无需自己 inspect rulesContext，也无需 read_profile 重读已下发规则）。取数优先用 datavoice_query 只读 SQL，鼓励一次传 queries: [{name, sql}] 批量合并多条统计减少轮次（scope=\"full\" 为全量精确值，含非 SQL 源未触发 maxRows 截断的情形；只有 scope=\"sample\" 才是截断样本）。必须执行暗号/话术、公式与枚举口径（用了哪张表的数据就告知哪张表暗号），禁止 bash/read 翻底层文件数行数。",
-		"- 反问规则从严触发：仅当问题完全缺少关键统计对象、严格命中规则场景时才先问；用户已给出明确指标/时间范围/维度时直接按默认口径算完出结论，末尾一行注明口径假设即可，严禁抛问卷打断输出。报告面向业务用户用业务语言（结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，不主动推销规则提案沉淀），差额/占比/环比优先用 Skill 脚本（--input - 读 JSON stdin，execFileSync 用 process.execPath 而非裸 node）算准别手算。",
+		"- 反问规则从严触发：仅当问题完全缺少关键统计对象、严格命中规则场景时才先问；用户已给出明确指标/时间范围/维度时直接按默认口径算完出结论，末尾一行注明口径假设即可，严禁抛问卷打断输出。报告面向业务用户用业务语言（结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，不主动推销规则提案沉淀），差额/占比/环比优先用 Skill 脚本（--input - 读 JSON stdin，execFileSync 用 process.execPath 而非裸 node）算准别手算。宽泛开放题（如「生意怎么样」）要么一句话确认关注点，要么 3~5 步内轻量概览核心指标与结构，严禁十几步全表穷举；PTC 下 Skill 脚本目录与查询结果分别存 globalThis.__dvSkillDir / globalThis.__dvData（按业务名存取）跨步复用，避免重复 skill() 和 r/r2 变量串号。",
 		"- 已 @ 数据源/表时按任务性质直接加载方法论 Skill（正文已含数说联动说明，加载后直接用，无需再 read data-profile-integration.md）：体检/清洗用「datavoice-processing」，指标/趋势/对比/漏斗留存用「datavoice-analysis」，归因/因果/预测用「datavoice-insight」。仅当未指定数据源/表需要找表时才加载「datavoice-table-matching」。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户明确要求回填档案时，加载「datavoice-rules-archive」按三分类过滤处理（未获批准只提交提案待确认，具体数值与工具缺陷绝不写入）。"
 	].join("\n");
 	const toolDisposer = registerDataVoiceTools(ctx, {

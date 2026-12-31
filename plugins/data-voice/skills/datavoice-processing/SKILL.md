@@ -69,3 +69,7 @@ node scripts/join_audit.mjs --left orders.csv --right refunds.csv --on order_id
   // 必须用 process.execPath（当前 Node 绝对路径），裸写 'node' 在 PTC 沙箱可能 ENOENT
   inspect(JSON.parse(out));
   ```
+
+- **跨步状态与 Skill 只载一次（PTC 可靠机制）**：宿主 PTC 在同一会话共享同一个持久 VM context，`globalThis` 跨 `run_code` 100% 持久。第一次调 `skill` 后立刻执行 `globalThis.__dvSkillDir = s.resourceBase.path`，后续所有脚本直接用 `globalThis.__dvSkillDir` 拼路径，**严禁再次 `await tools.skill(...)` 重读同一 Skill**；每次查询结果按业务名存进 `globalThis.__dvData = Object.assign(globalThis.__dvData || {}, { 业务名: q.results.find(x => x.name === '查询name')?.rows || [] })`，后续直接用名字读（不要用 `r`/`r2`/`r3` 裸变量名跨步传递，也别靠 `results[0]` 下标硬猜，避免变量串号白跑排错步）。
+- **开放宽泛问题控步数（3~5 步内出结论）**：用户只问「生意怎么样 / 帮我看看这个数据」等极宽泛开放问题时二选一——要么一句话简短确认最想看哪个方面；要么直接做**轻量快速概览**（第 1 步并行加载 Skill + 1 次批量 `queries` 拿时间范围/月度成交额订单量/渠道分布/退款概况，第 2 步在一个 `run_code` 里循环跑脚本算环比与 Top 变化贡献，第 3 步输出精炼结论 + 2 个可继续下钻方向）。**严禁为一句话开放题做十几步全表地毯式穷举**（不追中位数/周度/明细清单/所有指标全跑一遍）。
+- **脚本参数速查（免跑 `--help`）**：`metric_calc.mjs` 四种模式参数：① `--mode compare --period <期间列> --value <值列> [--group <分组列>] [--cur <本期值>]`；② `--mode ratio --num <分子列> --den <分母列> [--group <分组列>]`；③ `--mode pareto --value <数值列> [--label <名称列>]`；④ `--mode cohort --cohort <首购队列列> --period <活动期列> --users <活跃数列>`。**`--period` 的值直接用数据里的 ISO 字符串（如 `2026-11`）或数字，不要改写成 `Sep`/`Dec` 等英文缩写**（字典序会把 `Dec` 排到 `Sep` 前面导致错期）；多个指标/分组要算时写在**同一个 `run_code` 的 `for` 循环**里一次跑完并汇总成一张紧凑对象再 `inspect`，不要拆成好几个 step。

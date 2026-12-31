@@ -77,7 +77,10 @@ function renderProfileRulesText(p: import('./profile.js').DataProfile | null, la
 }
 
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
-export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[], tenant: string = "default", onDeliveredKeys?: (keys: Set<string>) => void): Promise<string> {
+export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[], tenant: string = "default"): Promise<string> {
+  return (await buildDataSourceContextPayload(store, refs, tenant)).text;
+}
+async function buildDataSourceContextPayload(store: DataVoiceStore, refs: ParsedRef[], tenant: string): Promise<{ text: string; deliveredKeys: Set<string> }> {
   const all = await store.listSources();
   const uniq: ParsedRef[] = [];
   const seen = new Set<string>();
@@ -138,15 +141,14 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     }
     lines.push("");
     if (r.tableId) {
-      lines.push("【执行纪律】① 上方暗号/固定话术、计算公式、过滤条件与枚举口径是硬约束必须严格执行（涉及哪张表的数据就告知哪张表约定的暗号），无需再调 datavoice_read_profile 重读已注入规则。② 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中规则描述场景时才先确认；用户已给出明确指标/时间窗口/维度时直接按默认口径算完出结论，末尾用一行注明口径假设即可，严禁抛多道选择题问卷打断输出。③ 全量精确统计只走 datavoice_query（sourceId: \"" + cfg.id + "\"，支持一次传 queries: [{name, sql}] 批量合并多条 SQL 减少轮次；scope=full 即全量精确值，scope=sample 才是截断样本），严禁用 bash/read 翻底层原始 CSV 文件数行数。PTC 模式下插件会在你查询后自动补齐本次涉及且未下发过的表规则（看到补充块直接遵守，无需自己 inspect rulesContext）。results[] 每项字段为 name（等同 label）/columns/rows/rowCount/scope/error，直接 inspect（r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)，不要每次打印恒 undefined 的 r.error）。④ 【方法路由 · 优先加载方法论 Skill】无需加载「datavoice-table-matching」：体检/清洗排雷先加载「datavoice-processing」，指标/趋势/环比/漏斗留存加载「datavoice-analysis」，归因/活动效果加载「datavoice-insight」。加载 Skill 后直接用正文方法开算，无需额外 read data-profile-integration.md；差额/占比/环比优先用 Skill 脚本一次算准（支持 --input - 读 JSON stdin；路径前缀取 s.resourceBase.path，execFileSync 第一个参数必须写 process.execPath 而非裸 'node' 防沙箱 PATH 找不到），不在思考链里逐项手算。⑤ 报告面向业务用户用业务语言：结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，也不主动向用户推销「是否沉淀规则提案」（用户明确要求时除外）。");
+      lines.push("【执行纪律】① 上方暗号/固定话术、计算公式、过滤条件与枚举口径是硬约束必须严格执行（涉及哪张表的数据就告知哪张表约定的暗号），无需再调 datavoice_read_profile 重读已注入规则。② 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中规则描述场景时才先确认；用户已给出明确指标/时间窗口/维度时直接按默认口径算完出结论，末尾用一行注明口径假设即可，严禁抛多道选择题问卷打断输出。③ 全量精确统计只走 datavoice_query（sourceId: \"" + cfg.id + "\"，支持一次传 queries: [{name, sql}] 批量合并多条 SQL 减少轮次；scope=full 即全量精确值，scope=sample 才是截断样本），严禁用 bash/read 翻底层原始 CSV 文件数行数。PTC 模式下插件会在你查询后自动补齐本次涉及且未下发过的表规则（看到补充块直接遵守，无需自己 inspect rulesContext）。results[] 每项字段为 name（等同 label）/columns/rows/rowCount/scope/error，直接 inspect（r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)，不要每次打印恒 undefined 的 r.error）。④ 【方法路由 · 优先加载方法论 Skill】无需加载「datavoice-table-matching」：体检/清洗排雷先加载「datavoice-processing」，指标/趋势/环比/漏斗留存加载「datavoice-analysis」，归因/活动效果加载「datavoice-insight」。加载 Skill 后直接用正文方法开算，无需额外 read data-profile-integration.md；差额/占比/环比优先用 Skill 脚本一次算准（支持 --input - 读 JSON stdin；路径前缀取 s.resourceBase.path，execFileSync 第一个参数必须写 process.execPath 而非裸 'node' 防沙箱 PATH 找不到），不在思考链里逐项手算。⑤ 报告面向业务用户用业务语言：结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，也不主动向用户推销「是否沉淀规则提案」（用户明确要求时除外）。⑥ 宽泛开放问题控步数：用户只问「生意怎么样/帮我看看」时，要么一句话简短确认关注点，要么 3~5 步内做轻量快速概览（Skill 首次加载后用 globalThis.__dvSkillDir 存脚本目录不再重载，查询结果按业务名存 globalThis.__dvData 避免 r/r2/r3 串号，一次批量 SQL 拿核心趋势与结构即可，严禁十几步全表穷举）。");
     } else {
-      lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。");
+      lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。⑦ 宽泛开放问题（如「生意怎么样」）要么一句话确认关注点，要么 3~5 步内轻量概览核心趋势与结构（Skill 路径存 globalThis.__dvSkillDir 复用不重载、查询结果按业务名存 globalThis.__dvData 防变量串号），严禁十几步全表穷举。");
     }
     blocks.push(lines.join("\n"));
   }
-  if (onDeliveredKeys) { try { onDeliveredKeys(deliveredKeys); } catch { } }
-  if (!blocks.length) return "";
-  return [
+  if (!blocks.length) return { text: "", deliveredKeys };
+  const text = [
     "## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
     "",
     "以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
@@ -157,6 +159,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     "",
     "</referenced-data-sources>",
   ].join("\n");
+  return { text, deliveredKeys };
 }
 
 /** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
@@ -170,12 +173,18 @@ export async function expandDataSourceInMessages(messages: any[], store: DataVoi
       out.push(m);
       continue;
     }
-    // 幂等保护：若这条用户消息后面已经紧跟插件注入的快照消息，说明之前 step 已展开过；
-    // 绝不因首步把 <data_source> 替换成了 @label 就在后续每个 step 重复展开、重打远端 API 与追加冗余上下文
-    const nextMsg = messages[mi + 1];
+    // 幂等保护：向后扫描紧邻的几条消息（容忍宿主中间插入 system-reminder），只认本插件「预读快照」标题的专属消息；
+    // 不认 deferContext 规则补注消息（同是 plugin:data-voice 但内容不同），避免误判或重复展开打远端 API。
     const textSoFar = m.content.filter((b: any) => b && b.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
-    if (!textSoFar.includes("<data_source") && nextMsg && nextMsg.source && nextMsg.source.kind === "plugin:data-voice") {
-      // 原始 <data_source> 标签已在上次展开时被替换为 @label，且紧跟了插件注入的快照 → 已展开过，跳过
+    let hasSnapshotAfter = false;
+    for (let k = mi + 1; k < Math.min(messages.length, mi + 5); k++) {
+      const nx = messages[k];
+      if (!nx) break;
+      const nxText = Array.isArray(nx.content) ? nx.content.map((b: any) => (b && b.text) || "").join("\n") : String(nx.content || "");
+      if (nx.source && nx.source.kind === "plugin:data-voice" && nxText.includes("## 用户引用的数据源内容与数据档案快照")) { hasSnapshotAfter = true; break; }
+      if (nx.source && nx.source.kind === "user") break;
+    }
+    if (!textSoFar.includes("<data_source") && hasSnapshotAfter) {
       out.push(m);
       continue;
     }
@@ -232,26 +241,29 @@ export async function expandDataSourceInMessages(messages: any[], store: DataVoi
     if (!anyRef) { out.push(m); continue; }
     changed = true;
     out.push({ ...m, content: newContent });
+    const SNAP_HEADING = "## 用户引用的数据源内容与数据档案快照";
+    const mkPluginMsg = (txt: string) => ({
+      id: (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2)),
+      role: "user",
+      source: { kind: "plugin:data-voice", form: "recall" },
+      content: [{ type: "text", text: txt }],
+    });
     try {
       let preTimer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutP = new Promise<string>((resolve) => {
-        preTimer = setTimeout(() => resolve('（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）'), 8000);
+      const timeoutP = new Promise<{ text: string; deliveredKeys: Set<string>; timedOut: boolean }>((resolve) => {
+        preTimer = setTimeout(() => resolve({ text: SNAP_HEADING + "\n\n（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询，表级规则会在查询后由插件自动补齐）", deliveredKeys: new Set<string>(), timedOut: true }), 8000);
+        if (typeof preTimer.unref === "function") preTimer.unref();
       });
-      let deliveredRuleKeys = new Set<string>();
-      const ctxText = await Promise.race([
-        buildDataSourceContextText(store, pendingRefs, tenant, (keys) => { deliveredRuleKeys = new Set(keys); }),
-        timeoutP,
-      ]).finally(() => { if (preTimer) clearTimeout(preTimer); });
-      if (ctxText) {
-        out.push({
-          id: (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2)),
-          role: "user",
-          source: { kind: "plugin:data-voice", form: "recall" },
-          content: [{ type: "text", text: ctxText }],
-        });
-        if (typeof onExpanded === "function") { try { onExpanded(deliveredRuleKeys); } catch { } }
+      const buildP = buildDataSourceContextPayload(store, pendingRefs, tenant).then((p) => ({ ...p, timedOut: false }));
+      const won = await Promise.race([buildP, timeoutP]).finally(() => { if (preTimer) clearTimeout(preTimer); });
+      const bodyText = won.text || (SNAP_HEADING + "\n\n（该引用暂无额外快照，可直接用 datavoice_query 查询；涉及表的正式规则会在查询后自动补齐）");
+      out.push(mkPluginMsg(bodyText));
+      if (!won.timedOut && won.text && typeof onExpanded === "function") {
+        try { onExpanded(won.deliveredKeys); } catch { }
       }
-    } catch { }
+    } catch (err) {
+      out.push(mkPluginMsg(SNAP_HEADING + "\n\n预读快照生成异常，已跳过（不影响取数，可用 datavoice_query 直接查询，涉及表的正式规则会在查询后自动补齐）。"));
+    }
   }
   return changed ? out : messages;
 }

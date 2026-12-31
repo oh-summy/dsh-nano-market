@@ -18,7 +18,7 @@ import { runClickhouseReadOnlyQuery } from "./adapters/clickhouse.js";
 import { assertReadOnlySql, toLossless, quoteIdent, renderMarkdownTable, clampLimit, maskLiteralsKeepLen, wrapSqlWithLimit } from "./sql-util.js";
 import { buildQueryRulesContext } from "./rule-context.js";
 import { buildOfflineMissingRules } from "./rule-context.js";
-import { getSessionRuleLedger, ruleKeySource, ruleKeyTable, runWithSessionRuleLock, buildRuleDeferMessage } from "./session-rule-ledger.js";
+import { getSessionRuleLedger, ruleKeySource, ruleKeyTable, runWithSessionRuleLock, buildRuleDeferMessage, sessionIdOfAgent } from "./session-rule-ledger.js";
 
 export { assertReadOnlySql, toLossless };
 
@@ -326,7 +326,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
 export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
   return {
     name: "datavoice_query",
-    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只需 inspect 你要看的数据项（推荐 for (const r of q.results) r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)），无需手动 inspect rulesContext：本次涉及且当前会话尚未下发过的正式规则会由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
+    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只 inspect 你要看的数据行即可（推荐 for (const r of q.results) r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)），无需也不要去 inspect rulesContext：PTC 返回对象不重复挂全量 rulesContext，本次涉及且当前会话尚未下发过的正式规则由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。PTC 下建议把结果存到 globalThis.__dvData（按业务名存 q.results.find(x => x.name === '...')?.rows），跨步复用不串变量。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
     parameters: {
       type: "object",
       properties: {
@@ -380,34 +380,40 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
       const safeArgs = (args || {}) as Record<string, unknown>;
       const r = await querySourceData({ store: deps.store, tenant: deps.tenant }, safeArgs);
       try {
-        const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
-        const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
-        if (rc.text) {
-          r.rulesContext = rc.text;
-          r.rulesTableIds = rc.tableIds;
-        }
-        // PTC 修复：PTC 沙箱内模型只看到 inspect(...) 的内容，拿不到返回对象里的 rulesContext。
-        // 用宿主官方 ToolRunContext.deferContext 把「本次查询新增、当前会话尚未下发过」的规则挂载到外层 run_code 工具结果上，
-        // 随本轮工具结果一起到达模型（不额外多跑一轮 LLM，也不注册后台 hooks）。同表规则全会话只下发一次。
-        const isPtcNested = Boolean(execCtx && execCtx.parent && typeof execCtx.deferContext === "function");
-        const agentObj = execCtx && execCtx.agent;
-        const sessObj = agentObj && agentObj.session;
-        const sessionId = String((sessObj && sessObj.id) || (agentObj && agentObj.sessionId) || "");
-        if (isPtcNested && sessionId) {
-          await runWithSessionRuleLock(sessionId, async () => {
-            const ledger = getSessionRuleLedger(sessionId);
+        const hasParent = Boolean(execCtx && execCtx.parent);
+        const canDefer = hasParent && typeof execCtx.deferContext === "function";
+        const sessionId = sessionIdOfAgent(execCtx && execCtx.agent);
+        if (canDefer) {
+          // PTC 嵌套调用：模型只看 inspect 输出，看不到工具 render 文本。
+          // ① 只走本地离线增量规则构建（零 adapter.listTables 远端网络开销、毫秒级完成）；
+          // ② 用官方 exec.deferContext 把本次新增、尚未下发过的规则随外层 run_code 结果一起送达模型（不多跑一轮 LLM）；
+          // ③ 不再往返回对象塞全量 r.rulesContext，避免模型 inspect(r) 时把已下发过的全量规则二次倒回上下文。
+          const runRuleInject = async () => {
+            const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+            const ledger = sessionId ? getSessionRuleLedger(sessionId) : new Set<string>();
             const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
             if (missing.text) {
-              // 先 deferContext 成功再记账：若 deferContext 抛错则不记账，下次查询自动重试补发，绝不永久丢规则
-              execCtx.deferContext(buildRuleDeferMessage(missing.text));
-              for (const k of missing.addedKeys) ledger.add(k);
+              await execCtx.deferContext(buildRuleDeferMessage(missing.text));
+              for (const k of (missing.addedKeys || [])) ledger.add(k);
+              r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
             }
-          });
-        } else if (sessionId && !isPtcNested) {
-          // 非 PTC 直接工具调用：render() 已把 r.rulesContext 放进工具结果文本给模型看到；仅对【实际写进文本】的规则键记账
-          const ledger = getSessionRuleLedger(sessionId);
-          if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
-          for (const tid of (rc.tableIds || [])) ledger.add(ruleKeyTable(cfg.id, tid));
+          };
+          if (sessionId) await runWithSessionRuleLock(sessionId, runRuleInject);
+          else await runRuleInject();
+        } else if (!hasParent) {
+          const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+          const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
+          if (rc.text) {
+            r.rulesContext = rc.text;
+            r.rulesTableIds = rc.tableIds;
+            if (sessionId) {
+              await runWithSessionRuleLock(sessionId, async () => {
+                const ledger = getSessionRuleLedger(sessionId);
+                if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
+                for (const tid of (rc.tableIds || [])) ledger.add(ruleKeyTable(cfg.id, tid));
+              });
+            }
+          }
         }
       } catch { /* 规则附带失败绝不阻断已查到的数据结果 */ }
       return toLossless(r) as UnifiedQueryResult;
