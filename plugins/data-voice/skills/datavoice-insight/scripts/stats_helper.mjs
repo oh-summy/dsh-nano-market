@@ -23,11 +23,12 @@ function parseCsv(text) {
   return nonEmpty.slice(1).map(r => { const o = {}; headers.forEach((h, idx) => { o[h] = r[idx] !== undefined ? r[idx] : ""; }); return o; });
 }
 function readRows(filePath) {
-  if (!filePath) throw new Error("缺少文件路径参数");
-  const text = fs.readFileSync(filePath, "utf8");
+  const useStdin = !filePath || filePath === "-";
+  const label = useStdin ? "stdin" : String(filePath);
+  const text = useStdin ? fs.readFileSync(0, "utf8") : fs.readFileSync(filePath, "utf8");
   const t = text.trim();
-  if (t.startsWith("[")) { const j = JSON.parse(t); if (!Array.isArray(j)) throw new Error(filePath + " JSON 必须是数组"); return j; }
-  if (filePath.endsWith(".jsonl") || (t.startsWith("{") && !t.startsWith("{\n"))) {
+  if (t.startsWith("[")) { const j = JSON.parse(t); if (!Array.isArray(j)) throw new Error(label + " JSON 必须是数组"); return j; }
+  if ((!useStdin && label.endsWith(".jsonl")) || (t.startsWith("{") && !t.startsWith("{\n"))) {
     try { return t.split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l)); } catch { return parseCsv(text); }
   }
   return parseCsv(text);
@@ -43,7 +44,7 @@ function num(v) { if (v === null || v === undefined || v === "") return null; co
 function r4(x) { return x === null || x === undefined || !Number.isFinite(x) ? null : Number(x.toFixed(4)); }
 function med(arr) { if (!arr.length) return null; const s = [...arr].sort((a,b)=>a-b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m-1]+s[m])/2; }
 
-const HELP = `用法: node stats_helper.mjs --mode <corr|regress|group> --input <file.csv|json> [参数]
+const HELP = `用法: node stats_helper.mjs --mode <corr|regress|group> --input <file.csv|json|-> [参数]（--input - 或省略时直接从 stdin 读 JSON 数组/CSV）
   corr    --cols a,b,c     计算数值列两两 Pearson 与 Spearman 秩相关矩阵（仅使用全部指定列都非空的行）
   regress --y <因变量> --x x1,x2   多元线性回归 OLS（自动剔除空值行；样本不足或自变量完全共线时明确报错，绝不硬编系数）
   group   --group <分组列> --value <数值列>   按组计算样本数/均值/中位数/标准差/P10/P90/极值与总体对比`; 

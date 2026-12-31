@@ -23,11 +23,12 @@ function parseCsv(text) {
   return nonEmpty.slice(1).map(r => { const o = {}; headers.forEach((h, idx) => { o[h] = r[idx] !== undefined ? r[idx] : ""; }); return o; });
 }
 function readRows(filePath) {
-  if (!filePath) throw new Error("缺少文件路径参数");
-  const text = fs.readFileSync(filePath, "utf8");
+  const useStdin = !filePath || filePath === "-";
+  const label = useStdin ? "stdin" : String(filePath);
+  const text = useStdin ? fs.readFileSync(0, "utf8") : fs.readFileSync(filePath, "utf8");
   const t = text.trim();
-  if (t.startsWith("[")) { const j = JSON.parse(t); if (!Array.isArray(j)) throw new Error(filePath + " JSON 必须是数组"); return j; }
-  if (filePath.endsWith(".jsonl") || (t.startsWith("{") && !t.startsWith("{\n"))) {
+  if (t.startsWith("[")) { const j = JSON.parse(t); if (!Array.isArray(j)) throw new Error(label + " JSON 必须是数组"); return j; }
+  if ((!useStdin && label.endsWith(".jsonl")) || (t.startsWith("{") && !t.startsWith("{\n"))) {
     try { return t.split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l)); } catch { return parseCsv(text); }
   }
   return parseCsv(text);

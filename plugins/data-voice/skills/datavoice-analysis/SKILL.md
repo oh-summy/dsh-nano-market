@@ -21,7 +21,7 @@ metadata:
 3. **比率必须分子分母分别汇总后再相除**：`SUM(分子) / SUM(分母)`，严禁 `AVG(比率)`（小样本组会把比率平均拉歪）。分母为 0 时结果为「无意义/不适用（分母为 0）」，**绝不写 0%**。
 4. **百分点与百分比严格区分**：转化率从 2.0% 变为 3.0%，必须写成「**上升 1 个百分点（相对提升 50%）**」，绝不能写成「上升了 1%」。
 5. **全量精确优先，样本结果标明身份**：能用 SQL 在源库全量算（如数说的 `scope="full"`）就不拿抽样数据算总数；拿到抽样结果时只用于看分布与比例趋势，并在数字旁明确标注「样本估计」。
-6. **档案口径高于默认口径**：有效订单状态、退款口径、客单价分子是否含运费、新客定义——全部优先查数据档案正式规则；档案没写且口径影响结论方向时，先向用户确认再算。
+6. **档案口径高于默认口径**：有效订单状态、退款口径、客单价分子是否含运费等优先查数据档案正式规则；档案没写时默认采用最常用业务口径直接计算，并在报告口径行注明假设（仅当缺失口径会导致无法确定统计对象时才先问）。
 
 ## 标准分析工作流
 - [ ] **1. 对齐口径与基期**：明确时间窗口是否完整（本月没过完不要直接跟整月比）、统计字段与过滤条件（见 [references/definitions-and-periods.md](references/definitions-and-periods.md)）。
@@ -61,5 +61,15 @@ node scripts/metric_calc.mjs --mode cohort --input cohorts.csv --cohort first_mo
 - **错：分母为 0 时报 0% 转化率** → 正：没有访客却算下单转化率是分母为 0（无意义），写「样本期无流量」而不是「0%」。
 - **错：拿当天 10 点的实时成交额对比昨天全天** → 正：同时刻对比（昨天 0~10 点 vs 今天 0~10 点）或完整日对比，并在开头说明截断口径。
 
-## 环境增强：与数说数据档案联动（仅当存在 `datavoice_*` 工具时）
-如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具，**请直接用本 Skill `resourceBase` 目录拼接路径一次读取 [references/data-profile-integration.md](references/data-profile-integration.md)（切勿重复调用 `skill` 工具重读正文）**，优先执行数据档案中的指标公式、有效订单枚举与反问规则。若无这些工具，忽略本段即可独立使用。
+## 环境增强：与数说数据档案联动（仅当工具列表存在 `datavoice_query` 时）
+数说核心联动规则已直接内联在下面，**无需预先去 `read` 任何联动文件**即可开算（`references/data-profile-integration.md`，即 [references/data-profile-integration.md](references/data-profile-integration.md)，仅供复杂多表口径排障时按需选读，切勿为此多花一轮工具调用，也切勿重复调 `skill` 重读本正文）：
+- **一次查齐，禁止翻原始文件**：优先一次 `datavoice_query` 传 `queries: [{name, sql}, ...]` 批量 5~15 条聚合 SQL 拿齐口径；严禁用 `bash`/`read` 去翻底层 CSV/Excel 原始文件数行数。`results[]` 每项字段是 **`r.name`（等同 `r.label`）**、`r.columns`、`r.rows`、`r.scope`、`r.error`，直接 `for (const r of q.results) inspect(r.name, r.scope, r.error, r.rows)`。
+- **正式规则自动到位（含 PTC）**：已 `@` 的规则已在预读里，无需 `read_profile` 重读；未预读表的规则由插件在你调用 `datavoice_query` 后自动补注入到后续上下文（PTC 下走官方 `deferContext`），同表规则全会话只发一次——看到补充规则块直接遵守暗号/话术、公式与枚举口径即可，无需自己 inspect `rulesContext`。
+- **反问与输出纪律**：反问规则仅当问题本身缺少关键统计对象（如完全没说时间的「生意好不好」）才先确认；用户已给出明确指标/时间窗/维度时**直接按默认口径算完出结论**，末尾一行注明口径假设即可，严禁抛口径问卷。报告用业务语言（结论先行、紧凑表格，**不写 `scope`/`rulesContext`/工具函数名等内部黑话**，也不主动向用户推销「是否沉淀规则提案」，用户明确要求除外）。
+- **脚本代替心算（PTC 用绝对路径 + stdin 直喂 JSON）**：`skill` 返回对象的路径字段是 **`s.resourceBase.path`**（不在 `s.content` 里，首次调用 `skill` 时就顺手存下，无需为找路径再调一次 `skill`）。把 `datavoice_query` 返回的 JSON 行数组直接通过 `--input -` 管道喂给脚本（无需写临时 CSV）：
+  ```js
+  const { execFileSync } = await import('node:child_process');
+  const dir = s.resourceBase.path; // s 为第一次 skill() 的返回值
+  const out = execFileSync('node', [dir + '/scripts/metric_calc.mjs', '--mode', 'compare', '--period', 'ym', '--value', 'gmv', '--input', '-'], { input: JSON.stringify(rows), encoding: 'utf8' });
+  inspect(JSON.parse(out));
+  ```

@@ -37,6 +37,8 @@ export { buildCandidatePreview, buildCandidateTableSample, candidatePreviewKey, 
 export { assertReadOnlySql, querySourceData, toLossless } from "./query-tool.js";
 export { extractSqlTableCandidates, resolveInvolvedTableIds, buildQueryRulesContext, MAX_RULE_TABLES, MAX_RULES_TOTAL_CHARS } from "./rule-context.js";
 export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
+export { buildOfflineMissingRules } from "./rule-context.js";
+export { getSessionRuleLedger, ruleKeySource, ruleKeyTable, sessionIdOfAgent, runWithSessionRuleLock } from "./session-rule-ledger.js";
 export { TraceTracker, evaluateBacktrackAtTurnEnd } from "./trace-backtrack.js";
 export { ensureBuiltinSamplesSeeded } from "./builtin-samples.js";
 export { sanitizeParamsForSnapshot, buildIndexSnapshot, writeIndexSnapshots } from "./snapshot.js";

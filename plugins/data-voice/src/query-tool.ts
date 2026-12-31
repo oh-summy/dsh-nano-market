@@ -17,6 +17,8 @@ import { runBqReadOnlyQuery } from "./adapters/bq.js";
 import { runClickhouseReadOnlyQuery } from "./adapters/clickhouse.js";
 import { assertReadOnlySql, toLossless, quoteIdent, renderMarkdownTable, clampLimit, maskLiteralsKeepLen, wrapSqlWithLimit } from "./sql-util.js";
 import { buildQueryRulesContext } from "./rule-context.js";
+import { buildOfflineMissingRules } from "./rule-context.js";
+import { getSessionRuleLedger, ruleKeySource, ruleKeyTable, runWithSessionRuleLock, buildRuleDeferMessage } from "./session-rule-ledger.js";
 
 export { assertReadOnlySql, toLossless };
 
@@ -40,6 +42,8 @@ async function resolveSource(store: DataVoiceStore, sourceId: string): Promise<S
 }
 export interface ResultSetItem {
   label: string;
+  /** 与 label 相同的别名：对齐入参 queries[].name，避免 PTC 下模型写 r.name 打出 undefined */
+  name?: string;
   table?: string;
   columns: string[];
   rows: Array<Record<string, unknown>>;
@@ -217,7 +221,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
     const results: ResultSetItem[] = [];
     for (const rawTid of targetIds.slice(0, 10)) {
       if (resolvedIds.errors.has(rawTid)) {
-        results.push({ label: rawTid, table: rawTid, columns: [], rows: [], rowCount: 0, scope: "sample", error: resolvedIds.errors.get(rawTid)! });
+        results.push({ label: rawTid, name: rawTid, table: rawTid, columns: [], rows: [], rowCount: 0, scope: "sample", error: resolvedIds.errors.get(rawTid)! });
         continue;
       }
       const cid = resolvedIds.canonical.find((c) => c === rawTid || c.endsWith("." + String(rawTid).replace(/[`"]/g, "").trim())) || rawTid;
@@ -225,9 +229,9 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const rs = await adapter.sampleRows(cfg, cid, limit);
         const cleanRows = rs.map((r) => toLossless(r)) as Array<Record<string, unknown>>;
         const cols = Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))).slice(0, 30);
-        results.push({ label: rawTid, table: cid, columns: cols, rows: cleanRows, rowCount: cleanRows.length, scope: cleanRows.length >= limit ? "sample" : "full", ...(cleanRows.length >= limit ? { scopeNote: "仅展示前 " + cleanRows.length + " 行（已达返回上限），如需统计全量请用只读 SQL 走原生下推或指定 maxRows" } : {}) });
+        results.push({ label: rawTid, name: rawTid, table: cid, columns: cols, rows: cleanRows, rowCount: cleanRows.length, scope: cleanRows.length >= limit ? "sample" : "full", ...(cleanRows.length >= limit ? { scopeNote: "仅展示前 " + cleanRows.length + " 行（已达返回上限），如需统计全量请用只读 SQL 走原生下推或指定 maxRows" } : {}) });
       } catch (e) {
-        results.push({ label: rawTid, table: cid, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 200) });
+        results.push({ label: rawTid, name: rawTid, table: cid, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 200) });
       }
     }
     return toLossless({ sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind, results }) as UnifiedQueryResult;
@@ -242,11 +246,11 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const { rows } = await execNativeReadOnlySql(cfg, sqlToRun, limit);
         const cleanRows = rows.map((r) => toLossless(r)) as Array<Record<string, unknown>>;
         results.push({
-          label: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length, scope: "full",
+          label: t.label, name: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length, scope: "full",
           ...(cleanRows.length >= limit ? { scopeNote: "SQL 已在源库全量执行（scope=full，聚合结果为全表精确值）；明细行仅返回前 " + limit + " 行展示（如需更多明细可增大 limit）。" } : {}),
         });
       } catch (e) {
-        results.push({ label: t.label, columns: [], rows: [], rowCount: 0, scope: "full", error: String((e as Error)?.message || e).slice(0, 240) });
+        results.push({ label: t.label, name: t.label, columns: [], rows: [], rowCount: 0, scope: "full", error: String((e as Error)?.message || e).slice(0, 240) });
       }
     }
     return toLossless({ sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind, results }) as UnifiedQueryResult;
@@ -304,13 +308,13 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const hitTrunc = Array.from(truncatedTableNames).find((tn) => sqlReferencesTable(clean, tn));
         const isSample = Boolean(hitTrunc) || truncatedTables;
         results.push({
-          label: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length,
+          label: t.label, name: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length,
           scope: isSample ? "sample" : "full",
           ...(isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}),
         });
       } catch (e) {
         const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
-        results.push({ label: t.label, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 180) + extraHint });
+        results.push({ label: t.label, name: t.label, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 180) + extraHint });
       }
     }
     return toLossless({ sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind, results }) as UnifiedQueryResult;
@@ -322,7 +326,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
 export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
   return {
     name: "datavoice_query",
-    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算：若涉及的表全量载入未触发 maxRows 截断（行数 < maxRows）同样返回 scope=full（全表精确统计结果，可直接汇报精确值）；仅当涉及表行数达到 maxRows 被截断时才返回 scope=sample 并附 scopeNote 样本警告（此时聚合数字仅为样本统计，不可当全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只需 inspect 你要看的数据项（推荐 for (const r of q.results) inspect(r.name, r.scope, r.error, r.rows)），无需手动 inspect rulesContext：本次涉及且当前会话尚未下发过的正式规则会由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
     parameters: {
       type: "object",
       properties: {
@@ -346,7 +350,7 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         type: "object",
         properties: {
           sourceId: { type: "string" }, sourceName: { type: "string" }, kind: { type: "string" },
-          results: { type: "array" },
+          results: { type: "array", description: "结果数组，每项含 name / label（同值）、columns、rows、rowCount、scope、error" },
           rulesContext: { type: "string" },
           rulesTableIds: { type: "array", items: { type: "string" } },
         },
@@ -356,7 +360,7 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         const v = value as UnifiedQueryResult;
         const lines: string[] = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
         const list = Array.isArray(v.results) ? v.results : [];
-        lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+        lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 name / label / columns / rows / rowCount / error）：");
         if (v.rulesContext) {
           lines.push("", v.rulesContext);
         }
@@ -367,12 +371,12 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
           if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
         }
         if (v.rulesContext) {
-          lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 命中反问规则且用户尚未确认时，先简要提问确认再下最终结论。");
+          lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 反问规则仅在其触发条件被严格满足（用户问题缺少关键统计口径导致无法唯一确定计算对象）时才先确认；若用户问题已明确给出指标、时间范围或分析维度，直接按默认口径给出结论并在末尾一行注明口径假设即可，不要抛问卷打断输出。");
         }
         return [{ type: "text" as const, text: lines.join("\n") }];
       },
     },
-    async execute(args: any) {
+    async execute(args: any, execCtx?: any) {
       const safeArgs = (args || {}) as Record<string, unknown>;
       const r = await querySourceData({ store: deps.store, tenant: deps.tenant }, safeArgs);
       try {
@@ -381,6 +385,26 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         if (rc.text) {
           r.rulesContext = rc.text;
           r.rulesTableIds = rc.tableIds;
+        }
+        // PTC 修复：PTC 沙箱内模型只看到 inspect(...) 的内容，拿不到返回对象里的 rulesContext。
+        // 用宿主官方 ToolRunContext.deferContext 把「本次查询新增、当前会话尚未下发过」的规则挂载到外层 run_code 工具结果上，
+        // 随本轮工具结果一起到达模型（不额外多跑一轮 LLM，也不注册后台 hooks）。同表规则全会话只下发一次。
+        const isPtcNested = Boolean(execCtx && execCtx.parent && typeof execCtx.deferContext === "function");
+        const agentObj = execCtx && execCtx.agent;
+        const sessObj = agentObj && agentObj.session;
+        const sessionId = String((sessObj && sessObj.id) || (agentObj && agentObj.sessionId) || "");
+        if (isPtcNested && sessionId) {
+          await runWithSessionRuleLock(sessionId, async () => {
+            const ledger = getSessionRuleLedger(sessionId);
+            const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
+            for (const k of missing.addedKeys) ledger.add(k);
+            if (missing.text) execCtx.deferContext(buildRuleDeferMessage(missing.text));
+          });
+        } else if (sessionId && !isPtcNested) {
+          // 非 PTC 直接工具调用：render() 已把 r.rulesContext 放进工具结果文本给模型看到，仅记账防后续 PTC 重复下发
+          const ledger = getSessionRuleLedger(sessionId);
+          if (r.rulesContext) ledger.add(ruleKeySource(cfg.id));
+          for (const tid of (r.rulesTableIds || [])) ledger.add(ruleKeyTable(cfg.id, tid));
         }
       } catch { /* 规则附带失败绝不阻断已查到的数据结果 */ }
       return toLossless(r) as UnifiedQueryResult;

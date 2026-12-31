@@ -24,7 +24,7 @@ export const TABLE_MATCHING_SKILL: DataVoiceSkillSpec = {
     "  工具会在所有档案头部元数据（概述 summary / 适用 when_to_use / 不适用 when_not_to_use / 关键词 keywords）中打分排序，只返回 Top 候选（带 totalMatchingTables / returnedTables）。若返回 zeroKeywordHit: true，换一组更贴近业务的上位词再试**最多 1 次**；仍 0 命中就停止穷举，直接问用户确认数据方向。",
     "- **第 2 步 · 批量读取 2~3 张候选表完整档案对比（1~2 次工具）**：从上一步结果里挑最像的 **2~3 张候选表**（结合 overview_status、summary、when_to_use、when_not_to_use），调 datavoice_read_profile({ sourceId, tableIds: [\"表A\", \"表B\"] }) **一次批量读取它们的正式规则与源级规则进行对比**（若候选在不同数据源，可同时发多个 datavoice_read_profile 调用）。",
     "- **第 3 步 · 一次批量样本反查验证（0~1 次工具）**：如果对比规则后仍分不清哪张表最合适（或字段枚举值不确定），用**一次** datavoice_query({ sourceId, queries: [{ name: \"t1\", sql: \"...\" }, { name: \"t2\", sql: \"...\" }] }) 批量拉少量样本/枚举分布同时验证多张表，选定最契合用户需求的表。",
-    "- **第 4 步 · 规则遵守与先问再算**：候选表选定后，datavoice_query 会在查询结果上方自动附带这些表的正式规则（含暗号/话术、计算公式、枚举口径、连表规则、反问规则）——收到结果后必须读完再作答，命中「反问规则」先用 ask_user_question 向用户确认；涉及表的暗号与源级暗号一并告知。确认表后若需做深度指标拆解或归因，再按需加载「datavoice-analysis」或「datavoice-insight」方法论 Skill。",
+    "- **第 4 步 · 规则遵守与先问再算**：候选表选定后，datavoice_query 会在查询结果上方自动附带这些表的正式规则（含暗号/话术、计算公式、枚举口径、连表规则、反问规则）——收到结果后必须读完再作答，反问规则仅在其场景被严格满足（问题缺少关键口径导致无法唯一计算）时才先问；问题已明确给出指标/时间窗/维度时直接按默认口径算完给结论（末尾一行注明口径假设），不要问卷式追问；涉及表的暗号与源级暗号一并告知。确认表后若需做深度指标拆解或归因，再按需加载「datavoice-analysis」或「datavoice-insight」方法论 Skill。",
     "- **取数范围口径**：sqlite / pg / mysql / bq(BigQuery) / clickhouse 走原生 SQL 下推返回 scope=full；非 SQL 源（CSV/Excel/在线表格）若载入行数未达 maxRows 上限（即全量载入未截断）同样返回 scope=full，只有被截断的表才返回 scope=sample 并附样本警告——**仅当返回 scope=sample 时才不可当作全表精确数字汇报，也禁止绕过工具去 bash 翻底层文件**。",
     "",
     "## 二、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
