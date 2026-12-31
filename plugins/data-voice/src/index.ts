@@ -47,7 +47,7 @@ import { TraceTracker, evaluateBacktrackAtTurnEnd } from "./trace-backtrack.js";
 import { ensureBuiltinSamplesSeeded } from "./builtin-samples.js";
 import { configureOptionalDeps, installOptionalDep } from "./optional-deps.js";
 import { expandDataSourceInMessages } from "./ref-context.js";
-import { getSessionRuleLedger, ruleKeySource, ruleKeyTable, sessionIdOfAgent } from "./session-rule-ledger.js";
+import { getSessionRuleLedger, sessionIdOfAgent } from "./session-rule-ledger.js";
 import { DATA_PROFILE_SKILLS } from "./profile-skills.js";
 import { parseTextIntoProfileProposals } from "./profile-parse.js";
 
@@ -916,13 +916,10 @@ const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTe
           });
           if (!hasCandidate) return decision;
           const sid = sessionIdOfAgent(_payload && _payload.agent);
-          const expanded = await expandDataSourceInMessages(decision.messages, store, plain.activeTenant, (refs) => {
+          const expanded = await expandDataSourceInMessages(decision.messages, store, plain.activeTenant, (deliveredRuleKeys) => {
             if (!sid) return;
             const ledger = getSessionRuleLedger(sid);
-            for (const rf of refs) {
-              ledger.add(ruleKeySource(rf.sourceId));
-              if (rf.tableId) ledger.add(ruleKeyTable(rf.sourceId, rf.tableId));
-            }
+            for (const k of deliveredRuleKeys) ledger.add(k);
           });
           if (expanded === decision.messages) return decision;
           return { ...decision, messages: expanded };

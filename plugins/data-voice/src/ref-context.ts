@@ -77,7 +77,7 @@ function renderProfileRulesText(p: import('./profile.js').DataProfile | null, la
 }
 
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
-export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[], tenant: string = "default"): Promise<string> {
+export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[], tenant: string = "default", onDeliveredKeys?: (keys: Set<string>) => void): Promise<string> {
   const all = await store.listSources();
   const uniq: ParsedRef[] = [];
   const seen = new Set<string>();
@@ -87,6 +87,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     seen.add(k); uniq.push(r);
   }
   const blocks: string[] = [];
+  const deliveredKeys = new Set<string>();
   for (const r of uniq) {
     const cfg = all.find((s) => s.id === r.sourceId) || all.find((s) => s.name === r.sourceId);
     if (!cfg) { blocks.push("## 数据源 " + r.sourceId + "：未在注册表中找到"); continue; }
@@ -98,7 +99,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
       // 1) 优先注入「数据源档案」源级正式规则（对该源下所有表生效）
       const srcProf = await store.readProfile(tenant, cfg.id, undefined, cfg.kind).catch(() => null);
       const srcRuleText = renderProfileRulesText(srcProf, '所属数据源档案（源级通用规则，查该源任何表都必须遵守）');
-      if (srcProf && srcProf.rules.length) { lines.push(srcRuleText); lines.push(''); }
+      if (srcProf && srcProf.rules.length) { lines.push(srcRuleText); lines.push(''); deliveredKeys.add('src:' + cfg.id); }
 
       if (r.tableId) {
         // 2) 优先注入「表级数据档案」正式规则（暗号/话术/口径/公式/连表/反问规则等）
@@ -107,6 +108,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
         if (tProf && (tProf.rules.length || tProf.overview_status === 'ready')) {
           lines.push(tRuleText);
           lines.push('');
+          deliveredKeys.add('tbl:' + cfg.id + ':' + r.tableId);
         }
         // 3) 附少量样本供格式参考（控制行数避免诱导 AI 跳规则直接心算）
         const rows = await adapter.sampleRows(cfg, r.tableId, 10);
@@ -142,6 +144,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     }
     blocks.push(lines.join("\n"));
   }
+  if (onDeliveredKeys) { try { onDeliveredKeys(deliveredKeys); } catch { } }
   if (!blocks.length) return "";
   return [
     "## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
@@ -157,7 +160,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
 }
 
 /** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
-export async function expandDataSourceInMessages(messages: any[], store: DataVoiceStore, tenant = "default", onExpanded?: (refs: ParsedRef[]) => void): Promise<any[]> {
+export async function expandDataSourceInMessages(messages: any[], store: DataVoiceStore, tenant = "default", onExpanded?: (deliveredRuleKeys: Set<string>) => void): Promise<any[]> {
   if (!Array.isArray(messages) || !messages.length) return messages;
   const out: any[] = [];
   let changed = false;
@@ -234,8 +237,9 @@ export async function expandDataSourceInMessages(messages: any[], store: DataVoi
       const timeoutP = new Promise<string>((resolve) => {
         preTimer = setTimeout(() => resolve('（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）'), 8000);
       });
+      let deliveredRuleKeys = new Set<string>();
       const ctxText = await Promise.race([
-        buildDataSourceContextText(store, pendingRefs, tenant),
+        buildDataSourceContextText(store, pendingRefs, tenant, (keys) => { deliveredRuleKeys = new Set(keys); }),
         timeoutP,
       ]).finally(() => { if (preTimer) clearTimeout(preTimer); });
       if (ctxText) {
@@ -245,7 +249,7 @@ export async function expandDataSourceInMessages(messages: any[], store: DataVoi
           source: { kind: "plugin:data-voice", form: "recall" },
           content: [{ type: "text", text: ctxText }],
         });
-        if (typeof onExpanded === "function") { try { onExpanded(pendingRefs); } catch { } }
+        if (typeof onExpanded === "function") { try { onExpanded(deliveredRuleKeys); } catch { } }
       }
     } catch { }
   }

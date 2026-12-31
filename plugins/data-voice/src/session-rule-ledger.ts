@@ -42,8 +42,16 @@ export function runWithSessionRuleLock<T>(sessionId: string, fn: () => Promise<T
   const key = String(sessionId || "__anon__");
   const prev = locks.get(key) || Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
-  locks.set(key, next.then(() => undefined, () => undefined));
+  const tail = next.then(() => undefined, () => undefined);
+  locks.set(key, tail);
+  // 锁链尾部完成后自动清理 Map 键，避免长时间运行实例按会话数无限积累 Promise（仅当尾部仍是当前最新锁时删除）
+  tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
   return next;
+}
+
+/** 仅供单元测试观测内部 Map 规模（验证无泄漏），业务代码勿用 */
+export function __ruleLedgerInternalsForTest(): { ledgers: number; locks: number } {
+  return { ledgers: ledgers.size, locks: locks.size };
 }
 
 export function buildRuleDeferMessage(text: string): DeferUserMessage {

@@ -397,14 +397,17 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
           await runWithSessionRuleLock(sessionId, async () => {
             const ledger = getSessionRuleLedger(sessionId);
             const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
-            for (const k of missing.addedKeys) ledger.add(k);
-            if (missing.text) execCtx.deferContext(buildRuleDeferMessage(missing.text));
+            if (missing.text) {
+              // 先 deferContext 成功再记账：若 deferContext 抛错则不记账，下次查询自动重试补发，绝不永久丢规则
+              execCtx.deferContext(buildRuleDeferMessage(missing.text));
+              for (const k of missing.addedKeys) ledger.add(k);
+            }
           });
         } else if (sessionId && !isPtcNested) {
-          // 非 PTC 直接工具调用：render() 已把 r.rulesContext 放进工具结果文本给模型看到，仅记账防后续 PTC 重复下发
+          // 非 PTC 直接工具调用：render() 已把 r.rulesContext 放进工具结果文本给模型看到；仅对【实际写进文本】的规则键记账
           const ledger = getSessionRuleLedger(sessionId);
-          if (r.rulesContext) ledger.add(ruleKeySource(cfg.id));
-          for (const tid of (r.rulesTableIds || [])) ledger.add(ruleKeyTable(cfg.id, tid));
+          if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
+          for (const tid of (rc.tableIds || [])) ledger.add(ruleKeyTable(cfg.id, tid));
         }
       } catch { /* 规则附带失败绝不阻断已查到的数据结果 */ }
       return toLossless(r) as UnifiedQueryResult;

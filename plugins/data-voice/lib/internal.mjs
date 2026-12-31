@@ -5499,27 +5499,35 @@ async function buildQueryRulesContext(store, tenant, cfg, args) {
 	let involved = resolveInvolvedTableIds(refTableIds, candidates, 8);
 	if (!refTableIds.length) involved = resolveInvolvedTableIds((await store.listTableProfiles(tenant, cfg.id).catch(() => [])).map((x) => x.tableId), candidates, 8);
 	const sections = [];
+	const includedTableIds = [];
 	const overflowTables = [];
+	let sourceIncluded = false;
 	let usedChars = 0;
+	const budget = 8300;
 	const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
 	if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
-		const block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
-		if (usedChars + block.length <= 8300) {
+		let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+		if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length <= budget) {
 			sections.push(block);
 			usedChars += block.length;
+			sourceIncluded = true;
 		}
 	}
 	for (const tid of involved) {
 		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
 		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-		const block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
-		if (usedChars + block.length <= 8300) {
+		let block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
+		if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length <= budget) {
 			sections.push(block);
 			usedChars += block.length;
+			includedTableIds.push(tid);
 		} else overflowTables.push(tid);
 	}
 	if (!sections.length) return {
-		tableIds: involved,
+		tableIds: [],
+		sourceIncluded: false,
 		text: ""
 	};
 	if (overflowTables.length) sections.push("（其余涉及表 " + overflowTables.join("、") + " 的规则因单次篇幅上限未展开，需要时用 datavoice_read_profile({ sourceId: " + JSON.stringify(cfg.id) + ", tableIds: " + JSON.stringify(overflowTables) + " }) 读取。）");
@@ -5529,7 +5537,8 @@ async function buildQueryRulesContext(store, tenant, cfg, args) {
 		""
 	].join("\n");
 	return {
-		tableIds: involved,
+		tableIds: includedTableIds,
+		sourceIncluded,
 		text: head + sections.join("\n\n")
 	};
 }
@@ -5565,11 +5574,14 @@ async function buildOfflineMissingRules(store, tenant, cfg, args, alreadyKeys) {
 	const sections = [];
 	const addedKeys = [];
 	let usedChars = 0;
+	const blockCap = MAX_RULES_TOTAL_CHARS;
+	const totalCap = MAX_RULES_TOTAL_CHARS * 2;
 	const srcKey = "src:" + cfg.id;
 	if (!alreadyKeys.has(srcKey)) {
 		const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
 		if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
-			const block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+			let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+			if (block.length > blockCap) block = block.slice(0, 8940) + "\n…（单块超长已截断，完整规则见 read_profile）";
 			sections.push(block);
 			usedChars += block.length;
 			addedKeys.push(srcKey);
@@ -5580,8 +5592,9 @@ async function buildOfflineMissingRules(store, tenant, cfg, args, alreadyKeys) {
 		if (alreadyKeys.has(k)) continue;
 		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
 		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-		const block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
-		if (usedChars + block.length > 9e3) continue;
+		let block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
+		if (block.length > blockCap) block = block.slice(0, 8940) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length > totalCap) continue;
 		sections.push(block);
 		usedChars += block.length;
 		addedKeys.push(k);
@@ -5633,8 +5646,19 @@ function sessionIdOfAgent(agent) {
 function runWithSessionRuleLock(sessionId, fn) {
 	const key = String(sessionId || "__anon__");
 	const next = (locks.get(key) || Promise.resolve()).catch(() => void 0).then(fn);
-	locks.set(key, next.then(() => void 0, () => void 0));
+	const tail = next.then(() => void 0, () => void 0);
+	locks.set(key, tail);
+	tail.then(() => {
+		if (locks.get(key) === tail) locks.delete(key);
+	});
 	return next;
+}
+/** 仅供单元测试观测内部 Map 规模（验证无泄漏），业务代码勿用 */
+function __ruleLedgerInternalsForTest() {
+	return {
+		ledgers: ledgers.size,
+		locks: locks.size
+	};
 }
 function buildRuleDeferMessage(text) {
 	return {
@@ -6113,13 +6137,15 @@ function makeQueryTool(deps) {
 				if (isPtcNested && sessionId) await runWithSessionRuleLock(sessionId, async () => {
 					const ledger = getSessionRuleLedger(sessionId);
 					const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
-					for (const k of missing.addedKeys) ledger.add(k);
-					if (missing.text) execCtx.deferContext(buildRuleDeferMessage(missing.text));
+					if (missing.text) {
+						execCtx.deferContext(buildRuleDeferMessage(missing.text));
+						for (const k of missing.addedKeys) ledger.add(k);
+					}
 				});
 				else if (sessionId && !isPtcNested) {
 					const ledger = getSessionRuleLedger(sessionId);
-					if (r.rulesContext) ledger.add(ruleKeySource(cfg.id));
-					for (const tid of r.rulesTableIds || []) ledger.add(ruleKeyTable(cfg.id, tid));
+					if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
+					for (const tid of rc.tableIds || []) ledger.add(ruleKeyTable(cfg.id, tid));
 				}
 			} catch {}
 			return toLossless(r);
@@ -8671,7 +8697,7 @@ function renderProfileRulesText(p, label) {
 	return out.join("\n");
 }
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
-async function buildDataSourceContextText(store, refs, tenant = "default") {
+async function buildDataSourceContextText(store, refs, tenant = "default", onDeliveredKeys) {
 	const all = await store.listSources();
 	const uniq = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -8682,6 +8708,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 		uniq.push(r);
 	}
 	const blocks = [];
+	const deliveredKeys = /* @__PURE__ */ new Set();
 	for (const r of uniq) {
 		const cfg = all.find((s) => s.id === r.sourceId) || all.find((s) => s.name === r.sourceId);
 		if (!cfg) {
@@ -8698,6 +8725,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 			if (srcProf && srcProf.rules.length) {
 				lines.push(srcRuleText);
 				lines.push("");
+				deliveredKeys.add("src:" + cfg.id);
 			}
 			if (r.tableId) {
 				const tProf = await store.readProfile(tenant, cfg.id, r.tableId, cfg.kind).catch(() => null);
@@ -8705,6 +8733,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 				if (tProf && (tProf.rules.length || tProf.overview_status === "ready")) {
 					lines.push(tRuleText);
 					lines.push("");
+					deliveredKeys.add("tbl:" + cfg.id + ":" + r.tableId);
 				}
 				const rows = await adapter.sampleRows(cfg, r.tableId, 10);
 				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
@@ -8732,6 +8761,9 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。");
 		blocks.push(lines.join("\n"));
 	}
+	if (onDeliveredKeys) try {
+		onDeliveredKeys(deliveredKeys);
+	} catch {}
 	if (!blocks.length) return "";
 	return [
 		"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
@@ -8841,7 +8873,10 @@ async function expandDataSourceInMessages(messages, store, tenant = "default", o
 			const timeoutP = new Promise((resolve) => {
 				preTimer = setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3);
 			});
-			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs, tenant), timeoutP]).finally(() => {
+			let deliveredRuleKeys = /* @__PURE__ */ new Set();
+			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs, tenant, (keys) => {
+				deliveredRuleKeys = new Set(keys);
+			}), timeoutP]).finally(() => {
 				if (preTimer) clearTimeout(preTimer);
 			});
 			if (ctxText) {
@@ -8858,7 +8893,7 @@ async function expandDataSourceInMessages(messages, store, tenant = "default", o
 					}]
 				});
 				if (typeof onExpanded === "function") try {
-					onExpanded(pendingRefs);
+					onExpanded(deliveredRuleKeys);
 				} catch {}
 			}
 		} catch {}
@@ -11759,4 +11794,4 @@ function applyAiSkillMerge(opts) {
 		skillName: rec.skillName
 	};
 }
-export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, PLUGIN_SKILL_VERSION, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, applyAiSkillMerge, applySkillPolicy, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOfflineMissingRules, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, getSessionRuleLedger, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, previewAiSkillMerge, probeSource, probeSourceTables, qualifyBareTablesInSql, querySkillStatus, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveBundledSkillsDir, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, resolveTargetSkillsDir, ruleKeySource, ruleKeyTable, ruleTargetDescription, runAutoSkillSync, runSourceProbeCheck, runUninstallSkills, runWithSessionRuleLock, sanitizeParamsForSnapshot, sanitizePreviewRows, sessionIdOfAgent, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };
+export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, PLUGIN_SKILL_VERSION, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, __ruleLedgerInternalsForTest, applyAiSkillMerge, applySkillPolicy, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOfflineMissingRules, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, getSessionRuleLedger, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, previewAiSkillMerge, probeSource, probeSourceTables, qualifyBareTablesInSql, querySkillStatus, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveBundledSkillsDir, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, resolveTargetSkillsDir, ruleKeySource, ruleKeyTable, ruleTargetDescription, runAutoSkillSync, runSourceProbeCheck, runUninstallSkills, runWithSessionRuleLock, sanitizeParamsForSnapshot, sanitizePreviewRows, sessionIdOfAgent, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };
