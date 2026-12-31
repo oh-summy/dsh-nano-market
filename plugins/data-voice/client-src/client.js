@@ -3597,7 +3597,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     : settingsTab === "cards"
                       ? React.createElement(DataVoiceStarterSettings, { ctx, writer, index, initialCards: normalizeStarterCards(index && index.starterCards) || DEFAULT_STARTER_CARDS, initialEnabled: index ? index.starterCardsEnabled !== false : true, inline: true, onSaved: () => { scheduleIndexRefresh([600, 1600]); } })
                       : settingsTab === "skills"
-                        ? React.createElement(DataVoiceSkillSettings, { ctx, writer, index, inline: true })
+                        ? React.createElement(DataVoiceSkillSettings, { ctx, writer, index, inline: true, onRefresh: (delays) => scheduleIndexRefresh(delays) })
                         : tagSettingsView,
               ),
             ),

@@ -31,8 +31,15 @@ test('快捷卡片布局纯函数：0~12 张在宽屏按用户规则均衡分行
     }
   }
   assert.equal(layout.resolveMaxPerRow(1400), 4);
-  assert.equal(layout.resolveMaxPerRow(800), 3);
-  assert.equal(layout.resolveMaxPerRow(500), 2);
+  assert.equal(layout.resolveMaxPerRow(806), 4, 'DSH 会话列实际宽度约 806px 时必须支持每行 4 列');
+  assert.equal(layout.resolveMaxPerRow(580), 3);
+  assert.equal(layout.resolveMaxPerRow(420), 2);
+});
+
+test('持久化契约防回归：前端经 settings.update 修改的卡片开关与 Skill 自动同步开关必须声明 .volatile()', () => {
+  const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
+  assert.match(src, /starterCardsEnabled:\s*z\.boolean\(\)\.default\(true\)\.volatile\(\)/, 'starterCardsEnabled 必须为 .volatile() 才能通过 settings.update 持久化（真机实测教训）');
+  assert.match(src, /skillAutoSync:\s*z\.boolean\(\)\.default\(true\)\.volatile\(\)/, 'skillAutoSync 必须为 .volatile() 才能通过 settings.update 持久化');
 });
 
 test('快捷卡片数据规范化与引用标签拼装（转义、已删除源过滤、空串与空数组语义区分）', () => {

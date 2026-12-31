@@ -240,13 +240,26 @@ function DataVoiceSkillSettings(props) {
   const [previewMeta, setPreviewMeta] = React.useState(null);
   React.useEffect(() => { setAutoSync(index.skillAutoSync !== false); }, [index.skillAutoSync]);
   const metaProp = index.skillMergePreviewMeta;
+  const noticeProp = index.skillNotice;
   React.useEffect(() => {
     if (metaProp && metaProp.previewId) setPreviewMeta(metaProp);
   }, [metaProp && metaProp.previewId]);
+  // 在 Skill 设置页打开期间定时轻量刷新快照（ETag 304 缓存），确保异步 AI 合并完成后立即弹出预览框
+  const hasRefresh = typeof props.onRefresh === "function";
+  React.useEffect(() => {
+    if (!hasRefresh) return;
+    props.onRefresh([300]);
+    const t = setInterval(() => { try { props.onRefresh([0]); } catch {} }, 3000);
+    return () => clearInterval(t);
+  }, [hasRefresh]);
 
   const runAction = async (payload) => {
     setBusy(true);
-    try { const w = props.writer || createSourcesWriter(props.ctx); await w.skillAction(payload); }
+    try {
+      const w = props.writer || createSourcesWriter(props.ctx);
+      await w.skillAction(payload);
+      if (props.onRefresh) props.onRefresh([300, 900, 2000, 4000, 8000, 14000, 22000, 32000, 45000, 60000]);
+    }
     catch (e) { window.alert("操作发送失败：" + (e && e.message ? e.message : String(e))); }
     finally { setTimeout(() => setBusy(false), 1500); }
   };
@@ -369,8 +382,15 @@ function DataVoiceStarterPanel(props) {
   const getWriter = () => props.writer || createSourcesWriter(ctx);
 
   const hideAll = async () => {
-    setEnabledLocal(false);
-    try { const w = getWriter(); if (w && w.saveStarterCardsEnabled) await w.saveStarterCardsEnabled(false); } catch {}
+    try {
+      const w = getWriter();
+      if (!w || typeof w.saveStarterCardsEnabled !== "function") throw new Error("配置写入通道不可用");
+      await w.saveStarterCardsEnabled(false);
+      setEnabledLocal(false);
+    } catch (e) {
+      setToast("关闭保存失败：" + (e && e.message ? e.message : String(e)));
+      setTimeout(() => setToast(""), 4000);
+    }
   };
 
   const doEdit = (card) => {
@@ -402,7 +422,7 @@ function DataVoiceStarterPanel(props) {
 
   const maxPerRow = resolveMaxPerRow(width);
   const gap = 10;
-  const cardWidth = Math.max(180, Math.min(320, Math.floor((width - gap * (maxPerRow - 1)) / maxPerRow)));
+  const cardWidth = Math.max(150, Math.min(320, Math.floor((width - gap * (maxPerRow - 1)) / maxPerRow)));
   const rows = sliceCardsIntoRows(cards, maxPerRow);
 
   return h("div", { ref: boxRef, "data-dv-starter-cards": "1", style: { display: "flex", flexDirection: "column", gap: "8px", marginBottom: "8px", fontFamily: "inherit" } },
@@ -414,7 +434,7 @@ function DataVoiceStarterPanel(props) {
       h("div", { style: { display: "flex", alignItems: "center", gap: "6px" } },
         toast ? h("span", { style: { fontSize: "12px", color: "#2563eb" } }, toast) : null,
         h("button", { type: "button", onClick: () => setSettingsOpen(true), title: "配置快捷卡片与提示词", style: dvscBtnStyle("ghost", { height: "24px", fontSize: "12px" }) }, "⚙ 配置"),
-        h("button", { type: "button", onClick: () => void hideAll(), title: "关闭后新建会话不再显示任何卡片（可在侧边栏「数据源 → 设置 → 快捷卡片」重新开启）", style: dvscBtnStyle("ghost", { height: "24px", fontSize: "12px" }) }, "关闭卡片 ×"),
+        h("button", { type: "button", onClick: hideAll, title: "关闭后新建会话不再显示任何卡片（可在侧边栏「数据源 → 设置 → 快捷卡片」重新开启）", style: dvscBtnStyle("ghost", { height: "24px", fontSize: "12px" }) }, "关闭卡片 ×"),
       ),
     ),
     rows.map((row, rIdx) => h("div", { key: "row_" + rIdx, "data-dv-row-size": String(row.length), style: { display: "flex", justifyContent: "center", gap: gap + "px", alignItems: "stretch", width: "100%" } },

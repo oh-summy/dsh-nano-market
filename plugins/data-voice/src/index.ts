@@ -102,13 +102,13 @@ export const Config = z.object({
   profileNonce: z.number().default(0).volatile(),
   queryTemplate: z.string().default('').volatile(),
   // 分析 Skill 自动同步与冲突处理（默认开启自动同步到 ~/.agents/skills）
-  skillAutoSync: z.boolean().default(true),
+  skillAutoSync: z.boolean().default(true).volatile(),
   skillTargetDir: z.string().default('').volatile(),
   skillAction: z.string().default('').volatile(),
   skillNonce: z.number().default(0).volatile(),
   // 新建会话快捷数据卡片（JSON 数组字符串，持久化在宿主设置；关闭后起始页 0 渲染）
   starterCards: z.string().default('').volatile(),
-  starterCardsEnabled: z.boolean().default(true),
+  starterCardsEnabled: z.boolean().default(true).volatile(),
   // 业务标签预设（JSON 字符串数组：空串=未自定义用内置默认；'[]'=用户清空预设）与安全源配置指令通道（后端基于完整真实 params 执行，防密码被脱敏快照回写抹掉）
   tagPresets: z.string().default('').volatile(),
   sourceConfigAction: z.string().default('').volatile(),

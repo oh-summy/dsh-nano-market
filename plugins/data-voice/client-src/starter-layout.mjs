@@ -11,9 +11,12 @@ export const DEFAULT_STARTER_CARDS = [
 ];
 
 export function resolveMaxPerRow(containerWidth) {
+  // 注意：DSH 会话内容列本身居中限宽约 800px（1440 窗口下约 806px），因此以卡片可读最小宽度定断点而非窗口宽度：
+  // 容器 >=640px 时每行最多 4 张（每张约 150~195px，宽屏笔记本与显示器均可一行 4 个）；
+  // 480~639px（窄分屏）每行最多 3 张；<480px（超窄窗口/手机）每行最多 2 张。
   const w = Number(containerWidth) || 1200;
-  if (w < 600) return 2;
-  if (w < 920) return 3;
+  if (w < 480) return 2;
+  if (w < 640) return 3;
   return 4;
 }
 
