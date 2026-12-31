@@ -243,7 +243,7 @@ export function apply(ctx: any, config: any = {}) {
 const DATA_VOICE_PROMPT_GUIDE = [
   '<data_source> 或 @名称 的数据源引用（数说 Data Profile）：',
   '- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随 datavoice_query 自动附带：非 PTC 直接附在结果上方，PTC run_code 模式由插件自动补齐当前会话尚未下发过的规则并按表去重只发一次——只需 inspect 查询返回的 rows，无需自己 inspect rulesContext，也无需 read_profile 重读已下发规则）。取数优先用 datavoice_query 只读 SQL，鼓励一次传 queries: [{name, sql}] 批量合并多条统计减少轮次（scope="full" 为全量精确值，含非 SQL 源未触发 maxRows 截断的情形；只有 scope="sample" 才是截断样本）。必须执行暗号/话术、公式与枚举口径（用了哪张表的数据就告知哪张表暗号），禁止 bash/read 翻底层文件数行数。',
-  '- 反问规则从严触发：仅当问题完全缺少关键统计对象、严格命中规则场景时才先问；用户已给出明确指标/时间范围/维度时直接按默认口径算完出结论，末尾一行注明口径假设即可，严禁抛问卷打断输出。报告面向业务用户用业务语言（结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，不主动推销规则提案沉淀），差额/占比/环比优先用 Skill 脚本（--input - 读 JSON stdin）算准别手算。',
+  '- 反问规则从严触发：仅当问题完全缺少关键统计对象、严格命中规则场景时才先问；用户已给出明确指标/时间范围/维度时直接按默认口径算完出结论，末尾一行注明口径假设即可，严禁抛问卷打断输出。报告面向业务用户用业务语言（结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，不主动推销规则提案沉淀），差额/占比/环比优先用 Skill 脚本（--input - 读 JSON stdin，execFileSync 用 process.execPath 而非裸 node）算准别手算。',
   '- 已 @ 数据源/表时按任务性质直接加载方法论 Skill（正文已含数说联动说明，加载后直接用，无需再 read data-profile-integration.md）：体检/清洗用「datavoice-processing」，指标/趋势/对比/漏斗留存用「datavoice-analysis」，归因/因果/预测用「datavoice-insight」。仅当未指定数据源/表需要找表时才加载「datavoice-table-matching」。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户明确要求回填档案时，加载「datavoice-rules-archive」按三分类过滤处理（未获批准只提交提案待确认，具体数值与工具缺陷绝不写入）。',
 ].join("\n");
 

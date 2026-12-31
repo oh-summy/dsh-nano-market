@@ -114,6 +114,14 @@ test("Skill 脚本支持 --input - 直接读 stdin JSON 数组（与 --help 承�
   assert.equal(r1.status, 0, "metric_calc stdin 运行退出码 0: " + r1.stderr);
   const j1 = JSON.parse(r1.stdout);
   assert.ok(j1 && typeof j1 === "object", "stdin 输出合法 JSON");
+  // --cur 指定最近完整月（跳过未走完的 12 月）：应对比 10 月与 11 月，而非 11 与 12 月
+  const rows3 = [{ ym: "2026-10", gmv: 100 }, { ym: "2026-11", gmv: 120 }, { ym: "2026-12", gmv: 30 }];
+  const rCur = spawnSync(process.execPath, [metricScript, "--mode", "compare", "--input", "-", "--period", "ym", "--value", "gmv", "--cur", "2026-11"], { input: JSON.stringify(rows3), encoding: "utf8" });
+  assert.equal(rCur.status, 0, rCur.stderr);
+  const jCur = JSON.parse(rCur.stdout);
+  assert.equal(jCur.previousPeriod, "2026-10");
+  assert.equal(jCur.currentPeriod, "2026-11");
+  assert.equal(jCur.total.changePct, 0.2);
 
   const profScript = path.join(root, "skills/datavoice-processing/scripts/profile_table.mjs");
   const r2 = spawnSync(process.execPath, [profScript, "--input", "-"], { input: JSON.stringify([{ a: 1 }, { a: 2 }]), encoding: "utf8" });

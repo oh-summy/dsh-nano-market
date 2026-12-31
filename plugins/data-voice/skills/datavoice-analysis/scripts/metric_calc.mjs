@@ -66,7 +66,15 @@ function compareMode(rows, opt) {
   if (!pCol || !vCol) throw new Error("compare 模式必须提供 --period 和 --value");
   const periods = Array.from(new Set(rows.map(r => String(r[pCol])))).sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
   if (periods.length < 2) throw new Error("compare 模式至少需要两个不同的期间取值，当前只有 " + periods.length + " 个");
-  const prev = periods[periods.length - 2], cur = periods[periods.length - 1];
+  let cur = periods[periods.length - 1], prev = periods[periods.length - 2];
+  if (opt.cur !== undefined && opt.cur !== true && String(opt.cur).trim() !== "") {
+    const target = String(opt.cur).trim();
+    const idx = periods.indexOf(target);
+    if (idx < 0) throw new Error("--cur 指定的本期值 '" + target + "' 不在数据期间中（可选: " + periods.join(", ") + "）");
+    if (idx === 0) throw new Error("--cur 指定的本期值 '" + target + "' 为最早一期、无上一期可比（可选非首期间: " + periods.slice(1).join(", ") + "）");
+    cur = periods[idx];
+    prev = periods[idx - 1];
+  }
   const agg = (g) => {
     let pSum = 0, cSum = 0;
     for (const r of rows) {
