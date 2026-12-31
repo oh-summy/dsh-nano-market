@@ -108,6 +108,21 @@ test("PTC 模式 rulesContext 黑洞修复：deferContext 自动把规则补到 
   assert.equal(miss4.text, "", "预读已下发源级与 orders 规则后 buildOfflineMissingRules 返回空字符串零注入");
 });
 
+test("批量 read_profile 列定义路径兼容：tables[i].columns 与 schemaSnapshot.columns 同时可用且不返回误导性空 profile", async (t) => {
+  const { store, sourceId } = await setupStore(t);
+  const rp = createDataVoiceTools({ store, tenant: "default" }).find((x) => x.name === "datavoice_read_profile");
+  const b = await rp.execute({ sourceId, tableIds: ["orders", "customers"] });
+  assert.equal(b.scope, "tables-batch");
+  assert.equal(b.profile, undefined, "批量模式不再返回误导性的空 profile: {}");
+  assert.equal(b.tables.length, 2);
+  for (const item of b.tables) {
+    assert.ok(Array.isArray(item.columns) && item.columns.length > 0, "tables[i].columns 为列定义数组");
+    assert.deepEqual(item.schemaSnapshot.columns, item.columns, "tables[i].schemaSnapshot.columns 与 columns 同值兼容单表路径");
+  }
+  const single = await rp.execute({ sourceId, tableId: "orders" });
+  assert.ok(Array.isArray(single.profile.schemaSnapshot.columns), "单表模式 profile.schemaSnapshot.columns 保持不变");
+});
+
 test("跨源同名表命名空间隔离：demo.orders 与 builtin.orders 各自只补一次、互不抑制，块头带 sourceId", async (t) => {
   const dir = useTempDir(t);
   const store = new DataVoiceStore(dir);

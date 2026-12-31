@@ -263,8 +263,9 @@ async function runProviderGroup(items) {
       let r = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         r = await runOnce(m, sc);
-        const isRl = r.endedKind === "error" || (r.rateLimitRetries >= 3 && !r.ended);
-        if (isRl && attempt < 3) { await sleep(25000); continue; }
+        // 免费模型限流(429)或上游流挂死导致超时/中止(!r.ended)都属于基础设施抖动，换新会话重试（不计为插件逻辑失败，attempts 如实记录）
+        const isInfraFail = !r.ended || r.endedKind === "error" || (r.rateLimitRetries >= 3 && !r.ended);
+        if (isInfraFail && attempt < 3) { r.infraRetries = (r.infraRetries || 0) + 1; await sleep(r.rateLimitRetries > 0 ? 25000 : 8000); continue; }
         r.attempts = attempt;
         r.checkFails = sc.check(r);
         r.pass = r.checkFails.length === 0;

@@ -6556,7 +6556,7 @@ function createDataVoiceTools(deps) {
 	};
 	const readProfile = {
 		name: "datavoice_read_profile",
-		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——它会在结果上方自动附带本次涉及表的正式规则，无需为拿规则逐表预读本工具。",
+		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——非 PTC 模式规则附在结果上方，PTC run_code 模式由插件自动通过 deferContext 补齐当前会话未下发过的规则并按表去重，无需为拿规则逐表预读本工具。字段路径约定：批量 tableIds 模式读返回的 tables[i]（规则 tables[i].rules，列定义 tables[i].columns 或 tables[i].schemaSnapshot.columns，两者同值；批量模式不返回顶层 profile）；单表 tableId 模式读 profile.rules 与 profile.schemaSnapshot.columns；源级模式读 profile.rules。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -6622,7 +6622,8 @@ function createDataVoiceTools(deps) {
 						overview_status: d.overview_status,
 						rules: d.rules,
 						pendingCount: d.pending.length,
-						columns: d.schemaSnapshot?.columns || void 0
+						columns: d.schemaSnapshot?.columns || [],
+						schemaSnapshot: { columns: d.schemaSnapshot?.columns || [] }
 					});
 				}
 				await deps.sync?.();
@@ -6631,11 +6632,10 @@ function createDataVoiceTools(deps) {
 					sourceId,
 					tableId: "",
 					tableIds: batchIds,
-					profile: {},
 					source_overview: srcProf ? srcProf.overview : void 0,
 					source_rules: srcRules,
 					tables: items,
-					message: "已一次读取 " + items.length + " 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules），请对比各表概述与规则选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。若多轮才找准或曾选错表，完成后请回溯反馈概述关键词缺口。"
+					message: "已一次读取 " + items.length + " 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules）。字段路径：每张表档案在 tables[i]——规则读 tables[i].rules，列定义读 tables[i].columns（或同值的 tables[i].schemaSnapshot.columns），概述读 tables[i].overview；批量模式不返回顶层 profile 对象。请对比选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。"
 				};
 			}
 			if (tableId) {
@@ -6654,7 +6654,7 @@ function createDataVoiceTools(deps) {
 						source_overview: srcProf ? srcProf.overview : void 0,
 						source_rules: srcRules
 					},
-					message: "已读取表级数据档案（profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）"
+					message: "已读取表级数据档案（列定义在 profile.schemaSnapshot.columns；profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）"
 				};
 			}
 			let onlyTableBlock = {};

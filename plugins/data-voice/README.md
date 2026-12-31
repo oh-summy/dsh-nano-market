@@ -202,4 +202,4 @@ curl -fsSL https://raw.githubusercontent.com/oh-summy/dsh-nano-market/main/plugi
 
 ## 许可
 
-MIT。详细设计、存储契约、工具参数、Hook 机制与兼容说明见 [DESIGN.md](DESIGN.md)。
+MIT。详细功能介绍见 [docs/DETAIL.zh.md](docs/DETAIL.zh.md)；详细设计、存储契约、工具参数、Hook 机制与兼容说明见 [DESIGN.md](DESIGN.md)；0.4.0 多轮代码审查与多模型实测记录见 [docs/EVALUATION-0.4.0.md](docs/EVALUATION-0.4.0.md)，发布与更新公告文案见 [docs/ANNOUNCEMENT-0.4.0.md](docs/ANNOUNCEMENT-0.4.0.md)。可复用的多模型回归评测脚本位于 `test/e2e-multimodel.mjs`（可选手动执行，不进 CI）。
