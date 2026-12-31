@@ -16,7 +16,7 @@
 //   session/event turn/start + turn/end, agent/error, agent/inbox/claimed.
 
 import { stat } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import z from "@deepseek-ai/schemastery";
@@ -267,6 +267,19 @@ export function resolvePermissionAction(configured?: string | null): PermissionA
  * - follow-dsh 直接 return（绝不调用 set）；
  * - set：若宿主 catalog 非空且不含目标预设立即 fail loud（不回退 danger）；随后调用宿主 set（宿主自身也会拒绝未知预设）。
  */
+// Issue #100（sami 实测）：插件日志在部分部署环境不可见——boot 全程写独立文件日志
+// （~/.dsh/logs/connect-lark-boot.log，0600，>1MB 轮转），定位装载/启动问题不依赖宿主 logger 去向。
+const BOOT_LOG = path.join(os.homedir(), ".dsh", "logs", "connect-lark-boot.log");
+function blog(msg: string): void {
+  try {
+    mkdirSync(path.dirname(BOOT_LOG), { recursive: true });
+    try {
+      if (statSync(BOOT_LOG).size > 1024 * 1024) renameSync(BOOT_LOG, BOOT_LOG + ".1");
+    } catch { /* 首次无文件，无需轮转 */ }
+    appendFileSync(BOOT_LOG, new Date().toISOString() + " " + msg + "\n", { mode: 0o600 });
+  } catch { /* 日志失败绝不影响主流程 */ }
+}
+
 export function applyOwnedPermissionToAgent(ctx: AnyCtx, agent: any, configured: string | undefined, mode: "fresh" | "existing"): void {
   const action = resolvePermissionAction(configured);
   if (action.kind === "follow-dsh") return; // fresh 由宿主 pin 默认、existing 保留会话自身权限，均不调用 set
@@ -662,6 +675,7 @@ async function finalizeRunCard(
 // ---- apply() ----
 
 export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
+  blog("apply start");
   let plain = plainConfig(config);
   // 说明：模型/强度/权限/工作区的修改**写插件配置**（卡片与 Web 设置页同一份，
   // 经 ctx.settings.mutate → 宿主 configEditor 原子写 → patch → loader 热更新，
@@ -1236,6 +1250,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
 
     const boot = async () => {
       const current = ++generation;
+      blog("boot start (generation " + current + ")");
       const currentAlive = () => isAlive() && generation === current;
       // Volatile wrappers are mutated in place; re-read on every (re)start.
       plain = plainConfig(config);
@@ -1243,6 +1258,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       // config.enabled field is intentionally not a second enable switch.
       // 1) Resolve secret (fails closed if unset).
       const appSecret = await resolveAppSecret(ctx, config);
+      blog("appSecret resolved (" + (appSecret ? "ok" : "empty") + ")");
       if (!currentAlive()) return;
 
       // 2) Create + connect channel.
@@ -1262,8 +1278,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         safety: { chatQueue: { enabled: true } },
       });
       channel = chan;
+      blog("channel created, connecting...");
       try {
         await chan.connect();
+        blog("channel connected");
       } catch (e) {
         ctx.logger?.error?.("[connect-lark] channel connect failed: " + (e as Error).message);
         try { await chan.disconnect(); } catch { /* already gone */ }
@@ -1302,8 +1320,10 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
           allowedOrigins: allowed,
           directory: () => fetchDirectory((chan as any).rawClient),
         });
+        blog("directory service listening on " + directoryService.port);
         ctx.logger?.info?.("[connect-lark] user directory on 127.0.0.1:" + directoryService.port);
       } catch (e) {
+        blog("directory service unavailable: " + (e as Error).message);
         ctx.logger?.warn?.("[connect-lark] user directory unavailable: " + (e as Error).message);
       }
       if (!currentAlive()) { try { await directoryService?.close(); } catch { /* gone */ } return; }
@@ -1878,6 +1898,7 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
         await cleanup();
         if (!dead) await boot();
       }).catch((e) => {
+        blog("boot FAILED: " + (e as Error).message);
         ctx.logger?.error?.("[connect-lark] boot failed: " + (e as Error).message);
       });
     };

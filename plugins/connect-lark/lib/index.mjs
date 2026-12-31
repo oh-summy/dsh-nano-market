@@ -1,5 +1,5 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path, { dirname, join } from "node:path";
 import os, { homedir, tmpdir } from "node:os";
 import z from "@deepseek-ai/schemastery";
@@ -1663,6 +1663,16 @@ function resolvePermissionAction(configured) {
 * - follow-dsh 直接 return（绝不调用 set）；
 * - set：若宿主 catalog 非空且不含目标预设立即 fail loud（不回退 danger）；随后调用宿主 set（宿主自身也会拒绝未知预设）。
 */
+const BOOT_LOG = path.join(os.homedir(), ".dsh", "logs", "connect-lark-boot.log");
+function blog(msg) {
+	try {
+		mkdirSync(path.dirname(BOOT_LOG), { recursive: true });
+		try {
+			if (statSync(BOOT_LOG).size > 1048576) renameSync(BOOT_LOG, BOOT_LOG + ".1");
+		} catch {}
+		appendFileSync(BOOT_LOG, (/* @__PURE__ */ new Date()).toISOString() + " " + msg + "\n", { mode: 384 });
+	} catch {}
+}
 function applyOwnedPermissionToAgent(ctx, agent, configured, mode) {
 	const action = resolvePermissionAction(configured);
 	if (action.kind === "follow-dsh") return;
@@ -1999,6 +2009,7 @@ async function finalizeRunCard(slot, thinkingPolicy, footer) {
 	}
 }
 function apply(ctx, config = {}) {
+	blog("apply start");
 	let plain = plainConfig(config);
 	let channel = null;
 	let runManager = null;
@@ -2515,9 +2526,11 @@ function apply(ctx, config = {}) {
 		const isAlive = () => !dead;
 		const boot = async () => {
 			const current = ++generation;
+			blog("boot start (generation " + current + ")");
 			const currentAlive = () => isAlive() && generation === current;
 			plain = plainConfig(config);
 			const appSecret = await resolveAppSecret(ctx, config);
+			blog("appSecret resolved (" + (appSecret ? "ok" : "empty") + ")");
 			if (!currentAlive()) return;
 			const chan = createLarkChannel({
 				appId: plain.appId,
@@ -2534,8 +2547,10 @@ function apply(ctx, config = {}) {
 				safety: { chatQueue: { enabled: true } }
 			});
 			channel = chan;
+			blog("channel created, connecting...");
 			try {
 				await chan.connect();
+				blog("channel connected");
 			} catch (e) {
 				ctx.logger?.error?.("[connect-lark] channel connect failed: " + e.message);
 				try {
@@ -2567,8 +2582,10 @@ function apply(ctx, config = {}) {
 					allowedOrigins: directoryAllowedOrigins(ctx),
 					directory: () => fetchDirectory(chan.rawClient)
 				});
+				blog("directory service listening on " + directoryService.port);
 				ctx.logger?.info?.("[connect-lark] user directory on 127.0.0.1:" + directoryService.port);
 			} catch (e) {
+				blog("directory service unavailable: " + e.message);
 				ctx.logger?.warn?.("[connect-lark] user directory unavailable: " + e.message);
 			}
 			if (!currentAlive()) {
@@ -3101,6 +3118,7 @@ function apply(ctx, config = {}) {
 				await cleanup();
 				if (!dead) await boot();
 			}).catch((e) => {
+				blog("boot FAILED: " + e.message);
 				ctx.logger?.error?.("[connect-lark] boot failed: " + e.message);
 			});
 		};
