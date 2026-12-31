@@ -261,12 +261,58 @@ function buildCardRefTags(items, validSourceIds) {
   return tags;
 }
 
-/** 拼出完整可发送给 DSH 的提示词文本（与数说既有 QuerySessionModal 的「数据表引用：<data_source .../>」格式完全一致） */
+/** 拼出完整可发送给 DSH 的提示词文本（兜底路径：「数据表引用：<data_source .../>」格式） */
 function buildCardPromptText(card, validSourceIds) {
   const text = String((card && card.prompt) || "").trim();
   const tags = buildCardRefTags((card && card.items) || [], validSourceIds);
   if (!tags.length) return text;
   return (text ? text + "\n\n" : "") + "数据表引用：" + tags.join(" ");
+}
+
+/**
+ * 构造 DSH 原生草稿输入（DraftInput）：上面一行是与手动输入 @ 完全一致的 ReferenceChipNode 胶囊
+ * （source="dataVoice"、ref="src:<id>" 或 "tbl:<sid>:<tid>"），换行后在下方放预制提示词正文供用户直接修改。
+ * 底层通过 inputActions.setDraft(draftInput) -> restoreDraft 还原为原生 Lexical 胶囊节点，绝不显示裸 XML。
+ */
+function buildCardDraftInput(card, options) {
+  const opt = options || {};
+  const validSet = Array.isArray(opt.validSourceIds) ? new Set(opt.validSourceIds.map(String)) : null;
+  const sourceNames = opt.sourceNames || {};
+  const prompt = String((card && card.prompt) || "").trim();
+  const rawItems = (card && Array.isArray(card.items)) ? card.items : [];
+  const seen = new Set();
+  const picked = [];
+  for (const it of rawItems) {
+    if (!it || !it.sourceId) continue;
+    const sid = String(it.sourceId).trim();
+    if (!sid || (validSet && !validSet.has(sid))) continue;
+    const tid = it.tableId !== undefined && String(it.tableId).trim() !== "" ? String(it.tableId).trim() : "";
+    const key = sid + "::" + tid;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (tid) {
+      picked.push({ source: "dataVoice", ref: "tbl:" + sid + ":" + tid, label: sid + "." + tid, appearance: "file", clipboardText: "@" + sid + "." + tid });
+    } else {
+      const sname = sourceNames[sid] || String(it.label || sid);
+      picked.push({ source: "dataVoice", ref: "src:" + sid, label: String(sname).replace(/（整个数据源）$/, ""), appearance: "folder", clipboardText: "@" + sid });
+    }
+    if (picked.length >= 20) break;
+  }
+  if (picked.length === 0) return { text: prompt, references: [] };
+  let text = "";
+  const references = [];
+  for (let i = 0; i < picked.length; i++) {
+    if (i > 0) text += " ";
+    const offset = text.length;
+    text += " ";
+    const item = picked[i];
+    references.push({
+      source: item.source, ref: item.ref, offset, length: 1,
+      label: item.label, appearance: item.appearance, clipboardText: item.clipboardText,
+    });
+  }
+  if (prompt) text += "\n\n" + prompt;
+  return { text, references };
 }
 
 
@@ -5024,6 +5070,12 @@ function DataVoiceStarterPanel(props) {
     return () => { window.removeEventListener("resize", measure); try { if (ro) ro.disconnect(); } catch {} };
   }, [settingsOpen]);
 
+  // 只在空白的新建会话页显示：已进入对话（session.blank === false）一律不显示任何卡片
+  const hasUseSession = typeof props.useSession === "function";
+  const blankFromHook = hasUseSession ? props.useSession((s) => Boolean(s && s.blank)) : undefined;
+  const blankFromProp = props.session && typeof props.session.blank === "boolean" ? Boolean(props.session.blank) : undefined;
+  const isBlankSession = blankFromHook !== undefined ? blankFromHook : (blankFromProp !== undefined ? blankFromProp : true);
+
   const enabled = enabledLocal !== null ? enabledLocal : (index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : true);
   const cardsRaw = index ? index.starterCards : "";
   const cards = React.useMemo(() => {
@@ -5031,7 +5083,8 @@ function DataVoiceStarterPanel(props) {
     return (norm === null ? DEFAULT_STARTER_CARDS : norm).slice(0, MAX_STARTER_CARDS);
   }, [cardsRaw]);
 
-  // 用户铁律：关闭卡片后，新建会话完全不渲染任何卡片（连容器节点都不渲染）
+  // 用户铁律：非空白会话或关闭卡片后，完全不渲染任何卡片（连容器节点都不渲染）
+  if (!isBlankSession) return null;
   if (!enabled) return null;
   if (cards.length === 0 && !settingsOpen) return null;
 
@@ -5050,25 +5103,41 @@ function DataVoiceStarterPanel(props) {
     }
   };
 
+  const getSourceNames = () => {
+    const map = {};
+    if (index && Array.isArray(index.sources)) for (const s of index.sources) if (s && s.id) map[String(s.id)] = String(s.name || s.id);
+    return map;
+  };
+
   const doEdit = (card) => {
-    const text = buildCardPromptText(card, validSourceIds);
+    const draftInput = buildCardDraftInput(card, { validSourceIds, sourceNames: getSourceNames() });
     if (props.inputActions && typeof props.inputActions.setDraft === "function") {
-      props.inputActions.setDraft(text);
+      // 传入结构化草稿：上面是原生 @ 胶囊（ReferenceChipNode），换行后是可直接修改的提示词文本，绝不出现裸 XML
+      props.inputActions.setDraft(draftInput);
     }
     try {
       setTimeout(() => {
         const els = document.querySelectorAll('[contenteditable="true"], textarea');
         for (const el of els) { if (el.offsetParent !== null && typeof el.focus === "function") { el.focus(); break; } }
-      }, 30);
+      }, 60);
     } catch {}
     setToast("已填入输入框，可直接修改后发送");
-    setTimeout(() => setToast(""), 2200);
+    setTimeout(() => setToast(""), 2400);
   };
 
   const doDirect = async (card) => {
     if (busyId) return;
     setBusyId(card.id);
     try {
+      const draftInput = buildCardDraftInput(card, { validSourceIds, sourceNames: getSourceNames() });
+      if (props.inputActions && typeof props.inputActions.setDraft === "function" && typeof props.inputActions.submit === "function") {
+        // 原生 @ 胶囊 + 提示词填入后走官方 submit 发送（与手动敲 @ 选源再回车 100% 一致，发送后 session.blank 变 false 卡片自动隐藏）
+        props.inputActions.setDraft(draftInput);
+        setToast("已开始查询");
+        setTimeout(() => { try { props.inputActions.submit(); } catch {} }, 80);
+        setBusyId("");
+        return;
+      }
       const text = buildCardPromptText(card, validSourceIds);
       await dvscSendDirect(ctx, props.sessionId, text);
       setToast("已开始查询");

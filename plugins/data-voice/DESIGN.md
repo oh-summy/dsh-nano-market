@@ -268,8 +268,8 @@ AI 材料解析（`profile-parse.ts`）补充：单次粘贴资料上限 **24000
 
 **新建会话快捷卡片（`conversation.input.dock` 插槽）**
 
-- 插槽注册：`name: "conversation.input.dock"`、`id: "datavoice-starter-cards"`、`scope: "session"`（位于输入框上方整宽）。组件 props 使用宿主注入的 `inputActions.setDraft`（「编辑」按钮：只填入草稿不发送）与 `sessionId`；「直接查询」按钮复用客户端会话服务 `ctx.get("sessions")`（有当前 `sessionId` 时走 `sessions.using` 发送，否则用 `sessions.create` 创建并发送后 `uiWorkspace.openSession`）。
-- 发送文本格式：`<提示词正文>\n\n数据表引用：<data_source sourceId="..." [tableId="..."] label="..." />`（多个引用标签空格分隔），与 `QuerySessionModal` 完全一致，宿主 `agent/pre-step` 预读链路原生识别。
+- 插槽注册：`name: "conversation.input.dock"`、`id: "datavoice-starter-cards"`、`scope: "session"`（位于输入框上方整宽）。**显示范围**：仅在空白新会话（`props.session.blank !== false` / `useSession(s => s.blank)`）渲染，一旦会话有消息（`session.blank === false`）立即 `return null`；`starterCardsEnabled === false` 时同样零节点渲染。
+- 「编辑」与「直接查询」按钮均通过宿主 `props.inputActions` 操作当前输入框：构造结构化草稿 `DraftInput { text, references }`（`buildCardDraftInput`），其中 `references[]` 项为 `{ source: "dataVoice", ref: "src:<sourceId>" | "tbl:<sourceId>:<tableId>", offset, length, label, appearance: "folder" | "file", clipboardText }`（与数说 `@` 菜单 `onPick` 原生插入格式逐字段一致，底层 `restoreDraft` 还原为 `ReferenceChipNode` 原生胶囊节点，绝不填裸 XML）。排版为上面一行 `@` 胶囊、下面换行预制提示词。「编辑」只调 `setDraft` 不发送；「直接查询」先 `setDraft` 后调用官方 `inputActions.submit()` 提交（由数说 `codec.serialize` 原生序列化成 `<data_source>` 标签并由宿主 `agent/pre-step` 展开预读，与手动 `@` 后按回车 100% 一致；`inputActions` 缺失时才降级走 `sessions` 纯文本发送）。
 - 布局纯函数 `client-src/starter-layout.mjs`（构建时内联进 `lib/client.js`）：`layoutStarterRowSizes(n, maxPerRow)` 按「最少行数 + 行内均衡」计算每行张数（宽屏 maxPerRow=4 时 6→[3,3]、8→[4,4]、9→[3,3,3]、12→[4,4,4]）；窄屏按卡片容器宽度降为 maxPerRow=3（容器 <640px）或 2（容器 <480px；DSH 会话列居中限宽约 800px，容器 ≥640px 即支持每行最多 4 张）。
 - 开关契约：`starterCardsEnabled === false` 或卡片数组为空时组件直接 `return null`（DOM 中不渲染任何卡片、占位条或折叠入口）；重新开启入口在侧边栏「数据源 → 设置 → 快捷卡片」。
 

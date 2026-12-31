@@ -113,10 +113,56 @@ export function buildCardRefTags(items, validSourceIds) {
   return tags;
 }
 
-/** 拼出完整可发送给 DSH 的提示词文本（与数说既有 QuerySessionModal 的「数据表引用：<data_source .../>」格式完全一致） */
+/** 拼出完整可发送给 DSH 的提示词文本（兜底路径：「数据表引用：<data_source .../>」格式） */
 export function buildCardPromptText(card, validSourceIds) {
   const text = String((card && card.prompt) || "").trim();
   const tags = buildCardRefTags((card && card.items) || [], validSourceIds);
   if (!tags.length) return text;
   return (text ? text + "\n\n" : "") + "数据表引用：" + tags.join(" ");
+}
+
+/**
+ * 构造 DSH 原生草稿输入（DraftInput）：上面一行是与手动输入 @ 完全一致的 ReferenceChipNode 胶囊
+ * （source="dataVoice"、ref="src:<id>" 或 "tbl:<sid>:<tid>"），换行后在下方放预制提示词正文供用户直接修改。
+ * 底层通过 inputActions.setDraft(draftInput) -> restoreDraft 还原为原生 Lexical 胶囊节点，绝不显示裸 XML。
+ */
+export function buildCardDraftInput(card, options) {
+  const opt = options || {};
+  const validSet = Array.isArray(opt.validSourceIds) ? new Set(opt.validSourceIds.map(String)) : null;
+  const sourceNames = opt.sourceNames || {};
+  const prompt = String((card && card.prompt) || "").trim();
+  const rawItems = (card && Array.isArray(card.items)) ? card.items : [];
+  const seen = new Set();
+  const picked = [];
+  for (const it of rawItems) {
+    if (!it || !it.sourceId) continue;
+    const sid = String(it.sourceId).trim();
+    if (!sid || (validSet && !validSet.has(sid))) continue;
+    const tid = it.tableId !== undefined && String(it.tableId).trim() !== "" ? String(it.tableId).trim() : "";
+    const key = sid + "::" + tid;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (tid) {
+      picked.push({ source: "dataVoice", ref: "tbl:" + sid + ":" + tid, label: sid + "." + tid, appearance: "file", clipboardText: "@" + sid + "." + tid });
+    } else {
+      const sname = sourceNames[sid] || String(it.label || sid);
+      picked.push({ source: "dataVoice", ref: "src:" + sid, label: String(sname).replace(/（整个数据源）$/, ""), appearance: "folder", clipboardText: "@" + sid });
+    }
+    if (picked.length >= 20) break;
+  }
+  if (picked.length === 0) return { text: prompt, references: [] };
+  let text = "";
+  const references = [];
+  for (let i = 0; i < picked.length; i++) {
+    if (i > 0) text += " ";
+    const offset = text.length;
+    text += " ";
+    const item = picked[i];
+    references.push({
+      source: item.source, ref: item.ref, offset, length: 1,
+      label: item.label, appearance: item.appearance, clipboardText: item.clipboardText,
+    });
+  }
+  if (prompt) text += "\n\n" + prompt;
+  return { text, references };
 }

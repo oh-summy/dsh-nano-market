@@ -367,6 +367,12 @@ function DataVoiceStarterPanel(props) {
     return () => { window.removeEventListener("resize", measure); try { if (ro) ro.disconnect(); } catch {} };
   }, [settingsOpen]);
 
+  // 只在空白的新建会话页显示：已进入对话（session.blank === false）一律不显示任何卡片
+  const hasUseSession = typeof props.useSession === "function";
+  const blankFromHook = hasUseSession ? props.useSession((s) => Boolean(s && s.blank)) : undefined;
+  const blankFromProp = props.session && typeof props.session.blank === "boolean" ? Boolean(props.session.blank) : undefined;
+  const isBlankSession = blankFromHook !== undefined ? blankFromHook : (blankFromProp !== undefined ? blankFromProp : true);
+
   const enabled = enabledLocal !== null ? enabledLocal : (index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : true);
   const cardsRaw = index ? index.starterCards : "";
   const cards = React.useMemo(() => {
@@ -374,7 +380,8 @@ function DataVoiceStarterPanel(props) {
     return (norm === null ? DEFAULT_STARTER_CARDS : norm).slice(0, MAX_STARTER_CARDS);
   }, [cardsRaw]);
 
-  // 用户铁律：关闭卡片后，新建会话完全不渲染任何卡片（连容器节点都不渲染）
+  // 用户铁律：非空白会话或关闭卡片后，完全不渲染任何卡片（连容器节点都不渲染）
+  if (!isBlankSession) return null;
   if (!enabled) return null;
   if (cards.length === 0 && !settingsOpen) return null;
 
@@ -393,25 +400,41 @@ function DataVoiceStarterPanel(props) {
     }
   };
 
+  const getSourceNames = () => {
+    const map = {};
+    if (index && Array.isArray(index.sources)) for (const s of index.sources) if (s && s.id) map[String(s.id)] = String(s.name || s.id);
+    return map;
+  };
+
   const doEdit = (card) => {
-    const text = buildCardPromptText(card, validSourceIds);
+    const draftInput = buildCardDraftInput(card, { validSourceIds, sourceNames: getSourceNames() });
     if (props.inputActions && typeof props.inputActions.setDraft === "function") {
-      props.inputActions.setDraft(text);
+      // 传入结构化草稿：上面是原生 @ 胶囊（ReferenceChipNode），换行后是可直接修改的提示词文本，绝不出现裸 XML
+      props.inputActions.setDraft(draftInput);
     }
     try {
       setTimeout(() => {
         const els = document.querySelectorAll('[contenteditable="true"], textarea');
         for (const el of els) { if (el.offsetParent !== null && typeof el.focus === "function") { el.focus(); break; } }
-      }, 30);
+      }, 60);
     } catch {}
     setToast("已填入输入框，可直接修改后发送");
-    setTimeout(() => setToast(""), 2200);
+    setTimeout(() => setToast(""), 2400);
   };
 
   const doDirect = async (card) => {
     if (busyId) return;
     setBusyId(card.id);
     try {
+      const draftInput = buildCardDraftInput(card, { validSourceIds, sourceNames: getSourceNames() });
+      if (props.inputActions && typeof props.inputActions.setDraft === "function" && typeof props.inputActions.submit === "function") {
+        // 原生 @ 胶囊 + 提示词填入后走官方 submit 发送（与手动敲 @ 选源再回车 100% 一致，发送后 session.blank 变 false 卡片自动隐藏）
+        props.inputActions.setDraft(draftInput);
+        setToast("已开始查询");
+        setTimeout(() => { try { props.inputActions.submit(); } catch {} }, 80);
+        setBusyId("");
+        return;
+      }
       const text = buildCardPromptText(card, validSourceIds);
       await dvscSendDirect(ctx, props.sessionId, text);
       setToast("已开始查询");

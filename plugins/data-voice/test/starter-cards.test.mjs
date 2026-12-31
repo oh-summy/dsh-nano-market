@@ -149,6 +149,7 @@ function mountInVm(t, { snapshot }) {
   const settingsUpdates = [];
   const promptCalls = [];
   const draftSets = [];
+  const submitCalls = [];
   const slotRegs = new Map();
 
   const snapshotJson = Object.assign({ sources: [{ id: 'builtin-ecommerce', name: '示例电商' }], tables: [] }, snapshot || {});
@@ -165,8 +166,8 @@ function mountInVm(t, { snapshot }) {
     AbortController,
     Promise,
     Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date, Error, RegExp, Symbol,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 50)),
+    clearTimeout: (t) => clearTimeout(t),
     setInterval: () => 0,
     clearInterval: () => {},
     fetch: fakeFetch,
@@ -241,7 +242,8 @@ function mountInVm(t, { snapshot }) {
   const renderPanel = (extraProps) => {
     let latestProps = Object.assign({
       sessionId: 'sess-test-123',
-      inputActions: { setDraft: (text) => draftSets.push(text) },
+      session: { blank: true },
+      inputActions: { setDraft: (d) => draftSets.push(d), submit: () => submitCalls.push(true) },
     }, extraProps || {});
     reactMock.__runWith(() => registered.comp(latestProps));
     return {
@@ -250,7 +252,7 @@ function mountInVm(t, { snapshot }) {
     };
   };
 
-  return { renderPanel, settingsUpdates, promptCalls, draftSets };
+  return { renderPanel, settingsUpdates, promptCalls, draftSets, submitCalls };
 }
 
 function walk(node, visit) {
@@ -278,22 +280,30 @@ test('起始卡片组件探针（真实 lib/client.js）：默认渲染、编辑
   walk(tree, (n) => { if (n.props && n.props['data-dv-card-id']) cards6.push(n); });
   assert.equal(cards6.length, 6, '默认预置渲染 6 张卡片');
 
-  // 点第一张卡片「编辑」：必须调 inputActions.setDraft，绝不能调 sessions prompt 发送
+  // 点第一张卡片「编辑」：必须传入结构化原生 @ 胶囊草稿（上面 @ 标签、下面提示词，绝无裸 XML），且不发送
   const editBtns = findButtonsByText(tree, '编辑');
   assert.ok(editBtns.length >= 6, '每张卡片都有编辑按钮');
   editBtns[0].props.onClick();
   assert.equal(env.draftSets.length, 1, '点编辑调用 inputActions.setDraft');
-  assert.ok(env.draftSets[0].includes('数据表引用：<data_source sourceId="builtin-ecommerce"'), '填入文本带 data_source 引用标签');
-  assert.equal(env.promptCalls.length, 0, '点编辑绝不发送消息');
+  const edDraft = env.draftSets[0];
+  assert.equal(typeof edDraft, 'object', '传给 setDraft 的是 DraftInput 对象而非字符串');
+  assert.ok(Array.isArray(edDraft.references) && edDraft.references.length === 1, '草稿 references 数组包含 1 个原生引用');
+  assert.equal(edDraft.references[0].source, 'dataVoice', '引用 source 为数说原生 dataVoice（与手动 @ 完全一致）');
+  assert.equal(edDraft.references[0].ref, 'src:builtin-ecommerce', '引用 ref 为 src:builtin-ecommerce');
+  assert.equal(edDraft.references[0].offset, 0, '第一个胶囊位于草稿起始 offset=0');
+  assert.equal(edDraft.references[0].length, 1, '占位长度为 1');
+  assert.ok(edDraft.text.includes('数据源概况') === false && edDraft.text.includes('整体概况体检'), 'text 中包含预制提示词供用户修改');
+  assert.ok(!edDraft.text.includes('<data_source'), '填入输入框的文本绝不包含裸 <data_source XML 代码');
+  assert.equal(env.submitCalls.length, 0, '点编辑绝不触发 submit 发送');
+  assert.equal(env.promptCalls.length, 0, '点编辑绝不直接调会话 prompt 发送');
 
-  // 点第一张卡片「直接查询」：必须真实走 sessions prompt 发送
+  // 点第一张卡片「直接查询」：填入原生胶囊草稿后调用官方 inputActions.submit() 立即发送
   const directBtns = findButtonsByText(tree, '直接查询');
   assert.ok(directBtns.length >= 6);
   await directBtns[0].props.onClick();
-  await new Promise((r) => setTimeout(r, 5));
-  assert.equal(env.promptCalls.length, 1, '点直接查询发送了一次 prompt');
-  assert.equal(env.promptCalls[0].sid, 'sess-test-123');
-  assert.ok(env.promptCalls[0].content[0].text.includes('<data_source sourceId="builtin-ecommerce"'), '发送的 prompt 包含绑定表引用标签');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(env.submitCalls.length, 1, '点直接查询触发官方 inputActions.submit 发送');
+  assert.ok(env.draftSets.some((d) => d && d.references && d.references[0].ref === 'src:builtin-ecommerce'), '直接查询同样以原生 dataVoice 胶囊草稿发送');
 
   // 点「关闭卡片 ×」：立即零渲染 + 持久化 settings.update(starterCardsEnabled:false)
   const closeBtns = findButtonsByText(panel.tree(), '关闭卡片');
@@ -344,3 +354,43 @@ test('起始卡片组件探针：8/9/12 张布局、显式空数组与关闭开�
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(pEmpty.rerender(), null, '用户把卡片全部删空（[]）后起始页不显示任何卡片');
 });
+
+
+test('用户反馈防回归：在已经有历史消息的会话（session.blank=false）里绝不显示卡片（0 节点）', async (t) => {
+  const env = mountInVm(t, { snapshot: { starterCardsEnabled: true } });
+  // 1) props.session.blank === false
+  const p1 = env.renderPanel({ session: { blank: false } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(p1.rerender(), null, '老会话 session.blank=false 时组件返回 null');
+
+  // 2) useSession hook 返回 blank=false
+  const p2 = env.renderPanel({ session: { blank: false }, useSession: (sel) => sel({ blank: false }) });
+  assert.equal(p2.rerender(), null, 'useSession(s=>s.blank)=false 时同样返回 null');
+
+  // 3) 空白会话（blank=true）显示，发出消息后变成 blank=false 立即隐藏
+  const p3 = env.renderPanel({ session: { blank: true } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.notEqual(p3.rerender(), null, '新建空白会话正常显示卡片');
+  assert.equal(p3.rerender({ session: { blank: false } }), null, '会话产生消息后（blank 变 false）立即隐藏卡片');
+});
+
+test('buildCardDraftInput：多个数据源/表胶囊按顺序排在一行、下方换行接提示词、区间不重叠且参数合法', async () => {
+  const draft = layout.buildCardDraftInput(
+    { prompt: '帮我看看这两个表的核心指标', items: [{ sourceId: 's1', label: '源一' }, { sourceId: 's1', tableId: 'orders', label: '订单' }] },
+    { validSourceIds: ['s1'], sourceNames: { s1: '源一' } },
+  );
+  assert.equal(draft.references.length, 2);
+  assert.equal(draft.references[0].ref, 'src:s1');
+  assert.equal(draft.references[0].appearance, 'folder');
+  assert.equal(draft.references[1].ref, 'tbl:s1:orders');
+  assert.equal(draft.references[1].appearance, 'file');
+  let cursor = 0;
+  for (const r of draft.references) {
+    assert.ok(Number.isInteger(r.offset) && r.offset >= cursor, 'offset 有序不重叠');
+    assert.ok(Number.isInteger(r.length) && r.length >= 1, 'length 为正整数');
+    cursor = r.offset + r.length;
+  }
+  assert.ok(draft.text.includes('\n\n帮我看看这两个表的核心指标'), '提示词换行位于胶囊下方');
+  assert.ok(!draft.text.includes('<data_source'), '不包含裸 XML');
+});
+
