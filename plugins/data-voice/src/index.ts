@@ -241,8 +241,8 @@ export function apply(ctx: any, config: any = {}) {
   };
 const DATA_VOICE_PROMPT_GUIDE = [
   '<data_source> 或 @名称 的数据源引用（数说 Data Profile）：',
-  '- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope="full" 全量精确值；若返回 scope="sample"/scopeNote 仅为样本统计，严禁当全量值汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。',
-  '- 未指定表找表/选表加载 Skill「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。',
+  '- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope="full" 全量精确值；非 SQL 源未触发 maxRows 截断的全量载入同样返回 scope="full"，仅当返回 scope="sample" 时才是样本不可当全量汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。',
+  '- 已 @ 数据源/表时按任务性质直接加载方法论 Skill：数据体检/清洗/质量排雷用「datavoice-processing」，指标/趋势/对比/漏斗留存分析用「datavoice-analysis」，归因/因果/预测洞察用「datavoice-insight」。仅当未指定数据源/表需要找表时才加载「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。',
 ].join("\n");
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
 

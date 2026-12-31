@@ -9,6 +9,7 @@
 - 第 5 步：经验反哺（何时建议沉淀新规则）
 
 ## 什么时候读本文件
+**避免重复调用 `skill` 工具**：如果你刚调用 `skill` 加载了本方法论 Skill，直接用那次返回里的 `resourceBase.path`（形如 `/Users/.../.agents/skills/<skill-name>`）拼接 `/references/data-profile-integration.md` 路径读取本文件一次即可——**严禁为了拿路径或参考资源再次调用 `skill` 重复加载本 Skill 正文**。
 仅当你当前会话的工具列表中包含 `datavoice_query`（以及 `datavoice_read_profile` 等）时才适用。它教你如何把用户已经审批沉淀在数说里的业务规范、口径公式与使用习惯变成你的分析准则。
 若没有这些工具，说明当前是纯独立 Skill 环境（例如只安装了 Skill 文件夹、或用 CSV/CLI 分析），直接按 Skill 通用规则与用户口头/文件口径分析即可，不要报错或强求数说工具。
 
@@ -40,7 +41,7 @@
 ## 第 4 步：取数工具使用规范（全量与样本）
 - **自动附带规则块**：调用 `datavoice_query` 后，返回结果开头（`rulesContext` 字段）会自动附带**本次 SQL 涉及的表与源级的已批准正式规则**（即使你没先调 `read_profile`，它也一定会出现！）。**每次收到 `query` 结果后，先读一遍其中的 `rulesContext` 再解读数字**：如果查出 0 行或数值异常小，立刻对照里面附带的枚举 `cases` 与过滤条件修正 SQL 重查。
 - **全量 SQL 下推**：SQLite / PostgreSQL / MySQL / BigQuery / ClickHouse 源使用 `datavoice_query({ sourceId, queries: [{ name, sql }, ...] })` 批量提交只读 SQL。当返回项 `scope` 为 `"full"` 时是源库全量精确统计，可放心汇报精确值。
-- **样本范围红线**：返回项 `scope` 为 `"sample"`（非 SQL 源如 CSV/Excel/在线表格在内存库抽样计算，且带 `scopeNote` 警告）时，**只报告比例趋势或明确标注为样本结果**，严禁把样本 `COUNT`/`SUM` 当全表总量汇报。若需要非 SQL 源全量精确值，可在用户允许下读取完整本地文件用脚本或 Node 计算（只读源文件）。
+- **样本范围红线**：返回项 `scope` 为 `"sample"`（非 SQL 源如 CSV/Excel/在线表格在内存库计算且涉及表被 `maxRows` 截断，带 `scopeNote` 截断警告）时，**只报告比例趋势或明确标注为样本结果**，严禁把样本 `COUNT`/`SUM` 当全表总量汇报。若需要非 SQL 源全量精确值，可在用户允许下读取完整本地文件用脚本或 Node 计算（只读源文件）。
 - **何时额外调 `datavoice_read_profile`**：只有在以下情况才需要额外调它——① 需要完整字段列表 `schemaSnapshot`（本 Skill 自动附带的 `rulesContext` 不含全部字段清单）；② 需要批量对比 2~3 张候选表完整档案选表（用 `{ sourceId, tableIds: ["a", "b"] }` 一次批量读，避免一张表一轮工具）；③ 需要看完整未截断的长 SQL 模板。不要为「拿规则」逐表重复调用 `read_profile`——规则已经随 `query` 自动给你了。
 
 ## 第 5 步：经验反哺（何时建议沉淀新规则）

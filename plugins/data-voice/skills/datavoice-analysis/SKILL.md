@@ -62,4 +62,4 @@ node scripts/metric_calc.mjs --mode cohort --input cohorts.csv --cohort first_mo
 - **错：拿当天 10 点的实时成交额对比昨天全天** → 正：同时刻对比（昨天 0~10 点 vs 今天 0~10 点）或完整日对比，并在开头说明截断口径。
 
 ## 环境增强：与数说数据档案联动（仅当存在 `datavoice_*` 工具时）
-如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具，**请先阅读 [references/data-profile-integration.md](references/data-profile-integration.md)**，优先执行数据档案中的指标公式、有效订单枚举与反问规则。若无这些工具，忽略本段即可独立使用。
+如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具，**请直接用本 Skill `resourceBase` 目录拼接路径一次读取 [references/data-profile-integration.md](references/data-profile-integration.md)（切勿重复调用 `skill` 工具重读正文）**，优先执行数据档案中的指标公式、有效订单枚举与反问规则。若无这些工具，忽略本段即可独立使用。

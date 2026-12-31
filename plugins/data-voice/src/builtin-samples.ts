@@ -245,12 +245,12 @@ function buildEcommerceSpec(): SourceSpec {
         when_not_to_use: '不要单独用本表分析退款原因明细（需关联退款表）、物流运输时效（需关联物流表）或支付通道成功率（需关联交易流水表）。',
         keywords: ['订单', 'GMV', '成交额', '客单价', '大促', '渠道', '区域销售', '双11', '销量'],
         rules: [
-          { kind: '业务规则', rules_name: '有效成交额 GMV 口径', origin: 'business', content: '默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款与已取消不计入成交额。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。' },
+          { kind: '业务规则', rules_name: '有效成交额 GMV 口径', origin: 'business', content: '默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款、已取消与全额退款均不计入有效成交额（全额退款订单的退款损失由退款率单独度量）。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。' },
           { kind: '计算公式', rules_name: '客单价计算公式', origin: 'business', content: '客单价（AOV）= 有效订单实付总额 / 有效去重订单数，即 SUM(pay_amount) / COUNT(DISTINCT order_id)（限定有效 order_status）。' },
           { kind: '反问规则', rules_name: '销售额口径与时间范围确认', origin: 'business', content: '当用户笼统询问「卖得怎么样/销售额多少」而未指定是否含未付款订单、统计哪个月份或大促时，先简要说明默认口径（有效成交、按 order_time 统计），并询问是否需要限定特定活动（campaign）或渠道。' },
           { kind: '枚举场景', rules_name: '订单状态枚举对照', origin: 'business', content: 'order_status 取值含义如下，统计收入与履约漏斗时不可混用：', cases: [
             { scene: '计入有效成交额', values: ['已支付', '已完成', '部分退款'] },
-            { scene: '不计入有效成交额', values: ['待付款', '已取消'] },
+            { scene: '不计入有效成交额（含已全额退款订单）', values: ['待付款', '已取消', '全额退款'] },
           ] },
           { kind: '示例 SQL', rules_name: '各渠道有效 GMV 与客单价排行', origin: 'engineer', content: '对比各销售渠道的有效成交额、成交笔数与客单价：', sql: 'SELECT channel, COUNT(DISTINCT order_id) AS order_cnt, ROUND(SUM(pay_amount), 2) AS gmv, ROUND(SUM(pay_amount) / COUNT(DISTINCT order_id), 2) AS aov FROM orders WHERE order_status IN (' + validStatusSql + ') GROUP BY channel ORDER BY gmv DESC' },
         ],

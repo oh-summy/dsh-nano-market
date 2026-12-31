@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/oh-summy/dsh-nano-market/main/plugi
 
 ## 新建会话快捷数据卡片（0.4.0 新增）
 
-打开**空白的新建对话页**时，输入框正上方会显示「从数据开始分析」快捷卡片（默认预置 6 张电商示例分析卡片；**已有历史消息的旧会话里不显示**，发出首条消息后自动消失）：
+打开**空白的新建对话页**时，输入框正上方会显示轻量科技感「快捷分析」指令胶囊卡片（默认预置 6 张电商示例分析卡片；**已有历史消息的旧会话里不显示**，发出首条消息后自动消失）：
 
 - **每张卡片 = 绑定的数据源/表（可多选）+ 预制提示词**，卡片上有两个按钮：
   - **编辑**：不发送！把**与你手动敲 `@` 完全一样的原生数据源/表 `@` 胶囊标签**放在上面一行、预制提示词放在下面一行填入聊天输入框（不是 XML 代码），你可以直接修改提示词后再手动发送；
@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/oh-summy/dsh-nano-market/main/plugi
 | 飞书多维表格 / 电子表格 | `lark-base` / `lark-sheet` | 飞书 Base / 表格 / wiki 链接 | lark-cli 或内置凭据直连 | 飞书 App ID/Secret + 授权 |
 | Google 表格 | `gws-sheet` | Google Sheets 链接 | Sheets API 或 gws CLI | 统一 Google OAuth 主凭据 |
 
-依赖按需检查，绝不静默安装外部 CLI。原生全量 SQL 下推覆盖 `sqlite` / `pg` / `mysql` / `bq`（BigQuery REST + bq CLI 兜底）/ `clickhouse`，返回 `scope: 'full'` 全表精确结果；仅非 SQL 源（飞书/Google 表格、CSV/Excel 等）按样本/行数上限载入内存 SQLite 做跨表关联并明确标注 `scope: 'sample'` 与样本口径警告（详见 [DESIGN.md](DESIGN.md) 工具契约）。
+依赖按需检查，绝不静默安装外部 CLI。原生全量 SQL 下推覆盖 `sqlite` / `pg` / `mysql` / `bq`（BigQuery REST + bq CLI 兜底）/ `clickhouse`，返回 `scope: 'full'` 全表精确结果；非 SQL 源（飞书/Google 表格、CSV/Excel 等）载入内存 SQLite 计算时，只要涉及的表未触发 `maxRows` 截断（全量行已载入）同样返回 `scope: 'full'` 精确统计；只有涉及表被行数上限截断时才标注 `scope: 'sample'` 与截断警告（详见 [DESIGN.md](DESIGN.md) 工具契约）。
 
 ## 开箱即用的预置模拟数据源
 

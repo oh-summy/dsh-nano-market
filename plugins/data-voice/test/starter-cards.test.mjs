@@ -262,9 +262,10 @@ function walk(node, visit) {
   if (node.props && Array.isArray(node.props.children)) for (const c of node.props.children) walk(c, visit);
 }
 
+function nodeText(n) { if (n === null || n === undefined) return ""; if (typeof n === "string" || typeof n === "number") return String(n); if (Array.isArray(n)) return n.map(nodeText).join(""); if (typeof n === "object" && n.props) return nodeText(n.props.children); return ""; }
 function findButtonsByText(node, label) {
   const out = [];
-  walk(node, (n) => { if (n.type === 'button' && n.props.children.some((c) => String(c).includes(label))) out.push(n); });
+  walk(node, (n) => { if (n.type === 'button' && nodeText(n).includes(label)) out.push(n); });
   return out;
 }
 
@@ -306,8 +307,9 @@ test('起始卡片组件探针（真实 lib/client.js）：默认渲染、编辑
   assert.ok(env.draftSets.some((d) => d && d.references && d.references[0].ref === 'src:builtin-ecommerce'), '直接查询同样以原生 dataVoice 胶囊草稿发送');
 
   // 点「关闭卡片 ×」：立即零渲染 + 持久化 settings.update(starterCardsEnabled:false)
-  const closeBtns = findButtonsByText(panel.tree(), '关闭卡片');
-  assert.ok(closeBtns.length >= 1);
+  const closeBtns = [];
+  walk(panel.tree(), (n) => { if (n.props && n.props['data-dv-action'] === 'hide') closeBtns.push(n); });
+  assert.ok(closeBtns.length >= 1, '新 UI 顶部提供关闭图标按钮');
   await closeBtns[0].props.onClick();
   assert.equal(panel.tree(), null, '关闭后组件返回 null（0 个 DOM 节点）');
   await new Promise((r) => setTimeout(r, 5));

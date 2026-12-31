@@ -57,4 +57,4 @@ node scripts/join_audit.mjs --left orders.csv --right refunds.csv --on order_id
 - **错：清洗规则一套用到底** → 正：剔除规则属于业务口径（例如什么算有效订单），有数据档案规则时一律以档案规则为准。
 
 ## 环境增强：与数说数据档案联动（仅当存在 `datavoice_*` 工具时）
-如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具（说明数说插件已安装并启用），**请先阅读 [references/data-profile-integration.md](references/data-profile-integration.md)**，按其中的规则加载数据档案并执行口径与暗号约定。若工具列表中没有这些工具，忽略本段即可独立使用。
+如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具（说明数说插件已安装并启用），**请直接用本 Skill `resourceBase` 目录拼接路径一次读取 [references/data-profile-integration.md](references/data-profile-integration.md)（切勿重复调用 `skill` 工具重读正文）**，按其中的规则加载数据档案并执行口径与暗号约定。若工具列表中没有这些工具，忽略本段即可独立使用。

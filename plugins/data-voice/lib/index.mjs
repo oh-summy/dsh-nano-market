@@ -5340,7 +5340,20 @@ async function resolveSource(store, sourceId) {
 	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
 	return found;
 }
-const SAMPLE_SCOPE_NOTE = "注意：本次统计在样本内存库上执行（scope=sample，非全量数据），COUNT/SUM/GROUP BY 等数字仅代表已载入样本，不可当作全表精确结果汇报！";
+function makeSampleScopeNote(tid, maxScan) {
+	return "注意：本次 SQL 引用的表「" + tid + "」载入行数已达 maxRows=" + maxScan + " 截断上限（scope=sample），COUNT/SUM/GROUP BY 等聚合数字仅为已载入样本统计，不可当作全表精确结果汇报！";
+}
+function sqlReferencesTable(sqlText, tableName) {
+	const lower = sqlText.toLowerCase(), t = tableName.toLowerCase();
+	const isWord = (c) => Boolean(c && /[a-z0-9_]/.test(c));
+	let from = 0;
+	while (true) {
+		const idx = lower.indexOf(t, from);
+		if (idx < 0) return false;
+		if (!isWord(lower[idx - 1]) && !isWord(lower[idx + t.length])) return true;
+		from = idx + 1;
+	}
+}
 function isNativeSqlKind(kind) {
 	return kind === "sqlite" || kind === "pg" || kind === "mysql" || kind === "bq" || kind === "clickhouse";
 }
@@ -5585,7 +5598,8 @@ async function querySourceData(deps, args) {
 			canonicalTargets = canonicalTargets.slice(0, 20);
 			truncatedTables = true;
 		}
-		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
+		const maxScan = Math.max(200, Math.min(2e4, Math.trunc(Number(args?.maxRows) || 2e3)));
+		const truncatedTableNames = /* @__PURE__ */ new Set();
 		const used = /* @__PURE__ */ new Set();
 		const loadErrors = [];
 		if (truncatedTables) loadErrors.push("指定表数量超过单次上限，本次仅载入前 20 张表");
@@ -5597,6 +5611,11 @@ async function querySourceData(deps, args) {
 			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
 			db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
 			used.add(pName);
+			if (rs.length >= maxScan) {
+				truncatedTableNames.add(tid);
+				truncatedTableNames.add(pName);
+				truncatedTableNames.add(shortName);
+			}
 			if (cols.length) {
 				const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
 				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
@@ -5613,13 +5632,15 @@ async function querySourceData(deps, args) {
 		for (const t of sqlTasks) try {
 			const clean = assertReadOnlySql(t.sql, "sqlite");
 			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
+			const hitTrunc = Array.from(truncatedTableNames).find((tn) => sqlReferencesTable(clean, tn));
+			const isSample = Boolean(hitTrunc) || truncatedTables;
 			results.push({
 				label: t.label,
 				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
 				rows: cleanRows,
 				rowCount: cleanRows.length,
-				scope: "sample",
-				scopeNote: SAMPLE_SCOPE_NOTE
+				scope: isSample ? "sample" : "full",
+				...isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}
 			});
 		} catch (e) {
 			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
@@ -5647,7 +5668,7 @@ async function querySourceData(deps, args) {
 function makeQueryTool(deps) {
 	return {
 		name: "datavoice_query",
-		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算：若涉及的表全量载入未触发 maxRows 截断（行数 < maxRows）同样返回 scope=full（全表精确统计结果，可直接汇报精确值）；仅当涉及表行数达到 maxRows 被截断时才返回 scope=sample 并附 scopeNote 样本警告（此时聚合数字仅为样本统计，不可当全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5687,7 +5708,7 @@ function makeQueryTool(deps) {
 				},
 				maxRows: {
 					type: "number",
-					description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）"
+					description: "可选：非 SQL 源在内存计算时每表载入的最大行数（默认 2000，最大 20000；表行数小于该值即全量载入并返回 scope=full）"
 				}
 			},
 			required: ["sourceId"],
@@ -5722,7 +5743,7 @@ function makeQueryTool(deps) {
 				if (v.rulesContext) lines.push("", v.rulesContext);
 				for (const item of list) {
 					lines.push("");
-					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
+					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 全量精确结果" : "scope=sample 截断样本结果") + "）"));
 					if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
 					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
 				}
@@ -10426,7 +10447,7 @@ function buildEcommerceSpec() {
 						kind: "业务规则",
 						rules_name: "有效成交额 GMV 口径",
 						origin: "business",
-						content: "默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款与已取消不计入成交额。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。"
+						content: "默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款、已取消与全额退款均不计入有效成交额（全额退款订单的退款损失由退款率单独度量）。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。"
 					},
 					{
 						kind: "计算公式",
@@ -10453,8 +10474,12 @@ function buildEcommerceSpec() {
 								"部分退款"
 							]
 						}, {
-							scene: "不计入有效成交额",
-							values: ["待付款", "已取消"]
+							scene: "不计入有效成交额（含已全额退款订单）",
+							values: [
+								"待付款",
+								"已取消",
+								"全额退款"
+							]
 						}]
 					},
 					{
@@ -11573,8 +11598,8 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 			lines.push("预读数据时遇到错误（可用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
 		}
 		lines.push("");
-		if (r.tableId) lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
-		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读。");
+		if (r.tableId) lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries；返回 scope=full 即为全量精确值，只有 scope=sample 才是被截断的样本）。④ 【方法路由 · 优先加载方法论 Skill】用户已指定了表，无需加载「datavoice-table-matching」找表 Skill：若本任务是做数据质量/清洗去重/体检排雷，请先加载「datavoice-processing」；算指标/同比环比/趋势/结构/漏斗/留存请加载「datavoice-analysis」；找原因/归因/活动效果请加载「datavoice-insight」，并按其中的方法执行。");
+		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读，也不需要为「读规则」加载 datavoice-table-matching Skill。④ 【方法路由 · 第一步加载方法论 Skill】数据源已由用户指定，做概况体检/数据质量/清洗去重/关联排雷请先直接加载「datavoice-processing」；做指标分析/同比环比/趋势/结构/漏斗/留存请先加载「datavoice-analysis」；做原因归因/活动效果/预测请先加载「datavoice-insight」——按所选方法论 Skill 的流程与脚本开展分析，避免在加载方法论之前自行盲目散查。");
 		blocks.push(lines.join("\n"));
 	}
 	if (!blocks.length) return "";
@@ -11707,28 +11732,25 @@ async function expandDataSourceInMessages(messages, store, tenant = "default") {
 }
 const DATA_PROFILE_SKILLS = [{
 	name: "datavoice-table-matching",
-	description: "数据档案渐进式找表与规则执行规范（当用户想查数据、指定或 @ 了表、需要按数据档案规则分析时使用）：@表 直接遵守预读规则；@数据源 只含源规则与概述，表级规则随 datavoice_query 结果自动附带；未指定表时用核心关键词召回候选对比，减少轮次。",
-	whenToUse: "用户提出数据查询/分析需求（无论是否指定表或 @ 了表），需要找表、按数据档案规则取数分析时使用。",
+	description: "数据档案渐进式找表规范（仅在用户未指定具体数据源/表、不知道查哪张表时使用）：用业务关键词召回候选表、批量读 2~3 张规则对比并验证选表。若用户已用 @ 指定数据源/表或上下文已有预读规则，请勿加载本 Skill，直接加载对应分析方法 Skill 并遵守查询自动附带的规则。",
+	whenToUse: "用户提出数据查询/分析需求但没有指定具体表或数据源，需要先找到合适的数据表时使用。",
 	content: [
-		"# datavoice-table-matching — 数据档案驱动的找表与规则执行规范",
+		"# datavoice-table-matching — 数据档案渐进式找表规范",
 		"",
-		"## 一、两种入口与「档案规则什么时候生效」",
-		"1. **入口 A：用户已指定了表/源（如 @demo.orders、直接说用 sales_dw 的 orders 表）**",
-		"   - 若 @ 的是「具体表」：数说会在用户消息旁预读注入该表【数据档案正式规则】（含表规则与源级规则）和少量样本（消息中带「目标表数据档案」段）。",
-		"   - 若 @ 的是「数据源」而非某张表：预读只注入【源级通用规则】与各表【概述】（刻意不含各表表级规则，避免一次性塞入全源几十张表规则塞爆上下文）。此时凡本次回答实际查询/使用了某张表的数据，datavoice_query 会在结果上方自动附带这些表的正式规则——收到结果后必须读完再作答，并把涉及表的暗号/话术与源级暗号一并逐一告知用户（不能只报源暗号）。仅在为选表而需要完整列结构/示例 SQL 时才额外调 datavoice_read_profile（可用 tableIds 一次批量读 2~3 张候选表）。",
-		"   - **必须逐条阅读并严格遵守这些已注入的正式规则**——包括其中的「暗号/固定话术要求」「反问规则（先问用户再查）」「业务过滤规则」「计算公式」「连表规则」。这些规则的优先级高于样本数据的直觉推断！",
-		"   - 若上下文里已经附带了数据档案规则，**不要再重复调用 datavoice_read_profile**，直接按规则执行；若上下文只有样本没附规则（例如旧格式标签），才主动调 datavoice_read_profile 读取。",
-		"   - **取数工具使用要点（避免绕路与误判口径）**：优先直接用 datavoice_query 的只读 SQL 完成统计（一次 queries 数组可批量跑多条 SQL）。sqlite / pg / mysql / bq(BigQuery) / clickhouse 均已支持原生 SQL 下推，返回 scope=\"full\" 即为源库全表精确结果（tableId 传唯一短表名或 dataset.table 均可自动匹配；SQL 正文里推荐写 dataset.table 完整表名（BQ 也可写 project.dataset.table 或反引号全名），写唯一裸表名时插件也会自动补全源配置的 dataset 前缀）。**严禁**把 scope=\"sample\"（含 scopeNote 样本警告）的内存库统计结果当作全表精确数字汇报；若意外拿到 sample 结果或原生下推报错，先用清晰错误信息修正 SQL（1~2 次内解决），不要无目的盲试表名或默认转去 bash 调 bq CLI（bash 双引号内反引号会被 shell 当命令替换吃掉）。",
-		"2. **入口 B：用户只说了想查什么数据，没有指定具体表** → 按下面「少轮次渐进找表四步」执行。",
+		"## 〇、职责边界（最高优先级，防止与分析方法 Skill 抢入口）",
+		"- 本 Skill 的唯一职责是「用户没有指明查哪张表 / 哪个数据源时，帮模型找准候选表」。",
+		"- **当用户已经用 @ 指定了数据源或表（消息里含 <data_source> / <referenced-data-sources> 预读规则），或者已明确说要用哪张表时：绝对不要加载本 Skill！** 数据档案规则已由预读注入与 datavoice_query 自动附带的 rulesContext 完整下发，直接遵守规则即可，不需要找表 Skill 当「读规则前置」。",
+		"- 用户已指定数据源/表后的具体干活方法：做数据质量体检/清洗去重/关联排雷请直接加载「datavoice-processing」；算指标/同比环比/结构/漏斗/留存请直接加载「datavoice-analysis」；找涨跌原因/归因/活动效果/预测请直接加载「datavoice-insight」。这些方法论 Skill 与数据档案规则自动联动，不要绕道本找表 Skill。",
 		"",
-		"## 二、未指定表时：少轮次渐进找表（目标 2~4 次工具内找准候选表）",
+		"## 一、未指定表时：少轮次渐进找表（目标 2~4 次工具内找准候选表）",
 		"- **第 1 步 · 提炼核心关键词并检索（1 次工具）**：先理解用户到底想分析什么业务对象/指标，提炼 **2~5 个核心业务名词关键词**（例如用户问「这个月各平台卖货收入如何」→ 提炼「订单 销售 收入 渠道」，不要整句照搬），调用一次 datavoice_profile_overviews({ keyword: \"词1 词2\", limit: 12 })（若已知限定某数据源可加 sourceId）。",
 		"  工具会在所有档案头部元数据（概述 summary / 适用 when_to_use / 不适用 when_not_to_use / 关键词 keywords）中打分排序，只返回 Top 候选（带 totalMatchingTables / returnedTables）。若返回 zeroKeywordHit: true，换一组更贴近业务的上位词再试**最多 1 次**；仍 0 命中就停止穷举，直接问用户确认数据方向。",
 		"- **第 2 步 · 批量读取 2~3 张候选表完整档案对比（1~2 次工具）**：从上一步结果里挑最像的 **2~3 张候选表**（结合 overview_status、summary、when_to_use、when_not_to_use），调 datavoice_read_profile({ sourceId, tableIds: [\"表A\", \"表B\"] }) **一次批量读取它们的正式规则与源级规则进行对比**（若候选在不同数据源，可同时发多个 datavoice_read_profile 调用）。",
 		"- **第 3 步 · 一次批量样本反查验证（0~1 次工具）**：如果对比规则后仍分不清哪张表最合适（或字段枚举值不确定），用**一次** datavoice_query({ sourceId, queries: [{ name: \"t1\", sql: \"...\" }, { name: \"t2\", sql: \"...\" }] }) 批量拉少量样本/枚举分布同时验证多张表，选定最契合用户需求的表。",
-		"- **第 4 步 · 先澄清再取数**：若选定表的规则中存在「反问规则」且命中当前问题，必须先向用户提问澄清（用 ask_user_question 给选项）；确认后按全部正式规则执行 datavoice_query 完成分析。",
+		"- **第 4 步 · 规则遵守与先问再算**：候选表选定后，datavoice_query 会在查询结果上方自动附带这些表的正式规则（含暗号/话术、计算公式、枚举口径、连表规则、反问规则）——收到结果后必须读完再作答，命中「反问规则」先用 ask_user_question 向用户确认；涉及表的暗号与源级暗号一并告知。确认表后若需做深度指标拆解或归因，再按需加载「datavoice-analysis」或「datavoice-insight」方法论 Skill。",
+		"- **取数范围口径**：sqlite / pg / mysql / bq(BigQuery) / clickhouse 走原生 SQL 下推返回 scope=full；非 SQL 源（CSV/Excel/在线表格）若载入行数未达 maxRows 上限（即全量载入未截断）同样返回 scope=full，只有被截断的表才返回 scope=sample 并附样本警告——**仅当返回 scope=sample 时才不可当作全表精确数字汇报，也禁止绕过工具去 bash 翻底层文件**。",
 		"",
-		"## 三、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
+		"## 二、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
 		"正常使用且顺利找到表、1~2 次 SQL 就准确拿到结果时**绝对不要发起回溯**，严禁「每用一次表就写一条规则/关键词」。只有出现明显的「高成本探索才找到」「因为档案没写清而错失了本该用的表返工」「用户补充了档案外的新信息」或「取数绕路/口径踩坑或用户主动复盘」时，才在回答完用户问题后按 datavoice-rules-archive Skill 提出精简的回溯补全建议。"
 	].join("\n")
 }, {
@@ -12190,8 +12212,8 @@ function apply(ctx, config = {}) {
 	};
 	const DATA_VOICE_PROMPT_GUIDE = [
 		"<data_source> 或 @名称 的数据源引用（数说 Data Profile）：",
-		"- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope=\"full\" 全量精确值；若返回 scope=\"sample\"/scopeNote 仅为样本统计，严禁当全量值汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。",
-		"- 未指定表找表/选表加载 Skill「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。"
+		"- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope=\"full\" 全量精确值；非 SQL 源未触发 maxRows 截断的全量载入同样返回 scope=\"full\"，仅当返回 scope=\"sample\" 时才是样本不可当全量汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。",
+		"- 已 @ 数据源/表时按任务性质直接加载方法论 Skill：数据体检/清洗/质量排雷用「datavoice-processing」，指标/趋势/对比/漏斗留存分析用「datavoice-analysis」，归因/因果/预测洞察用「datavoice-insight」。仅当未指定数据源/表需要找表时才加载「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。"
 	].join("\n");
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,

@@ -61,4 +61,4 @@ node scripts/stats_helper.mjs --mode group --input users.csv --group group_label
 - **错：看到「高付费用户流失少」就建议「给用户发无门槛大额红包提升 LTV」** → 正：付费多和留存高是同一批核心用户特征，发红包给低活用户不一定让他们变成高留存用户（混淆了「筛选效应」与「干预效应」）——建议先做小流量补贴实验验证。
 
 ## 环境增强：与数说数据档案联动（仅当存在 `datavoice_*` 工具时）
-如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具，**请先阅读 [references/data-profile-integration.md](references/data-profile-integration.md)**，把数据档案作为业务机理假设与口径规则的第一来源。若无这些工具，忽略本段即可独立使用。
+如果当前会话的工具列表中存在 `datavoice_query` 等 `datavoice_*` 工具，**请直接用本 Skill `resourceBase` 目录拼接路径一次读取 [references/data-profile-integration.md](references/data-profile-integration.md)（切勿重复调用 `skill` 工具重读正文）**，把数据档案作为业务机理假设与口径规则的第一来源。若无这些工具，忽略本段即可独立使用。

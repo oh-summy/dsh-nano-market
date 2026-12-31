@@ -61,7 +61,18 @@ export interface UnifiedQueryResult {
   rulesTableIds?: string[];
 }
 
-const SAMPLE_SCOPE_NOTE = "注意：本次统计在样本内存库上执行（scope=sample，非全量数据），COUNT/SUM/GROUP BY 等数字仅代表已载入样本，不可当作全表精确结果汇报！";
+function makeSampleScopeNote(tid: string, maxScan: number): string { return "注意：本次 SQL 引用的表「" + tid + "」载入行数已达 maxRows=" + maxScan + " 截断上限（scope=sample），COUNT/SUM/GROUP BY 等聚合数字仅为已载入样本统计，不可当作全表精确结果汇报！"; }
+function sqlReferencesTable(sqlText: string, tableName: string): boolean {
+  const lower = sqlText.toLowerCase(), t = tableName.toLowerCase();
+  const isWord = (c: string | undefined) => Boolean(c && /[a-z0-9_]/.test(c));
+  let from = 0;
+  while (true) {
+    const idx = lower.indexOf(t, from);
+    if (idx < 0) return false;
+    if (!isWord(lower[idx - 1]) && !isWord(lower[idx + t.length])) return true;
+    from = idx + 1;
+  }
+}
 
 export function isNativeSqlKind(kind: string): boolean {
   return kind === "sqlite" || kind === "pg" || kind === "mysql" || kind === "bq" || kind === "clickhouse";
@@ -256,7 +267,8 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
     let canonicalTargets = Array.from(new Set(resolved.canonical));
     let truncatedTables = false;
     if (canonicalTargets.length > 20) { canonicalTargets = canonicalTargets.slice(0, 20); truncatedTables = true; }
-    const maxScan = Math.max(200, Math.min(5000, Math.trunc(Number(args?.maxRows) || 2000)));
+    const maxScan = Math.max(200, Math.min(20000, Math.trunc(Number(args?.maxRows) || 2000)));
+    const truncatedTableNames = new Set<string>();
     const used = new Set<string>();
     const loadErrors: string[] = [];
     if (truncatedTables) loadErrors.push("指定表数量超过单次上限，本次仅载入前 20 张表");
@@ -269,6 +281,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const pName = !used.has(shortName) ? shortName : (!used.has(tid) ? tid : "t_" + used.size);
         db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
         used.add(pName);
+        if (rs.length >= maxScan) { truncatedTableNames.add(tid); truncatedTableNames.add(pName); truncatedTableNames.add(shortName); }
         if (cols.length) {
           const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
           for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
@@ -288,7 +301,13 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const clean = assertReadOnlySql(t.sql, "sqlite");
         const rawRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all() as Array<Record<string, unknown>>;
         const cleanRows = rawRows.map((r) => toLossless(r)) as Array<Record<string, unknown>>;
-        results.push({ label: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length, scope: "sample", scopeNote: SAMPLE_SCOPE_NOTE });
+        const hitTrunc = Array.from(truncatedTableNames).find((tn) => sqlReferencesTable(clean, tn));
+        const isSample = Boolean(hitTrunc) || truncatedTables;
+        results.push({
+          label: t.label, columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [], rows: cleanRows, rowCount: cleanRows.length,
+          scope: isSample ? "sample" : "full",
+          ...(isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}),
+        });
       } catch (e) {
         const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
         results.push({ label: t.label, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 180) + extraHint });
@@ -303,7 +322,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
 export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
   return {
     name: "datavoice_query",
-    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算：若涉及的表全量载入未触发 maxRows 截断（行数 < maxRows）同样返回 scope=full（全表精确统计结果，可直接汇报精确值）；仅当涉及表行数达到 maxRows 被截断时才返回 scope=sample 并附 scopeNote 样本警告（此时聚合数字仅为样本统计，不可当全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
     parameters: {
       type: "object",
       properties: {
@@ -317,7 +336,7 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
           description: "可选：批量只读 SELECT 列表（最多 20 条），一次调用返回全部统计结果到 results 数组",
         },
         limit: { type: "number", description: "可选：每个结果集返回的最大行数，默认 50，最大 500" },
-        maxRows: { type: "number", description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）" },
+        maxRows: { type: "number", description: "可选：非 SQL 源在内存计算时每表载入的最大行数（默认 2000，最大 20000；表行数小于该值即全量载入并返回 scope=full）" },
       },
       required: ["sourceId"],
       additionalProperties: false,
@@ -343,7 +362,7 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         }
         for (const item of list) {
           lines.push("");
-          lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
+          lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 全量精确结果" : "scope=sample 截断样本结果") + "）"));
           if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
           if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
         }
