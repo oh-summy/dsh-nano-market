@@ -2401,7 +2401,27 @@ function apply(ctx, config = {}) {
 			path: [field],
 			value: value === "" ? void 0 : value
 		}));
-		await withConfigWriteLock(() => settings.mutate(ns, ops));
+		await withConfigWriteLock(async () => {
+			const backoff = [
+				0,
+				200,
+				600,
+				1500
+			];
+			let lastErr;
+			for (const delay of backoff) {
+				if (delay) await new Promise((r) => setTimeout(r, delay));
+				try {
+					return await settings.mutate(ns, ops);
+				} catch (err) {
+					lastErr = err;
+					if (!String(err?.message || err).includes("cannot be nested")) throw err;
+					blog("config write hit nested HMR lock (waited " + delay + "ms), retrying");
+				}
+			}
+			blog("config write still nested-locked after retries: " + String(lastErr?.message || lastErr));
+			throw lastErr;
+		});
 	};
 	/** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
 	*  - 配置写：writePluginConfig → 宿主 settings.mutate → profile patch → loader 热更新；
@@ -2478,8 +2498,8 @@ function apply(ctx, config = {}) {
 			}
 		} catch (e) {
 			ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + e.message);
+			blog("apply dimension FAILED: " + (e?.stack || e?.message || String(e)));
 			if (dedupKey) dedupTable.delete(dedupKey);
-			if (cardMessageId) Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
 			Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + e.message + "（请重试）" })).catch(() => {});
 		}
 	};

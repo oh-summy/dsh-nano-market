@@ -1081,7 +1081,26 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       path: [field],
       value: value === "" ? undefined : value,
     }));
-    await withConfigWriteLock(() => settings.mutate(ns, ops));
+    await withConfigWriteLock(async () => {
+      // Issue #100（0.4.6）：宿主的其它 HMR 事务（与本插件无关的配置写）进行中时，
+      // settings.mutate 会抛 "HMR transactions cannot be nested"——本插件的串行队列
+      // 只能串行化自己的写，管不了别人的事务。撞锁时退避重试，等对方事务结束再进。
+      const backoff = [0, 200, 600, 1500];
+      let lastErr: unknown;
+      for (const delay of backoff) {
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        try {
+          return await settings.mutate(ns, ops);
+        } catch (err) {
+          lastErr = err;
+          const msg = String((err as Error)?.message || err);
+          if (!msg.includes("cannot be nested")) throw err; // 非撞锁错误：直接抛
+          blog("config write hit nested HMR lock (waited " + delay + "ms), retrying");
+        }
+      }
+      blog("config write still nested-locked after retries: " + String((lastErr as Error)?.message || lastErr));
+      throw lastErr;
+    });
   };
 
   /** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
@@ -1178,13 +1197,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       }
     } catch (e) {
       ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + (e as Error).message);
+      blog("apply dimension FAILED: " + ((e as Error)?.stack || (e as Error)?.message || String(e)));
       // 失败释放 dedup 键：让用户 60s 内可以直接重试（审查 P1-5）
       if (dedupKey) dedupTable.delete(dedupKey);
-      // Issue #99：卡片控件是乐观回显——写失败必须把设置卡片纠正为【实际生效值】，
-      // 否则用户看到"已切换到新模型"而配置其实没写成功（显示不等于实际）。
-      if (cardMessageId) {
-        void Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
-      }
+      // Issue #99 修订（0.4.6）：不再 updateCard 纠正卡片——飞书卡片 update 是【整卡替换】，
+      // 会把该条消息里的回复正文一并覆盖为纯设置面板（sami 实测：用户历史回复丢失、下拉空白）。
+      // 保留用户当前看到的卡片，仅发文字提示告知未生效，用户可直接重试（串行队列+撞锁退避已就位）。
       void Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + (e as Error).message + "（请重试）" })).catch(() => {});
     }
   };
