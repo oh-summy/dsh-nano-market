@@ -108,6 +108,33 @@ test("PTC 模式 rulesContext 黑洞修复：deferContext 自动把规则补到 
   assert.equal(miss4.text, "", "预读已下发源级与 orders 规则后 buildOfflineMissingRules 返回空字符串零注入");
 });
 
+test("跨源同名表命名空间隔离：demo.orders 与 builtin.orders 各自只补一次、互不抑制，块头带 sourceId", async (t) => {
+  const dir = useTempDir(t);
+  const store = new DataVoiceStore(dir);
+  const schema = { columns: [{ name: "id", type: "INTEGER" }], fetchedAt: new Date().toISOString() };
+  for (const sid of ["srcA", "srcB"]) {
+    await store.addSource({ id: sid, kind: "sqlite", name: sid, visibility: "personal", owner: "u", params: { dbPath: path.join(dir, sid + ".db") }, createdAt: "" });
+    await store.upsertSchemaSnapshot("default", { sourceId: sid, tableId: "orders", sourceKind: "sqlite", schema });
+    await store.approveRule("default", { sourceId: sid, tableId: "orders", sourceKind: "sqlite", direct: { action: "add_rule", kind: "业务规则", rules_name: "口径", content: "规则来自 " + sid + "-UNIQUE-MARK", rationale: "测试跨源同名表规则隔离与去重机制", category_check: "must_write" } });
+  }
+  // 两个源的 dbPath 文件需真实存在才能查询成功
+  for (const sid of ["srcA", "srcB"]) {
+    const db = new DatabaseSync(path.join(dir, sid + ".db"));
+    db.exec("CREATE TABLE orders (id INTEGER)");
+    db.exec("INSERT INTO orders VALUES (1)");
+    db.close();
+  }
+  const query = createDataVoiceTools({ store, tenant: "default" }).find((x) => x.name === "datavoice_query");
+  const sink = [];
+  const ctx = { parent: { token: "t" }, agent: { session: { id: "cross-src-sess" } }, deferContext(m) { sink.push(m); } };
+  await query.execute({ sourceId: "srcA", sql: "SELECT * FROM orders" }, ctx);
+  await query.execute({ sourceId: "srcB", sql: "SELECT * FROM orders" }, ctx);
+  await query.execute({ sourceId: "srcA", sql: "SELECT * FROM orders" }, ctx);
+  assert.equal(sink.length, 2, "两个不同源的同名表各补发一次，同源第二次不重复");
+  assert.ok(sink[0].content[0].text.includes("【表 orders 正式规则】（sourceId=srcA）") && sink[0].content[0].text.includes("srcA-UNIQUE-MARK"));
+  assert.ok(sink[1].content[0].text.includes("【表 orders 正式规则】（sourceId=srcB）") && sink[1].content[0].text.includes("srcB-UNIQUE-MARK"));
+});
+
 test("Skill 脚本支持 --input - 直接读 stdin JSON 数组（与 --help 承诺一致，无需写临时 CSV）", () => {
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const metricScript = path.join(root, "skills/datavoice-analysis/scripts/metric_calc.mjs");

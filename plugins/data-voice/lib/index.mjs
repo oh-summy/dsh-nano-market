@@ -5307,7 +5307,7 @@ async function buildQueryRulesContext(store, tenant, cfg, args) {
 	for (const tid of involved) {
 		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
 		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-		let block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
+		let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
 		if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
 		if (usedChars + block.length <= budget) {
 			sections.push(block);
@@ -5382,7 +5382,7 @@ async function buildOfflineMissingRules(store, tenant, cfg, args, alreadyKeys) {
 		if (alreadyKeys.has(k)) continue;
 		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
 		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-		let block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
+		let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
 		if (block.length > blockCap) block = block.slice(0, 8940) + "\n…（单块超长已截断，完整规则见 read_profile）";
 		if (usedChars + block.length > totalCap) continue;
 		sections.push(block);
