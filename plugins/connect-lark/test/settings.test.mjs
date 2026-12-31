@@ -1234,7 +1234,10 @@ test("apply: rapid card setting writes are serialized before the host HMR lock (
   } finally { await h.dispose(); }
 });
 
-test("apply: a failed card setting write corrects the card to the actually effective values (Issue #99)", async () => {
+test("apply: a failed card setting write keeps the card untouched and notifies via text (Issue #99, revised 0.4.6)", async () => {
+  // 0.4.6 修订：飞书卡片 update 是【整卡替换】，失败纠正会把该条消息里的回复正文
+  // 一并覆盖为纯设置面板（sami 实测：用户历史回复丢失、下拉空白）。
+  // 新语义：失败时【不】updateCard（保留用户当前看到的卡片），仅发文字提示告知未生效。
   const h = await makeSettingsHarness({ mutateFails: true });
   try {
     await h.message({ chatId: "oc-1", senderId: "ou-1", chatType: "p2p", messageId: "m1", content: "hello" });
@@ -1242,7 +1245,9 @@ test("apply: a failed card setting write corrects the card to the actually effec
     await h.cardAction({ chatId: "oc-1", messageId: "card-2", operator: { openId: "ou-1" }, action: { name: "permission", option: "workspace-write" } });
     await settle();
     const corrected = h.calls.updates.find((u) => u.messageId === "card-2" && u.card);
-    assert.ok(corrected, "a failed write must correct the settings card via updateCard (display == actual)");
-    assert.equal(h.calls.configMutations.length, 0, "config was truly not persisted - the corrected card therefore shows the actually effective values");
+    assert.ok(!corrected, "a failed write must NOT replace the whole card (reply content must survive)");
+    const notified = h.calls.sends.find((s) => typeof s.input?.markdown === "string" && s.input.markdown.includes("设置未生效"));
+    assert.ok(notified, "failure must be notified via a text message so the user knows to retry");
+    assert.equal(h.calls.configMutations.length, 0, "config was truly not persisted");
   } finally { await h.dispose(); }
 });

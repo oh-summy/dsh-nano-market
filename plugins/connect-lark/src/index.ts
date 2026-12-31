@@ -1081,7 +1081,18 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       path: [field],
       value: value === "" ? undefined : value,
     }));
-    await withConfigWriteLock(() => settings.mutate(ns, ops));
+    // 宿主 hmr.runExclusive 的语义（审查 A 实证）：并发事务由宿主 operations 队列自动排队
+    //（不抛错）；只有调用链【已在宿主事务上下文内】（嵌套调用，如宿主 reload 风暴中的回调）
+    // 才立即 reject "cannot be nested"——嵌套是调用链的上下文属性（ALS store 粘性），
+    // 原地重试无法逃逸（0.4.6-beta 实证 4 次全败），故单次调用快速失败，
+    // 由 applyDimension 的文字提示引导用户重试（重试的卡片回调是新上下文，必成功）。
+    // withConfigWriteLock 仍保留：串行化本插件自己的并发写，绝不自行嵌套进宿主事务。
+    try {
+      await withConfigWriteLock(() => settings.mutate(ns, ops));
+    } catch (err) {
+      blog("config write failed: " + ((err as Error)?.stack || (err as Error)?.message || String(err)));
+      throw err;
+    }
   };
 
   /** 后台：把本次选择**写入插件配置**（与 Web 设置页同一份），并让当前会话立即生效。
@@ -1178,13 +1189,12 @@ export function apply(ctx: AnyCtx, config: Config | ParsedConfig = {}) {
       }
     } catch (e) {
       ctx.logger?.warn?.("[connect-lark] apply dimension failed: " + (e as Error).message);
+      blog("apply dimension FAILED: " + ((e as Error)?.stack || (e as Error)?.message || String(e)));
       // 失败释放 dedup 键：让用户 60s 内可以直接重试（审查 P1-5）
       if (dedupKey) dedupTable.delete(dedupKey);
-      // Issue #99：卡片控件是乐观回显——写失败必须把设置卡片纠正为【实际生效值】，
-      // 否则用户看到"已切换到新模型"而配置其实没写成功（显示不等于实际）。
-      if (cardMessageId) {
-        void Promise.resolve(chan.updateCard(cardMessageId, buildSettingsPanel(settingsCardArgs(chatId)))).catch(() => {});
-      }
+      // Issue #99 修订（0.4.6）：不再 updateCard 纠正卡片——飞书卡片 update 是【整卡替换】，
+      // 会把该条消息里的回复正文一并覆盖为纯设置面板（sami 实测：用户历史回复丢失、下拉空白）。
+      // 保留用户当前看到的卡片，仅发文字提示告知未生效，用户可直接重试（串行队列+撞锁退避已就位）。
       void Promise.resolve(chan.send(chatId, { markdown: "⚠️ 设置未生效：" + (e as Error).message + "（请重试）" })).catch(() => {});
     }
   };
