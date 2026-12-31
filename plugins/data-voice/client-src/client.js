@@ -185,6 +185,19 @@ function createSourcesWriter(ctx) {
       if (res && res.ok === false) throw new Error((res.error && res.error.message) || "保存提问模板配置失败");
       return res;
     },
+    async saveStarterCardsEnabled(v) {
+      mustOk(await settings.update("data-voice", { starterCardsEnabled: Boolean(v) }, undefined), "保存快捷卡片开关失败");
+    },
+    async saveStarterConfig(cards, enabled) {
+      const arr = (Array.isArray(cards) ? cards : []).slice(0, 12);
+      mustOk(await settings.update("data-voice", { starterCards: JSON.stringify(arr), starterCardsEnabled: enabled !== false }, undefined), "保存快捷卡片配置失败");
+    },
+    async saveSkillAutoSync(v) {
+      mustOk(await settings.update("data-voice", { skillAutoSync: Boolean(v) }, undefined), "保存 Skill 自动同步开关失败");
+    },
+    async skillAction(payload) {
+      mustOk(await settings.update("data-voice", { skillAction: JSON.stringify(payload || {}), skillNonce: nextNonce() }, undefined), "Skill 操作指令发送失败");
+    },
     async profileAction(payload) {
       mustOk(await settings.update("data-voice", { profileAction: JSON.stringify(payload), profileNonce: nextNonce() }, undefined), "档案操作指令发送失败");
     },
@@ -3570,7 +3583,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { width: "880px", maxWidth: "95vw", height: "84vh", maxHeight: "88vh", background: "#fff", borderRadius: "16px", boxShadow: "0 24px 64px rgba(15,23,42,0.24)", display: "flex", flexDirection: "column", overflow: "hidden" }, onClick: (e) => e.stopPropagation() },
               React.createElement("div", { style: { padding: "16px 24px 0", borderBottom: "1px solid rgba(15,23,42,0.08)", display: "flex", alignItems: "center", gap: "20px" } },
                 React.createElement("span", { style: { fontSize: "16px", fontWeight: 600, color: "#0f172a", marginRight: "10px" } }, "设置"),
-                [["cred", "凭据设置"], ["tpl", "提问模板"], ["tags", "业务标签"]].map(([k, label]) => React.createElement("button", {
+                [["cred", "凭据设置"], ["tpl", "提问模板"], ["cards", "快捷卡片"], ["skills", "分析 Skill"], ["tags", "业务标签"]].map(([k, label]) => React.createElement("button", {
                   key: k, type: "button", onClick: () => setSettingsTab(k),
                   style: { height: "38px", padding: "0 8px", border: 0, borderBottom: "2px solid " + (settingsTab === k ? "#2563eb" : "transparent"), background: "transparent", color: settingsTab === k ? "#2563eb" : "#64748b", fontSize: "13px", fontWeight: settingsTab === k ? 600 : 500, cursor: "pointer" },
                 }, label)),
@@ -3581,7 +3594,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                   ? React.createElement("div", { style: { padding: "4px 6px" } }, settingsView)
                   : settingsTab === "tpl"
                     ? React.createElement(QueryTemplateSettingsModal, { inline: true, open: settingsTab === "tpl" && tplSettingsOpen, initialConfig: activeTplConfig, onClose: () => setTplSettingsOpen(false), onSave: saveTplConfig })
-                    : tagSettingsView,
+                    : settingsTab === "cards"
+                      ? React.createElement(DataVoiceStarterSettings, { ctx, writer, index, initialCards: normalizeStarterCards(index && index.starterCards) || DEFAULT_STARTER_CARDS, initialEnabled: index ? index.starterCardsEnabled !== false : true, inline: true, onSaved: () => { scheduleIndexRefresh([600, 1600]); } })
+                      : settingsTab === "skills"
+                        ? React.createElement(DataVoiceSkillSettings, { ctx, writer, index, inline: true })
+                        : tagSettingsView,
               ),
             ),
           ) : null;
@@ -4435,6 +4452,11 @@ function apply(ctx) {
   safeSlots("main", () => ({
     name: "main", key: PANEL_ID, locale: NS,
   }), (props) => DataVoicePanel(ctx, writer, props && props.renderFactorySlot));
+
+  // 新建会话输入框上方快捷数据卡片（conversation.input.dock；关闭时组件直接返回 null 零渲染）
+  safeSlots("conversation.input.dock", () => ({
+    name: "conversation.input.dock", id: "datavoice-starter-cards", order: 30,
+  }), (props) => DataVoiceStarterPanel(Object.assign({ ctx, writer }, props || {})));
 
   // @ 引用：接入宿主原生 inputTriggers（菜单/键盘导航/chip 插入全部由 DSH 原生渲染）
   try {

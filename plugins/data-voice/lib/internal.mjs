@@ -5,7 +5,7 @@ import os, { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fs, { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import net from "node:net";
@@ -10762,6 +10762,12 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		...queryTemplate ? { queryTemplate } : {},
 		...extra && extra.tagPresets ? { tagPresets: extra.tagPresets } : {},
 		...extra && extra.sourceActionNotice ? { sourceActionNotice: extra.sourceActionNotice } : {},
+		...extra && typeof extra.starterCards === "string" ? { starterCards: extra.starterCards } : {},
+		...extra && typeof extra.starterCardsEnabled === "boolean" ? { starterCardsEnabled: extra.starterCardsEnabled } : {},
+		...extra && typeof extra.skillAutoSync === "boolean" ? { skillAutoSync: extra.skillAutoSync } : {},
+		...extra && extra.skillStatus ? { skillStatus: extra.skillStatus } : {},
+		...extra && extra.skillNotice ? { skillNotice: extra.skillNotice } : {},
+		...extra && extra.skillMergePreviewMeta ? { skillMergePreviewMeta: extra.skillMergePreviewMeta } : {},
 		...workspaceDirBrowse !== void 0 ? { workspaceDirBrowse } : {},
 		candidatePreview,
 		credentials,
@@ -10807,4 +10813,781 @@ async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandida
 		await rename(tmp, target);
 	} catch {}
 }
-export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, probeSource, probeSourceTables, qualifyBareTablesInSql, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, ruleTargetDescription, runSourceProbeCheck, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };
+// scripts/skill-sync-core.mjs
+const MANAGED_SKILL_NAMES = Object.freeze([
+	"datavoice-processing",
+	"datavoice-analysis",
+	"datavoice-insight"
+]);
+const MANIFEST_FILE = ".datavoice-managed.json";
+const SYNC_POLICIES = Object.freeze([
+	"keep-local",
+	"overwrite",
+	"pin-local",
+	"ai-merge"
+]);
+function sha256Text(text) {
+	return crypto.createHash("sha256").update(String(text), "utf8").digest("hex");
+}
+function defaultBackupDir() {
+	return path.join(os.homedir(), ".datavoice", "skill-backups");
+}
+/** 解析目标 skills 目录：显式 skillsDir > 显式 agentsHome > 环境 DSH_AGENTS_HOME > ~/.agents/skills（与 DSH skill-filesystem 一致） */
+function resolveSkillsDir(opts = {}) {
+	const explicit = opts.skillsDir || opts.targetSkillsDir || opts.dir;
+	if (explicit && String(explicit).trim()) return path.resolve(String(explicit).trim());
+	const env = opts.env || process.env;
+	if (opts.agentsHome && String(opts.agentsHome).trim()) return path.join(path.resolve(String(opts.agentsHome).trim()), "skills");
+	const envHome = env && env.DSH_AGENTS_HOME ? String(env.DSH_AGENTS_HOME).trim() : "";
+	const root = envHome ? envHome : path.join(os.homedir(), ".agents");
+	return path.join(root, "skills");
+}
+/** 递归列出 skill 目录内所有相对 POSIX 路径文件（忽略托管清单与 .DS_Store） */
+function listRelativeFiles(dir) {
+	const out = [];
+	const walk = (sub, prefix) => {
+		const full = sub ? path.join(dir, sub) : dir;
+		const ents = fs.readdirSync(full, { withFileTypes: true });
+		for (const ent of ents) {
+			if (ent.name === ".datavoice-managed.json" || ent.name === ".DS_Store") continue;
+			const rel = prefix ? prefix + "/" + ent.name : ent.name;
+			if (ent.isDirectory()) walk(rel, rel);
+			else if (ent.isFile()) out.push(rel);
+		}
+	};
+	if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) walk("", "");
+	return out.sort();
+}
+function readSkillFilesMap(skillDir) {
+	const map = {};
+	for (const rel of listRelativeFiles(skillDir)) try {
+		map[rel] = fs.readFileSync(path.join(skillDir, rel), "utf8");
+	} catch {}
+	return map;
+}
+function readManagedManifest(targetSkillDir) {
+	try {
+		const p = path.join(targetSkillDir, MANIFEST_FILE);
+		if (!fs.existsSync(p)) return null;
+		const j = JSON.parse(fs.readFileSync(p, "utf8"));
+		if (!j || typeof j !== "object" || j.managedBy !== "data-voice" || typeof j.files !== "object" || !j.files) return null;
+		return j;
+	} catch {
+		return null;
+	}
+}
+function assertSafeSkillName(name) {
+	if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(name || ""))) throw new Error("非法的 skill 名称: " + name);
+}
+function assertSafeRelPath(rel) {
+	const s = String(rel || "");
+	if (!s || s.startsWith("/") || s.includes("..") || s.includes(String.fromCharCode(92))) throw new Error("非法的相对文件路径: " + rel);
+}
+/** 读取打包源 skills 目录（bundledSkillsDir/<name>/...） */
+function listBundledSkills(bundledSkillsDir) {
+	return MANAGED_SKILL_NAMES.filter((n) => {
+		const p = path.join(bundledSkillsDir, n, "SKILL.md");
+		return fs.existsSync(p) && fs.statSync(p).isFile();
+	});
+}
+/**
+* 生成三方哈希同步计划（纯只读，不写盘）。
+* policy: "keep-local"（默认：无冲突文件正常更新，双方都改了的冲突文件保留本地并记入待决冲突） |
+*         "overwrite"（放弃本地手改，覆盖为官方新版，写前自动备份） |
+*         "pin-local"（以本地修改版本为准，不更新该 skill 冲突文件，并记住本次本地哈希避免重复打扰）
+*/
+function planSkillSync(opts) {
+	const { bundledSkillsDir, pluginVersion = "unknown", policy = "keep-local", forceTakeover = false } = opts || {};
+	if (!bundledSkillsDir || !fs.existsSync(bundledSkillsDir)) throw new Error("打包源 skills 目录不存在: " + bundledSkillsDir);
+	if (!SYNC_POLICIES.includes(policy)) throw new Error("未知同步策略: " + policy);
+	const targetSkillsDir = resolveSkillsDir(opts || {});
+	const skills = [];
+	for (const name of listBundledSkills(bundledSkillsDir)) {
+		const bMap = readSkillFilesMap(path.join(bundledSkillsDir, name));
+		const tDir = path.join(targetSkillsDir, name);
+		if (!fs.existsSync(tDir)) {
+			skills.push({
+				name,
+				exists: false,
+				action: "install",
+				unmanaged: false,
+				filesToWrite: bMap,
+				filesToRemove: [],
+				conflicts: [],
+				keptLocal: [],
+				summary: {
+					write: Object.keys(bMap).length,
+					remove: 0,
+					keep: 0
+				}
+			});
+			continue;
+		}
+		const manifest = readManagedManifest(tDir);
+		if (!manifest && !forceTakeover) {
+			skills.push({
+				name,
+				exists: true,
+				action: "blocked-unmanaged",
+				unmanaged: true,
+				filesToWrite: {},
+				filesToRemove: [],
+				conflicts: [],
+				keptLocal: [],
+				summary: {
+					write: 0,
+					remove: 0,
+					keep: 0
+				},
+				message: "目标目录已存在但不是数说托管（无 " + MANIFEST_FILE + "），已保护不覆盖"
+			});
+			continue;
+		}
+		const tMap = readSkillFilesMap(tDir);
+		const prevFiles = manifest && manifest.files || {};
+		const prevPinned = manifest && manifest.pinned || {};
+		const filesToWrite = {};
+		const filesToRemove = [];
+		const conflicts = [];
+		const keptLocal = [];
+		const mergedBaseline = Object.assign({}, prevFiles);
+		const nextPinned = {};
+		const allRel = Array.from(/* @__PURE__ */ new Set([...Object.keys(bMap), ...Object.keys(prevFiles)])).sort();
+		for (const rel of allRel) {
+			const bText = bMap[rel];
+			const prevHash = prevFiles[rel];
+			const curText = Object.prototype.hasOwnProperty.call(tMap, rel) ? tMap[rel] : void 0;
+			const curHash = curText !== void 0 ? sha256Text(curText) : null;
+			const bHash = bText !== void 0 ? sha256Text(bText) : void 0;
+			const pinEntry = prevPinned[rel];
+			const pinLocalH = pinEntry && typeof pinEntry === "object" ? pinEntry.localHash : pinEntry;
+			const pinOffH = pinEntry && typeof pinEntry === "object" ? pinEntry.officialHash : void 0;
+			if (pinEntry && curHash === pinLocalH && policy === "keep-local" && (pinOffH === void 0 ? prevHash === bHash : (pinOffH || void 0) === bHash)) {
+				nextPinned[rel] = {
+					localHash: curHash,
+					officialHash: bHash === void 0 ? null : bHash
+				};
+				keptLocal.push(rel);
+				continue;
+			}
+			if (bHash !== void 0 && curHash === bHash) {
+				mergedBaseline[rel] = bHash;
+				continue;
+			}
+			if (bText === void 0) {
+				if (prevHash === void 0 || curHash === prevHash || curHash === null) {
+					if (curHash !== null) filesToRemove.push(rel);
+					delete mergedBaseline[rel];
+				} else {
+					conflicts.push({
+						relPath: rel,
+						change: "official-removed",
+						currentHash: curHash,
+						officialHash: null
+					});
+					if (policy === "overwrite") {
+						filesToRemove.push(rel);
+						delete mergedBaseline[rel];
+					} else if (policy === "pin-local") {
+						nextPinned[rel] = curHash;
+						mergedBaseline[rel] = prevHash;
+						keptLocal.push(rel);
+					} else {
+						mergedBaseline[rel] = prevHash;
+						keptLocal.push(rel);
+					}
+				}
+				continue;
+			}
+			if (prevHash === void 0) {
+				if (curText === void 0) {
+					filesToWrite[rel] = bText;
+					mergedBaseline[rel] = bHash;
+				} else {
+					conflicts.push({
+						relPath: rel,
+						change: "user-created-collides-official-new",
+						currentHash: curHash,
+						officialHash: bHash
+					});
+					if (policy === "overwrite") {
+						filesToWrite[rel] = bText;
+						mergedBaseline[rel] = bHash;
+					} else {
+						if (policy === "pin-local") nextPinned[rel] = curHash;
+						mergedBaseline[rel] = void 0;
+						delete mergedBaseline[rel];
+						keptLocal.push(rel);
+					}
+				}
+				continue;
+			}
+			const localChanged = curHash !== prevHash;
+			const officialChanged = bHash !== prevHash;
+			if (!localChanged) {
+				if (officialChanged) {
+					filesToWrite[rel] = bText;
+					mergedBaseline[rel] = bHash;
+				}
+				continue;
+			}
+			if (!officialChanged) {
+				mergedBaseline[rel] = prevHash;
+				keptLocal.push(rel);
+				continue;
+			}
+			conflicts.push({
+				relPath: rel,
+				change: "both-modified",
+				currentHash: curHash,
+				officialHash: bHash
+			});
+			if (policy === "overwrite") {
+				filesToWrite[rel] = bText;
+				mergedBaseline[rel] = bHash;
+			} else {
+				if (policy === "pin-local") nextPinned[rel] = {
+					localHash: curHash,
+					officialHash: bHash === void 0 ? null : bHash
+				};
+				keptLocal.push(rel);
+			}
+		}
+		let action = "up-to-date";
+		if (conflicts.length && policy !== "overwrite") action = "conflict";
+		else if (Object.keys(filesToWrite).length || filesToRemove.length) action = Object.keys(filesToWrite).length === Object.keys(bMap).length && !manifest ? "install" : "update";
+		skills.push({
+			name,
+			exists: true,
+			action,
+			unmanaged: false,
+			filesToWrite,
+			filesToRemove,
+			conflicts,
+			keptLocal,
+			baselineForWrite: mergedBaseline,
+			pinnedForWrite: nextPinned,
+			summary: {
+				write: Object.keys(filesToWrite).length,
+				remove: filesToRemove.length,
+				keep: keptLocal.length
+			}
+		});
+	}
+	return {
+		pluginVersion,
+		targetSkillsDir,
+		policy,
+		skills
+	};
+}
+/** 原子写文本文件（同目录临时文件 + rename），可执行脚本保持 755 */
+function writeTextAtomic(filePath, content, mode) {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+	const tmp = filePath + ".tmp-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
+	try {
+		fs.writeFileSync(tmp, content, {
+			encoding: "utf8",
+			mode: mode || 420
+		});
+		fs.renameSync(tmp, filePath);
+	} finally {
+		try {
+			if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+		} catch {}
+	}
+}
+function backupSkillFiles(targetSkillDir, skillName, relPaths, backupRoot, stamp) {
+	const backed = [];
+	const root = backupRoot || defaultBackupDir();
+	for (const rel of relPaths) {
+		const src = path.join(targetSkillDir, rel);
+		if (!fs.existsSync(src)) continue;
+		const dest = path.join(root, stamp, skillName, rel);
+		fs.mkdirSync(path.dirname(dest), { recursive: true });
+		fs.copyFileSync(src, dest);
+		backed.push(dest);
+	}
+	return backed;
+}
+function stampNow() {
+	return (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+}
+/**
+* 执行计划（安全写入）：自动跳过 unmanaged（除非 plan 明确 force）、备份所有将被覆盖/删除的文件、原子写、更新托管清单。
+* 返回结构化结果供快照/CLI 打印。
+*/
+function applySkillSyncPlan(plan, opts = {}) {
+	const backupRoot = opts.backupDir || defaultBackupDir();
+	const stamp = opts.stamp || stampNow();
+	const targetSkillsDir = plan.targetSkillsDir;
+	fs.mkdirSync(targetSkillsDir, { recursive: true });
+	const results = [];
+	for (const s of plan.skills) {
+		if (s.action === "blocked-unmanaged" || s.action === "up-to-date") {
+			results.push({
+				name: s.name,
+				action: s.action,
+				written: 0,
+				removed: 0,
+				conflicts: s.conflicts.length,
+				unmanaged: Boolean(s.unmanaged),
+				message: s.message || ""
+			});
+			continue;
+		}
+		assertSafeSkillName(s.name);
+		const tDir = path.join(targetSkillsDir, s.name);
+		const writeRels = Object.keys(s.filesToWrite || {});
+		const removeRels = s.filesToRemove || [];
+		const touched = Array.from(/* @__PURE__ */ new Set([...writeRels, ...removeRels]));
+		for (const r of touched) assertSafeRelPath(r);
+		const backed = backupSkillFiles(tDir, s.name, touched, backupRoot, stamp);
+		if (s.exists === false || !fs.existsSync(path.join(tDir, ".datavoice-managed.json"))) {
+			if (fs.existsSync(tDir) && fs.readdirSync(tDir).length) {
+				const bakDir = path.join(backupRoot, stamp, s.name + ".full");
+				fs.cpSync(tDir, bakDir, { recursive: true });
+			}
+		}
+		for (const rel of writeRels) {
+			const isScript = rel.startsWith("scripts/") && rel.endsWith(".mjs");
+			writeTextAtomic(path.join(tDir, rel), s.filesToWrite[rel], isScript ? 493 : 420);
+		}
+		for (const rel of removeRels) {
+			const p = path.join(tDir, rel);
+			try {
+				if (fs.existsSync(p)) fs.unlinkSync(p);
+			} catch {}
+		}
+		const finalFiles = {};
+		if (s.action === "install") for (const rel of Object.keys(s.filesToWrite)) finalFiles[rel] = sha256Text(s.filesToWrite[rel]);
+		else {
+			for (const [rel, h] of Object.entries(s.baselineForWrite || {})) if (h) finalFiles[rel] = h;
+			for (const rel of removeRels) delete finalFiles[rel];
+		}
+		const manifest = {
+			managedBy: "data-voice",
+			schema: 1,
+			version: plan.pluginVersion,
+			updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			files: finalFiles,
+			pinned: s.pinnedForWrite || {}
+		};
+		writeTextAtomic(path.join(tDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
+		results.push({
+			name: s.name,
+			action: s.action,
+			written: writeRels.length,
+			removed: removeRels.length,
+			conflicts: s.action === "conflict" || plan.policy === "keep-local" || plan.policy === "pin-local" ? (s.conflicts || []).length : 0,
+			unmanaged: false,
+			backedUp: backed.length > 0,
+			backupDir: backed.length ? path.join(backupRoot, stamp) : null
+		});
+	}
+	return {
+		targetSkillsDir,
+		stamp,
+		results
+	};
+}
+/** 便捷一站式同步（插件启动自动同步调用它） */
+function syncSkills(opts) {
+	if ((opts && opts.policy ? opts.policy : "keep-local") === "ai-merge") {
+		const out = applySkillSyncPlan(planSkillSync(Object.assign({}, opts, { policy: "keep-local" })), opts);
+		return Object.assign({}, out, { note: "ai-merge 策略不会自动覆盖本地修改，仅更新了无冲突文件；冲突项请在前端预览合并后确认写入。" });
+	}
+	return applySkillSyncPlan(planSkillSync(opts), opts);
+}
+/** 汇总当前各 Skill 的本地安装与冲突状态（供前端快照展示） */
+function inspectSkillStatus(opts) {
+	return planSkillSync(Object.assign({}, opts, { policy: "keep-local" })).skills.map((s) => ({
+		name: s.name,
+		action: s.action,
+		installed: s.exists && !s.unmanaged,
+		unmanaged: Boolean(s.unmanaged),
+		conflicts: (s.conflicts || []).map((c) => ({
+			relPath: c.relPath,
+			change: c.change
+		})),
+		pendingWrites: Object.keys(s.filesToWrite || {}).length,
+		message: s.message || ""
+	}));
+}
+/** 卸载仅由数说托管的文件（保留用户手改过的文件与非空目录，安全清理清单与空目录） */
+function uninstallManagedSkills(opts = {}) {
+	const targetSkillsDir = resolveSkillsDir(opts);
+	const backupRoot = opts.backupDir || defaultBackupDir();
+	const stamp = stampNow();
+	const removedSkills = [];
+	const keptUserFiles = [];
+	for (const name of MANAGED_SKILL_NAMES) {
+		const tDir = path.join(targetSkillsDir, name);
+		if (!fs.existsSync(tDir)) continue;
+		const manifest = readManagedManifest(tDir);
+		if (!manifest) continue;
+		const bakDir = path.join(backupRoot, stamp, name + ".uninstall");
+		fs.cpSync(tDir, bakDir, { recursive: true });
+		for (const rel of listRelativeFiles(tDir)) {
+			const full = path.join(tDir, rel);
+			const h = sha256Text(fs.readFileSync(full, "utf8"));
+			const prevH = manifest.files[rel];
+			const pinH = manifest.pinned && manifest.pinned[rel];
+			if (prevH && (h === prevH || h === pinH)) try {
+				fs.unlinkSync(full);
+			} catch {}
+			else keptUserFiles.push(name + "/" + rel);
+		}
+		const pruneEmpty = (sub) => {
+			const p = sub ? path.join(tDir, sub) : tDir;
+			if (!fs.existsSync(p)) return;
+			for (const ent of fs.readdirSync(p, { withFileTypes: true })) if (ent.isDirectory()) pruneEmpty(sub ? sub + "/" + ent.name : ent.name);
+			if (fs.readdirSync(p).length === 0) try {
+				fs.rmdirSync(p);
+			} catch {}
+		};
+		try {
+			fs.unlinkSync(path.join(tDir, MANIFEST_FILE));
+		} catch {}
+		pruneEmpty("");
+		removedSkills.push(name);
+	}
+	return {
+		removedSkills,
+		keptUserFiles
+	};
+}
+// src/skill-sync.ts
+const PLUGIN_SKILL_VERSION = "0.4.0";
+/** 定位打包内置的 skills 目录：兼容 tsdown 打包后的 lib/index.mjs（上级目录的 skills/）与源码 src/ 运行（上级目录 skills/） */
+function resolveBundledSkillsDir() {
+	const here = path.dirname(fileURLToPath(import.meta.url));
+	const candidates = [
+		path.resolve(here, "..", "skills"),
+		path.resolve(here, "skills"),
+		path.resolve(process.cwd(), "skills")
+	];
+	for (const c of candidates) if (fs.existsSync(path.join(c, "datavoice-insight", "SKILL.md"))) return c;
+	return candidates[0];
+}
+/** 自定义目标 skills 目录归一：允许直接传 skillsDir（用户覆盖）或走默认 ~/.agents/skills */
+function resolveTargetSkillsDir(customSkillsDir) {
+	if (customSkillsDir && String(customSkillsDir).trim()) return path.resolve(String(customSkillsDir).trim());
+	return resolveSkillsDir();
+}
+/** 默认安全自动同步（插件启动/开关触发）：policy="keep-local" 保留手改、只更新无冲突文件 */
+function runAutoSkillSync(opts) {
+	return syncSkills({
+		bundledSkillsDir: resolveBundledSkillsDir(),
+		targetSkillsDir: resolveTargetSkillsDir(opts?.targetSkillsDir),
+		pluginVersion: PLUGIN_SKILL_VERSION,
+		policy: opts?.policy || "keep-local",
+		forceTakeover: Boolean(opts?.forceTakeover),
+		...opts?.backupDir ? { backupDir: opts.backupDir } : {}
+	});
+}
+/** 查询当前 Skill 安装/冲突概览（供快照推送给前端展示徽标） */
+function querySkillStatus(opts) {
+	const targetSkillsDir = resolveTargetSkillsDir(opts?.targetSkillsDir);
+	try {
+		const list = inspectSkillStatus({
+			bundledSkillsDir: resolveBundledSkillsDir(),
+			targetSkillsDir
+		});
+		return {
+			targetSkillsDir,
+			skills: list,
+			conflictCount: list.reduce((acc, s) => acc + (s.conflicts ? s.conflicts.length : 0), 0),
+			unmanagedCount: list.filter((s) => s.unmanaged).length,
+			ok: true
+		};
+	} catch (e) {
+		return {
+			targetSkillsDir,
+			skills: [],
+			conflictCount: 0,
+			unmanagedCount: 0,
+			ok: false,
+			error: String(e?.message || e)
+		};
+	}
+}
+/** 非 AI 冲突策略立即执行（overwrite / pin-local / keep-local / takeover） */
+function applySkillPolicy(opts) {
+	const plan = planSkillSync({
+		bundledSkillsDir: resolveBundledSkillsDir(),
+		targetSkillsDir: resolveTargetSkillsDir(opts.targetSkillsDir),
+		pluginVersion: PLUGIN_SKILL_VERSION,
+		policy: opts.policy,
+		forceTakeover: Boolean(opts.forceTakeover)
+	});
+	if (Array.isArray(opts.skillNames) && opts.skillNames.length) {
+		const allow = new Set(opts.skillNames.map(String));
+		plan.skills = plan.skills.map((s) => allow.has(s.name) ? s : Object.assign({}, s, {
+			action: "up-to-date",
+			filesToWrite: {},
+			filesToRemove: [],
+			conflicts: []
+		}));
+	}
+	return applySkillSyncPlan(plan, opts.backupDir ? { backupDir: opts.backupDir } : {});
+}
+/** 卸载托管 skill（保留手改与非托管目录） */
+function runUninstallSkills(opts) {
+	return uninstallManagedSkills({
+		targetSkillsDir: resolveTargetSkillsDir(opts?.targetSkillsDir),
+		...opts?.backupDir ? { backupDir: opts.backupDir } : {}
+	});
+}
+const AI_PREVIEW_TTL_MS = 9e5;
+const globalPreviewStore = globalThis.__dvSkillMergePreviews || /* @__PURE__ */ new Map();
+globalThis.__dvSkillMergePreviews = globalPreviewStore;
+function extractFrontmatterBlock(md) {
+	const text = String(md || "").replace(/^\uFEFF/, "");
+	if (text.startsWith("---\n") || text.startsWith("---\r\n")) {
+		const lines = text.split(/\r?\n/);
+		let endIdx = -1;
+		for (let i = 1; i < lines.length; i++) if (lines[i].trim() === "---") {
+			endIdx = i;
+			break;
+		}
+		if (endIdx > 0) return {
+			fm: lines.slice(0, endIdx + 1).join("\n"),
+			body: lines.slice(endIdx + 1).join("\n").trim()
+		};
+	}
+	return {
+		fm: "",
+		body: text.trim()
+	};
+}
+function extractJsonObjectLoose(text) {
+	const t = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+	try {
+		return JSON.parse(t);
+	} catch {}
+	const i = t.indexOf("{");
+	const j = t.lastIndexOf("}");
+	if (i >= 0 && j > i) return JSON.parse(t.slice(i, j + 1));
+	throw new Error("AI 未返回合法 JSON 合并结果，请重试或改用其他冲突策略");
+}
+async function callHostLlmForText(ctx, systemPrompt, userPrompt, maxTokens = 16e3) {
+	const llmSvc = ctx?.get ? ctx.get("llm") : ctx?.llm;
+	const dmSvc = ctx?.get ? ctx.get("agentDefaultModel") : ctx?.agentDefaultModel;
+	if (!llmSvc || typeof llmSvc.stream !== "function") throw new Error("当前宿主未提供可用的模型服务（llm），无法使用 AI 合并。请选择「仅更新官方」或「保留我的修改」。");
+	let sel = dmSvc && typeof dmSvc.currentSelection === "function" ? dmSvc.currentSelection() : null;
+	if (!sel || !sel.provider || !sel.model) {
+		if (typeof llmSvc.listProviders === "function" && typeof llmSvc.listModels === "function") for (const pv of llmSvc.listProviders() || []) try {
+			const ms = await llmSvc.listModels(pv.id);
+			if (ms && ms.length > 0) {
+				sel = {
+					provider: pv.id,
+					model: ms[0].id
+				};
+				break;
+			}
+		} catch {}
+	}
+	if (!sel || !sel.provider || !sel.model) throw new Error("未找到可用的宿主默认模型");
+	let out = "";
+	const run = (async () => {
+		for await (const chunk of llmSvc.stream({
+			provider: sel.provider,
+			model: sel.model,
+			system: systemPrompt,
+			messages: [{
+				role: "user",
+				content: [{
+					type: "text",
+					text: userPrompt
+				}]
+			}],
+			temperature: .1,
+			maxTokens
+		})) {
+			const c = chunk;
+			if (c.type === "text" && typeof c.text === "string") out += c.text;
+			else if (c.type === "text-delta") {
+				if (c.delta && typeof c.delta.text === "string") out += c.delta.text;
+				else if (typeof c.text === "string") out += c.text;
+			} else if (c.type === "finish") {
+				const reason = c.reason;
+				if (reason?.kind === "error") throw new Error("模型调用失败：" + (reason.failure?.message || "unknown"));
+			}
+		}
+	})();
+	await Promise.race([run, new Promise((_, rej) => {
+		setTimeout(() => rej(/* @__PURE__ */ new Error("AI 合并模型调用超时（180s）")), 18e4).unref?.();
+	})]);
+	return out;
+}
+/**
+* 第一步：AI 生成合并预览（绝不写盘！只生成预览存内存并返回给用户查看）
+* skillName 指定某个冲突 skill；不传则只处理指定 relPaths 的冲突文件。
+*/
+async function previewAiSkillMerge(ctx, opts) {
+	const { skillName } = opts;
+	if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skillName)) throw new Error("非法 skill 名称");
+	const targetSkillsDir = resolveTargetSkillsDir(opts.targetSkillsDir);
+	const bundledDir = path.join(resolveBundledSkillsDir(), skillName);
+	const targetDir = path.join(targetSkillsDir, skillName);
+	const item = planSkillSync({
+		bundledSkillsDir: path.dirname(bundledDir),
+		targetSkillsDir,
+		policy: "keep-local",
+		pluginVersion: PLUGIN_SKILL_VERSION
+	}).skills.find((s) => s.name === skillName);
+	if (!item) throw new Error("未找到该内置 skill: " + skillName);
+	if (item.unmanaged) throw new Error("该目录不是数说托管目录（可能是你自行创建的同名目录），为防止误覆盖不支持直接 AI 合并；可先备份接管。");
+	const allConflicts = item.conflicts || [];
+	const targets = opts.relPaths && opts.relPaths.length ? allConflicts.filter((c) => opts.relPaths.includes(c.relPath)) : allConflicts;
+	if (!targets.length) throw new Error("当前该 Skill 没有需要合并的冲突文件");
+	const slice = targets.slice(0, 6);
+	const officialMap = /* @__PURE__ */ new Map();
+	for (const c of slice) officialMap.set(c.relPath, fs.existsSync(path.join(bundledDir, c.relPath)) ? fs.readFileSync(path.join(bundledDir, c.relPath), "utf8") : "(官方新版已删除此文件)");
+	const userPayload = slice.map((c) => ({
+		path: c.relPath,
+		changeType: c.change,
+		localContent: fs.existsSync(path.join(targetDir, c.relPath)) ? fs.readFileSync(path.join(targetDir, c.relPath), "utf8").slice(0, 3e4) : "(本地已删除)",
+		officialNewContent: officialMap.get(c.relPath).slice(0, 3e4)
+	}));
+	const parsed = extractJsonObjectLoose(await callHostLlmForText(ctx, [
+		"你是专业的方法论与提示词合并编辑。任务：把用户本地修改过的文件与官方新版本文件融合成一个更好的版本。",
+		"融合规则（必须遵守）：",
+		"1. 保留用户本地添加的专属经验、业务规则、阈值、案例、说明段落——除非它们与官方修复的严重错误直接矛盾；若矛盾以用户明确的个性化口径优先并在 rationale 说明。",
+		"2. 吸收官方新版新增的方法、修复、更清晰表述与结构改进。",
+		"3. 只返回 JSON，不要任何额外解释文字。JSON 结构：" + JSON.stringify({ files: [{
+			path: "相对路径（必须与输入完全一致）",
+			content: "完整文件内容（不是 diff，不要省略号）",
+			rationale: "一句话说明保留了用户什么、融合了官方什么"
+		}] }),
+		"4. 若输入是 SKILL.md，正文部分正常合并；代码只负责重贴 YAML frontmatter，所以 content 中不要包含 --- frontmatter --- 头部（直接输出正文 Markdown 即可）。",
+		"5. 若输入是 .mjs 脚本，content 必须返回完整可运行的 Node ESM 脚本（含原有 import 语句），绝不省略代码或用伪代码替代。"
+	].join("\n"), JSON.stringify(userPayload), 2e4));
+	if (!parsed || !Array.isArray(parsed.files)) throw new Error("AI 合并返回缺少 files 数组");
+	const byPath = /* @__PURE__ */ new Map();
+	for (const f of parsed.files) if (f && typeof f.path === "string" && typeof f.content === "string") byPath.set(f.path, {
+		content: f.content,
+		rationale: String(f.rationale || "")
+	});
+	const previewId = "mp_" + crypto.randomBytes(8).toString("hex");
+	const record = {
+		previewId,
+		skillName,
+		targetSkillsDir,
+		createdAt: Date.now(),
+		expiresAt: Date.now() + AI_PREVIEW_TTL_MS,
+		files: {}
+	};
+	const outFiles = [];
+	for (const c of slice) {
+		const got = byPath.get(c.relPath);
+		if (!got || got.content.trim().length < 20) continue;
+		let merged = got.content;
+		if (c.relPath === "SKILL.md") {
+			const officialFm = extractFrontmatterBlock(officialMap.get(c.relPath) || "").fm;
+			const stripped = extractFrontmatterBlock(got.content).body;
+			merged = (officialFm ? officialFm + "\n\n" : "") + stripped + "\n";
+		}
+		if (c.relPath.endsWith(".mjs")) {
+			const tmpCheck = path.join(os.tmpdir(), "dv-merge-check-" + crypto.randomBytes(4).toString("hex") + ".mjs");
+			try {
+				fs.writeFileSync(tmpCheck, merged, "utf8");
+				const chk = spawnSync(process.execPath, ["--check", tmpCheck], {
+					encoding: "utf8",
+					timeout: 1e4
+				});
+				if (chk.status !== 0) throw new Error("AI 合并后的脚本未通过 Node 语法检查，已阻止写入：" + (chk.stderr || "").slice(0, 200));
+			} finally {
+				try {
+					if (fs.existsSync(tmpCheck)) fs.unlinkSync(tmpCheck);
+				} catch {}
+			}
+		}
+		const curP = path.join(targetDir, c.relPath);
+		const expectedLocalHash = fs.existsSync(curP) ? sha256Text(fs.readFileSync(curP, "utf8")) : null;
+		const officialHash = officialMap.get(c.relPath) && officialMap.get(c.relPath) !== "(官方新版已删除此文件)" ? sha256Text(officialMap.get(c.relPath)) : null;
+		record.files[c.relPath] = {
+			mergedContent: merged,
+			expectedLocalHash,
+			officialHash,
+			rationale: got.rationale
+		};
+		const localContent = fs.existsSync(curP) ? fs.readFileSync(curP, "utf8") : "(本地文件已被删除)";
+		outFiles.push({
+			relPath: c.relPath,
+			localContent,
+			mergedContent: merged,
+			rationale: got.rationale
+		});
+	}
+	if (!outFiles.length) throw new Error("AI 未产出可用的合并内容，请重试或换用「保留我的修改 / 仅更新官方」");
+	for (const [k, v] of globalPreviewStore) if (v.expiresAt < Date.now()) globalPreviewStore.delete(k);
+	globalPreviewStore.set(previewId, record);
+	return {
+		previewId,
+		skillName,
+		files: outFiles
+	};
+}
+/**
+* 第二步：用户确认后落盘（CAS 校验 + 自动备份 + 原子写 + 更新托管基线）。
+*/
+function applyAiSkillMerge(opts) {
+	const rec = globalPreviewStore.get(opts.previewId);
+	if (!rec) throw new Error("合并预览不存在或已失效，请重新生成 AI 合并预览");
+	if (rec.expiresAt < Date.now()) {
+		globalPreviewStore.delete(opts.previewId);
+		throw new Error("合并预览已过期（15 分钟），请重新生成");
+	}
+	const targetDir = path.join(rec.targetSkillsDir, rec.skillName);
+	const acceptSet = Array.isArray(opts.acceptPaths) && opts.acceptPaths.length ? new Set(opts.acceptPaths) : new Set(Object.keys(rec.files));
+	const chosen = [];
+	for (const [relPath, f] of Object.entries(rec.files)) {
+		if (!acceptSet.has(relPath)) continue;
+		const curP = path.join(targetDir, relPath);
+		if ((fs.existsSync(curP) ? sha256Text(fs.readFileSync(curP, "utf8")) : null) !== f.expectedLocalHash) throw new Error("文件 " + relPath + " 在你预览合并期间又被修改过（CAS 保护中止）。请重新生成合并预览后再确认，避免覆盖你的最新修改。");
+		chosen.push({
+			relPath,
+			content: f.mergedContent,
+			officialHash: f.officialHash
+		});
+	}
+	if (!chosen.length) throw new Error("未勾选任何要写入的文件");
+	const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+	const backupRoot = opts.backupDir || path.join(os.homedir(), ".datavoice", "skill-backups");
+	for (const c of chosen) {
+		const curP = path.join(targetDir, c.relPath);
+		if (fs.existsSync(curP)) {
+			const dest = path.join(backupRoot, stamp, rec.skillName, c.relPath);
+			fs.mkdirSync(path.dirname(dest), { recursive: true });
+			fs.copyFileSync(curP, dest);
+		}
+	}
+	const manifestPath = path.join(targetDir, MANIFEST_FILE);
+	const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : {
+		managedBy: "data-voice",
+		schema: 1,
+		version: PLUGIN_SKILL_VERSION,
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		files: {},
+		pinned: {}
+	};
+	manifest.files = manifest.files || {};
+	if (manifest.pinned) for (const c of chosen) delete manifest.pinned[c.relPath];
+	for (const c of chosen) {
+		const isScript = c.relPath.startsWith("scripts/") && c.relPath.endsWith(".mjs");
+		writeTextAtomic(path.join(targetDir, c.relPath), c.content, isScript ? 493 : 420);
+		if (c.officialHash) manifest.files[c.relPath] = c.officialHash;
+		else delete manifest.files[c.relPath];
+	}
+	manifest.version = PLUGIN_SKILL_VERSION;
+	writeTextAtomic(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+	globalPreviewStore.delete(opts.previewId);
+	return {
+		ok: true,
+		writtenPaths: chosen.map((c) => c.relPath),
+		skillName: rec.skillName
+	};
+}
+export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, PLUGIN_SKILL_VERSION, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, applyAiSkillMerge, applySkillPolicy, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, previewAiSkillMerge, probeSource, probeSourceTables, qualifyBareTablesInSql, querySkillStatus, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveBundledSkillsDir, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, resolveTargetSkillsDir, ruleTargetDescription, runAutoSkillSync, runSourceProbeCheck, runUninstallSkills, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };

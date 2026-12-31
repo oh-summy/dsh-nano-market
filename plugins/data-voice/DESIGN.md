@@ -1,6 +1,6 @@
 # DataVoice 数说 · 技术设计文档（唯一技术事实源）
 
-> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.3.2`。
+> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.4.0`。
 
 ## 1. 术语与层级职责
 
@@ -156,7 +156,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 | `remove_table` | `tableId` | 删除该表磁盘档案目录（源数据不动），写入 `params.excludedTables` 防止后台探测自动加回，若有 `tables` 白名单则同步剔除；返回 `{ removed }` |
 | `ai_parse` | `text`、`instruction?`、`useSchema?`、`overviewOnly?`（前端另传 `aiTag` 仅供前端区分加载态） | 按档案对象加 `aiParseInflight` 防并发锁；调用默认模型解析后只写入 `pending`；`overviewOnly: true` 时强制只产 `update_overview` 提案、丢弃全部规则输出；写 `profileNotice` 并返回 `{ overviewProposal, ruleProposals, skipped, message }` |
 
-其它 volatile 配置字段（`Config` 中 `.volatile()` 字段）：`sources`（源注册表）、`scanNonce`（本地库扫描）、`probeSourceId`/`probeTableKey`/`probeNonce`（源表扫描或单表/全源刷新）、`resolveUrl`/`resolveNonce`（链接识别）、`previewCandidate`/`previewNonce`（添加页候选预览：`previewCandidate` JSON 为 `{ kind, params, tableId? }`。不传 `tableId` 走 `buildCandidatePreview`：快照 `candidatePreview.allTables` 返回源内全部表名轻量清单（上限 1000 张），`tables` 仍只预拉首屏最多 6 张样本保证速度；传 `tableId` 走单表按需分支 `buildCandidateTableSample`：只采样这一张表的 5 行样本与列名，在 `key` 与当前 `candidatePreview.key` 一致时合并进 `tables`（最多保留最近 60 张）并写入 `candidatePreview.lastLoadedTable`（含可选 `error`）供前端清除 loading 或展示重试。前端左栏固定工具栏与表名搜索框 + 内部滚动渲染 `allTables`，BQ 勾选默认全部 `null`，子集勾选序列化进 `params.tables`）、`fsAction`/`fsParam`/`fsNonce`（飞书引导）、`credAction`/`credNonce`（凭据设置动作）、`queryTemplate`（提问模板 JSON 字符串，持久化到配置且进快照）、`tagPresets`（业务预设标签 JSON 字符串数组，空串=未自定义用内置 10 个，`'[]'`=用户清空预设，进快照供添加页与设置弹窗读取）。此外源的新增/删除/标签修改统一走 `sourceConfigAction`/`sourceConfigNonce`（`.volatile()`）指令由后端 `handleSourceConfigAction` 经进程内 `sourceActionChain` Promise 链严格串行（上一条的持久化与单次 `sync()` 快照原子写出全部完成后才执行下一条）调用 `store.addSource`/`removeSource`/`updateSources` 并回写 `sourceActionNotice`——**绝不从快照 `index.sources`（已剔除 password 等字段的脱敏 `params`）回写 `config.sources`**，防止添加/删除源或改标签时静默抹掉数据库密码；支持 `add_source` / `delete_source` / `update_source_tags` / `rename_source_tag` 四种指令。
+其它 volatile 配置字段（`Config` 中 `.volatile()` 字段）：`sources`（源注册表）、`scanNonce`（本地库扫描）、`probeSourceId`/`probeTableKey`/`probeNonce`（源表扫描或单表/全源刷新）、`resolveUrl`/`resolveNonce`（链接识别）、`previewCandidate`/`previewNonce`（添加页候选预览：`previewCandidate` JSON 为 `{ kind, params, tableId? }`。不传 `tableId` 走 `buildCandidatePreview`：快照 `candidatePreview.allTables` 返回源内全部表名轻量清单（上限 1000 张），`tables` 仍只预拉首屏最多 6 张样本保证速度；传 `tableId` 走单表按需分支 `buildCandidateTableSample`：只采样这一张表的 5 行样本与列名，在 `key` 与当前 `candidatePreview.key` 一致时合并进 `tables`（最多保留最近 60 张）并写入 `candidatePreview.lastLoadedTable`（含可选 `error`）供前端清除 loading 或展示重试。前端左栏固定工具栏与表名搜索框 + 内部滚动渲染 `allTables`，BQ 勾选默认全部 `null`，子集勾选序列化进 `params.tables`）、`fsAction`/`fsParam`/`fsNonce`（飞书引导）、`credAction`/`credNonce`（凭据设置动作）、`queryTemplate`（提问模板 JSON 字符串，持久化到配置且进快照）、`tagPresets`（业务预设标签 JSON 字符串数组，空串=未自定义用内置 10 个，`'[]'`=用户清空预设，进快照供添加页与设置弹窗读取）、`skillTargetDir`（自定义分析 Skill 目标 skills 目录，空串用默认 `DSH_AGENTS_HOME/skills` 或 `~/.agents/skills`）、`skillAction`/`skillNonce`（分析 Skill 指令通道：JSON `{ action, policy?, skillName?, skillNames?, previewId?, acceptPaths?, forceTakeover?, targetDir? }`，支持 `sync` / `apply-policy` / `preview-ai-merge` / `apply-ai-merge` / `uninstall`，经 `settings/document-updated` 监听独立派发，不占用 `handleProfileAction`）、`starterCards`（快捷卡片配置 JSON 数组字符串，最多 12 张，持久化进快照）。非 volatile 布尔配置：`skillAutoSync`（默认 `true`，插件启动与配置变更时自动把内置 Skill 同步到目标 skills 目录）与 `starterCardsEnabled`（默认 `true`，新建会话起始卡片开关）。此外源的新增/删除/标签修改统一走 `sourceConfigAction`/`sourceConfigNonce`（`.volatile()`）指令由后端 `handleSourceConfigAction` 经进程内 `sourceActionChain` Promise 链严格串行（上一条的持久化与单次 `sync()` 快照原子写出全部完成后才执行下一条）调用 `store.addSource`/`removeSource`/`updateSources` 并回写 `sourceActionNotice`——**绝不从快照 `index.sources`（已剔除 password 等字段的脱敏 `params`）回写 `config.sources`**，防止添加/删除源或改标签时静默抹掉数据库密码；支持 `add_source` / `delete_source` / `update_source_tags` / `rename_source_tag` 四种指令。
 
 ## 7. 原生 Skill、渐进式找表与 @ 预读注入
 
@@ -248,6 +248,30 @@ AI 材料解析（`profile-parse.ts`）补充：单次粘贴资料上限 **24000
 - 工作区选择：顶部按 `workspaces.list` 的 `updatedAt` 实时排序展示最近 3 个工作区胶囊 + 「默认工作区」+「+ 选择文件夹新建工作区」。文件夹选择器通过 `list_workspace_dirs` 浏览目录（快捷入口、上级目录、radio 选中子目录、「打开」进入），点「使用此文件夹作为工作区」调用客户端 `workspaces.create({ path })` 注册并选中该工作区（若已是工作区则直接使用），不创建同名随意文件夹。
 - 对话列表：筛选当前选中工作区 `cwd` 匹配、非 `blank`、`origin !== 'subagent'` 且无 `parentId` 的会话，批量调用客户端 `sessions.refreshProjections(id)` 拉取真实标题（过滤仍无标题的空会话及 `note-taker` 内部会话），最多展示 12 个。严格单选（存 `sessionId` 字符串，以 `s.sessionId || s.id` 取值）：选已有会话时主按钮为「在此对话中继续提问」，否则「开始提问（新建对话）」。
 - 发送流程 `launch`：新建会话调用客户端会话管理器 **`sessions.create({ workspaceId })`**（返回字符串 `sessionId` 并同步登记本地占位，避免底层 `remote.session.create` 未同步本地列表导致的 `sessions.retain: unknown session` 报错），再经 **`sessions.using(sid, { source: 'dataVoiceQuery', facets: { conversation: true } }, ref => ref.binding.session.prompt(content, 'queue'))`** 等待会话打开就绪后发送消息，最后 `uiWorkspace.openSession(sid)`（失败时 `sessions.refresh()` 后重试）切到会话并关闭弹窗。
+
+### 9.5 独立分析 Skill 与起始快捷卡片（0.4.0 新增契约）
+
+**独立分析 Skill（3 个，标准 Agent Skills 规范）**
+
+- 唯一事实源位于包内 `skills/`（随 npm 包 `files` 发布，包含 `datavoice-processing`、`datavoice-analysis`、`datavoice-insight`）。三者不在插件运行时通过 `ctx.skills.register` 注册（避免运行时 rank=250 抢占文件版 rank=500 导致文件更新不生效），而是物化为 `<目标 skills 目录>/<skill-name>/SKILL.md` + `references/` + `scripts/` 文件，依赖 DSH 原生文件技能 watcher 自动发现与热重载。
+- 目标 skills 目录解析优先级：`skillTargetDir` 或动作入参 `targetDir` > 环境变量 `DSH_AGENTS_HOME` + `skills` > `~/.agents/skills`。
+- 同步引擎位于 `scripts/skill-sync-core.mjs`（零第三方依赖纯 ESM，同时被插件后端 `src/skill-sync.ts` 与独立一键 CLI `scripts/datavoice-skills.mjs` 复用）：
+  - 每个已托管 skill 目录内含 `.datavoice-managed.json`（`managedBy: "data-voice"`），记录上次写入的官方文件 SHA-256 基线 `files` 与本地固定 `pinned` 状态。
+  - 三方哈希对比：仅用户改 → 保留不提示；仅官方改 → 自动更新；双方都改 → 冲突（`keep-local` 默认保留本地并在快照 `skillStatus.skills[].conflicts` 返回待决列表；`overwrite` 备份后覆盖为官方；`pin-local` 记录 `{ localHash, officialHash }` 固定本地并在官方再次修改前静默）。
+  - 非托管同名目录（已存在但无本插件托管清单）绝不覆盖或删除（返回 `blocked-unmanaged`），仅在显式 `forceTakeover: true` 时先整目录备份再接管。
+  - 卸载（`uninstallManagedSkills` / CLI `--uninstall`）只删除哈希仍等于官方基线的托管文件，用户手改或自建文件一律保留并先整目录备份。
+- AI 合并冲突流程（后端 `src/skill-sync.ts`）：
+  1. `preview-ai-merge`：只读收集冲突文件本地内容与新官方内容，调用宿主 `llm.stream` + `agentDefaultModel.currentSelection()` 生成合并文本；`SKILL.md` 的 frontmatter 强制采用官方新版原样重贴（AI 只产正文），`.mjs` 脚本强制经 `node --check` 语法检查。**此阶段绝不写入任何 skill 文件**。
+  2. 预览内容原子写入 `<dataDir>/skill-merge-preview.json`，经与 `index.json` 同源的只读鉴权路由 `/plugins/data-voice/skill-merge-preview.json` 提供给前端弹窗；元信息（`previewId` 等）随快照 `skillMergePreviewMeta` 下发。
+  3. 前端左右双栏展示本地版与融合版、支持按文件勾选；用户点「确认写入」发 `apply-ai-merge` 指令（带 `previewId` 与 `acceptPaths`）。后端校验预览未过期（15 分钟 TTL）并对每个勾选文件做 **CAS 哈希校验**（磁盘当前哈希必须等于预览时记录的 `expectedLocalHash`，否则整批中止不部分写入），先备份再原子写入并把该文件基线哈希更新为当前官方哈希、清除对应 `pinned`。
+- 独立 CLI `scripts/datavoice-skills.mjs`：单文件零依赖；纯 Node `zlib` + 自研 ustar/PAX/longname tar 解析器（跨平台无需系统 tar）；默认从 npm registry 拉取 `@oh-summy/data-voice` 正式版（`--version` 指定精确版本、`--ref` 拉 GitHub 指定引用），只解出 `package/skills/` 与 `package/scripts/skill-sync-core.mjs` 后动态 import 该包对应版本的同步核心执行同步——保证任何时刻 CLI 的同步规则都与目标 skill 版本一致。
+
+**新建会话快捷卡片（`conversation.input.dock` 插槽）**
+
+- 插槽注册：`name: "conversation.input.dock"`、`id: "datavoice-starter-cards"`、`scope: "session"`（位于输入框上方整宽）。组件 props 使用宿主注入的 `inputActions.setDraft`（「编辑」按钮：只填入草稿不发送）与 `sessionId`；「直接查询」按钮复用客户端会话服务 `ctx.get("sessions")`（有当前 `sessionId` 时走 `sessions.using` 发送，否则用 `sessions.create` 创建并发送后 `uiWorkspace.openSession`）。
+- 发送文本格式：`<提示词正文>\n\n数据表引用：<data_source sourceId="..." [tableId="..."] label="..." />`（多个引用标签空格分隔），与 `QuerySessionModal` 完全一致，宿主 `agent/pre-step` 预读链路原生识别。
+- 布局纯函数 `client-src/starter-layout.mjs`（构建时内联进 `lib/client.js`）：`layoutStarterRowSizes(n, maxPerRow)` 按「最少行数 + 行内均衡」计算每行张数（宽屏 maxPerRow=4 时 6→[3,3]、8→[4,4]、9→[3,3,3]、12→[4,4,4]）；窄屏按容器宽度降为 maxPerRow=3（<920px）或 2（<600px）。
+- 开关契约：`starterCardsEnabled === false` 或卡片数组为空时组件直接 `return null`（DOM 中不渲染任何卡片、占位条或折叠入口）；重新开启入口在侧边栏「数据源 → 设置 → 快捷卡片」。
 
 ## 10. 兼容附录（历史包袱，不作为现行规范）
 

@@ -40,3 +40,4 @@ export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSour
 export { TraceTracker, evaluateBacktrackAtTurnEnd } from "./trace-backtrack.js";
 export { ensureBuiltinSamplesSeeded } from "./builtin-samples.js";
 export { sanitizeParamsForSnapshot, buildIndexSnapshot, writeIndexSnapshots } from "./snapshot.js";
+export { runAutoSkillSync, querySkillStatus, applySkillPolicy, previewAiSkillMerge, applyAiSkillMerge, runUninstallSkills, resolveBundledSkillsDir, resolveTargetSkillsDir, PLUGIN_SKILL_VERSION } from "./skill-sync.js";
