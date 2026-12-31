@@ -5444,12 +5444,24 @@ function sessionIdOfAgent(agent) {
 	const sess = a.session;
 	return normKey(sess && sess.id || a.sessionId || "");
 }
-function runWithSessionRuleLock(sessionId, fn) {
+/**
+* 按会话串行执行规则查重与 deferContext。
+* 带过期令牌 guard：若临界区超时让调用方先行返回数据结果，后台尚未结束的迟到 fn 会在提交副作用前检查 guard.isExpired() 并放弃执行，
+* 绝不往已结束收集的工具上下文里 deferContext、也不污染账本（规则留给后续查询自愈补发，宁重复勿漏发）。
+*/
+function runWithSessionRuleLock(sessionId, fn, opts) {
 	const key = normKey(sessionId) || "__anon__";
-	const next = (locks.get(key) || Promise.resolve()).catch(() => void 0).then(fn);
+	const timeoutMs = opts && opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : LOCK_TIMEOUT_MS;
+	const prev = locks.get(key) || Promise.resolve();
+	let expired = false;
+	const guard = { isExpired: () => expired };
+	const next = prev.catch(() => void 0).then(() => fn(guard));
 	next.catch(() => void 0);
 	const raced = new Promise((resolve, reject) => {
-		const timer = setTimeout(() => reject(/* @__PURE__ */ new Error("data-voice rule lock critical-section timeout")), LOCK_TIMEOUT_MS);
+		const timer = setTimeout(() => {
+			expired = true;
+			reject(/* @__PURE__ */ new Error("data-voice rule lock critical-section timeout"));
+		}, timeoutMs);
 		if (typeof timer.unref === "function") timer.unref();
 		next.then((v) => {
 			clearTimeout(timer);
@@ -5934,15 +5946,15 @@ function makeQueryTool(deps) {
 				const canDefer = hasParent && typeof execCtx.deferContext === "function";
 				const sessionId = sessionIdOfAgent(execCtx && execCtx.agent);
 				if (canDefer) {
-					const runRuleInject = async () => {
+					const runRuleInject = async (guard = { isExpired: () => false }) => {
 						const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
 						const ledger = sessionId ? getSessionRuleLedger(sessionId) : /* @__PURE__ */ new Set();
 						const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
-						if (missing.text) {
-							await execCtx.deferContext(buildRuleDeferMessage(missing.text));
-							for (const k of missing.addedKeys || []) ledger.add(k);
-							r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
-						}
+						if (!missing.text || guard.isExpired()) return;
+						await execCtx.deferContext(buildRuleDeferMessage(missing.text));
+						if (guard.isExpired()) return;
+						for (const k of missing.addedKeys || []) ledger.add(k);
+						r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
 					};
 					if (sessionId) await runWithSessionRuleLock(sessionId, runRuleInject);
 					else await runRuleInject();
@@ -11728,7 +11740,10 @@ function renderProfileRulesText(p, label) {
 	out.push("### " + label);
 	const ov = p.overview;
 	if (ov) out.push("- 概述：" + (ov.summary || "") + "；适用场景：" + (ov.when_to_use || "") + (ov.when_not_to_use ? "；不适用：" + ov.when_not_to_use : ""));
-	if (Array.isArray(p.rules) && p.rules.length) for (const r of p.rules) out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + r.content + (r.sql ? "（参考 SQL：" + r.sql + "）" : ""));
+	if (Array.isArray(p.rules) && p.rules.length) for (const r of p.rules) {
+		const casesSuffix = Array.isArray(r.cases) && r.cases.length ? "；取值对照：" + r.cases.map((c) => String(c && c.scene || "") + "=[" + (c && c.values || []).join("/") + "]").join("；") : "";
+		out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + r.content + casesSuffix + (r.sql ? "（参考 SQL：" + r.sql + "）" : ""));
+	}
 	else out.push("- （暂无已批准正式规则）");
 	return out.join("\n");
 }
@@ -11768,7 +11783,7 @@ async function buildDataSourceContextPayload(store, refs, tenant) {
 				if (tProf && (tProf.rules.length || tProf.overview_status === "ready")) {
 					lines.push(tRuleText);
 					lines.push("");
-					deliveredKeys.add("tbl:" + cfg.id + ":" + r.tableId);
+					if (tProf.rules.length > 0) deliveredKeys.add("tbl:" + cfg.id + ":" + r.tableId);
 				}
 				const rows = await adapter.sampleRows(cfg, r.tableId, 10);
 				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));

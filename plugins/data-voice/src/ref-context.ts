@@ -68,7 +68,8 @@ function renderProfileRulesText(p: import('./profile.js').DataProfile | null, la
   }
   if (Array.isArray(p.rules) && p.rules.length) {
     for (const r of p.rules) {
-      out.push('- 规则 #' + r.rules_id + '【' + (r.kind || '业务规则') + '】' + r.rules_name + '：' + r.content + (r.sql ? ('（参考 SQL：' + r.sql + '）') : ''));
+      const casesSuffix = (Array.isArray(r.cases) && r.cases.length) ? ('；取值对照：' + r.cases.map((c: any) => String((c && c.scene) || '') + '=[' + (((c && c.values) || []) as string[]).join('/') + ']').join('；')) : '';
+      out.push('- 规则 #' + r.rules_id + '【' + (r.kind || '业务规则') + '】' + r.rules_name + '：' + r.content + casesSuffix + (r.sql ? ('（参考 SQL：' + r.sql + '）') : ''));
     }
   } else {
     out.push('- （暂无已批准正式规则）');
@@ -111,7 +112,7 @@ async function buildDataSourceContextPayload(store: DataVoiceStore, refs: Parsed
         if (tProf && (tProf.rules.length || tProf.overview_status === 'ready')) {
           lines.push(tRuleText);
           lines.push('');
-          deliveredKeys.add('tbl:' + cfg.id + ':' + r.tableId);
+          if (tProf.rules.length > 0) deliveredKeys.add('tbl:' + cfg.id + ':' + r.tableId);
         }
         // 3) 附少量样本供格式参考（控制行数避免诱导 AI 跳规则直接心算）
         const rows = await adapter.sampleRows(cfg, r.tableId, 10);

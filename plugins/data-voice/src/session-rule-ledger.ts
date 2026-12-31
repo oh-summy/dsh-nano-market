@@ -50,13 +50,23 @@ export function sessionIdOfAgent(agent: unknown): string {
   return normKey((sess && sess.id) || a.sessionId || "");
 }
 
-export function runWithSessionRuleLock<T>(sessionId: unknown, fn: () => Promise<T>): Promise<T> {
+export interface RuleLockGuard { isExpired: () => boolean }
+
+/**
+ * 按会话串行执行规则查重与 deferContext。
+ * 带过期令牌 guard：若临界区超时让调用方先行返回数据结果，后台尚未结束的迟到 fn 会在提交副作用前检查 guard.isExpired() 并放弃执行，
+ * 绝不往已结束收集的工具上下文里 deferContext、也不污染账本（规则留给后续查询自愈补发，宁重复勿漏发）。
+ */
+export function runWithSessionRuleLock<T>(sessionId: unknown, fn: (guard: RuleLockGuard) => Promise<T>, opts?: { timeoutMs?: number }): Promise<T> {
   const key = normKey(sessionId) || "__anon__";
+  const timeoutMs = (opts && opts.timeoutMs && opts.timeoutMs > 0) ? opts.timeoutMs : LOCK_TIMEOUT_MS;
   const prev = locks.get(key) || Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
+  let expired = false;
+  const guard: RuleLockGuard = { isExpired: () => expired };
+  const next = prev.catch(() => undefined).then(() => fn(guard));
   next.catch(() => undefined);
   const raced = new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("data-voice rule lock critical-section timeout")), LOCK_TIMEOUT_MS);
+    const timer = setTimeout(() => { expired = true; reject(new Error("data-voice rule lock critical-section timeout")); }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
     next.then(
       (v) => { clearTimeout(timer); resolve(v); },

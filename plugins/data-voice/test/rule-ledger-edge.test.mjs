@@ -86,6 +86,28 @@ test("非 PTC 超预算溢出的表不被误记账；超大单块规则在 PTC �
   assert.ok(getSessionRuleLedger(ptcSid).has(ruleKeyTable(sourceId, "t2")));
 });
 
+test("P1-1 僵尸临界区防护：迟到的慢任务在超时后绝不 deferContext 也不写账本，后续查询干净补发一次", async () => {
+  const { runWithSessionRuleLock: withLock, getSessionRuleLedger: getL, ruleKeyTable: keyT } = await import("../lib/internal.mjs");
+  const sid = "zombie-critical-section-test";
+  const ledger = getL(sid);
+  const sink = [];
+  const fakeDefer = (key) => { sink.push(key); ledger.add(key); };
+  // 模拟 AGNES P1-1 最小复现：任务 A 的 I/O 耗时 350ms 但锁超时只有 100ms
+  const runInjectWithSlowIo = (ioDelayMs, lockTimeoutMs) => withLock(sid, async (guard) => {
+    await new Promise((r) => setTimeout(r, ioDelayMs));
+    if (guard.isExpired()) return; // 超时令牌检查：迟到任务放弃副作用
+    fakeDefer("tbl:S:T");
+  }, { timeoutMs: lockTimeoutMs });
+
+  await assert.rejects(runInjectWithSlowIo(350, 100), /timeout/);
+  // 模拟 B 在锁超时释放后立即查询（此时 A 的 350ms 慢 I/O 还未完成）
+  await runInjectWithSlowIo(5, 500);
+  // 等过 A 原本的 350ms 完成点，验证迟到的 A 没有重复 defer 也没有污染账本
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(sink.length, 1, "迟到的 A 绝不在超时后补执行 deferContext（只应有一次有效下发），实际 " + sink.length);
+  assert.ok(ledger.has(keyT("S", "T")));
+});
+
 
 test("匿名空 sessionId 返回互相隔离的独立账本（绝不共享全局匿名桶）", () => {
   const a = getSessionRuleLedger("");
@@ -119,7 +141,7 @@ test("真 LRU 淘汰：被 touch 的活跃老会话不被淘汰，最久未用�
 
 test("锁临界区超时自愈：前一次 fn 异常挂起超时释放后，同一会话后续锁调用正常执行", async () => {
   const sid = "lock-timeout-recovery-sess";
-  await assert.rejects(runWithSessionRuleLock(sid, () => new Promise((resolve) => { const t = setTimeout(resolve, 8000); if (t.unref) t.unref(); })), /timeout/);
+  await assert.rejects(runWithSessionRuleLock(sid, () => new Promise((resolve) => { const t = setTimeout(resolve, 8000); if (t.unref) t.unref(); }), { timeoutMs: 120 }), /timeout/);
   const t0 = Date.now();
   const v = await runWithSessionRuleLock(sid, async () => 42);
   assert.equal(v, 42, "超时释放后新任务正常拿到返回值");
@@ -141,4 +163,31 @@ test("预读快照幂等与异常保护：listSources 抛错时仍写兜底 mark
   const out2 = await expandDataSourceInMessages([out1[0], { id: "sr", role: "user", source: { kind: "plugin:system-reminder" }, content: [{ type: "text", text: "reminder" }] }, out1[1]], store, "default", (keys) => deliveredSets.push(keys));
   assert.equal(deliveredSets.length, 0, "二次展开仍零记账（幂等守卫识别已展开快照）");
   assert.equal(listCalls, 1, "二次展开没有重复调用 listSources");
+});
+
+test("普适不变量所见即所记：预读交付账本包含的表键，其正文与 cases 枚举值全部真实在快照文本中", async (t) => {
+  const dir = useTempDir(t);
+  const dbPath = path.join(dir, "enum.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE members (id INTEGER, tier TEXT)");
+  db.exec("INSERT INTO members VALUES (1, '黑钻会员')");
+  db.close();
+  const store = new DataVoiceStore(dir);
+  const sourceId = "enum_src";
+  await store.addSource({ id: sourceId, kind: "sqlite", name: "枚举源", visibility: "personal", owner: "u", params: { dbPath }, createdAt: "" });
+  await store.upsertSchemaSnapshot("default", { sourceId, tableId: "members", sourceKind: "sqlite", schema: { columns: [{ name: "tier", type: "TEXT" }], fetchedAt: new Date().toISOString() } });
+  await store.approveRule("default", { sourceId, tableId: "members", sourceKind: "sqlite", direct: { action: "add_rule", kind: "枚举场景", rules_name: "会员等级枚举", content: "tier 取值含义见对照", cases: [{ scene: "顶级", values: ["黑钻会员-CASE-ONLY-TOKEN"] }], rationale: "测试验证预读快照渲染 cases 枚举对照避免账本误记漏发", category_check: "must_write" } });
+  const { expandDataSourceInMessages, buildOfflineMissingRules } = await import("../lib/internal.mjs");
+  let delivered = new Set();
+  const xmlTag = '<data_source sourceId="enum_src" tableId="members" label="members"/>';
+  const msgs = [{ id: "u1", role: "user", source: { kind: "user" }, content: [{ type: "text", text: xmlTag + " 查等级" }] }];
+  const out = await expandDataSourceInMessages(msgs, store, "default", (keys) => { delivered = new Set(keys); });
+  const allText = out.map((m) => (m.content || []).map((b) => b.text || "").join("\n")).join("\n");
+  assert.ok(delivered.has(ruleKeyTable("enum_src", "members")), "预读应把 members 规则键记入 deliveredKeys");
+  assert.ok(allText.includes("黑钻会员-CASE-ONLY-TOKEN"), "预读快照文本必须包含 cases 里的枚举值：" + allText);
+  const cfg = (await store.listSources())[0];
+  const missingIfNotPreloaded = await buildOfflineMissingRules(store, "default", cfg, { sql: "SELECT * FROM members" }, new Set());
+  assert.ok(missingIfNotPreloaded.text.includes("黑钻会员-CASE-ONLY-TOKEN"), "未预读时 offline 补注也包含 cases 枚举值");
+  const missingIfPreloaded = await buildOfflineMissingRules(store, "default", cfg, { sql: "SELECT * FROM members" }, delivered);
+  assert.equal(missingIfPreloaded.text, "", "已预读且已交付完整规则时不重复补注");
 });

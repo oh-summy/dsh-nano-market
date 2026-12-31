@@ -31,7 +31,7 @@ If you simply say "Check this month's sales by channel" without naming a table, 
 1. Extract 2–5 core business keywords and call the lightweight overview tool to recall top candidate summaries ranked by keyword relevance (returning a clear zero-hit signal rather than dumping everything);
 2. Pick the 2–3 closest candidates and read their full profile rules in one batched call to compare them, applying source-level rules alongside;
 3. When needed, run a single batched read-only SQL call to verify candidates against real sample rows;
-4. When ambiguity arises (matching an Ask-First Rule), **ask you first** (e.g., "Should sales include unpaid orders? For which month?") before computing with formulas, enum mappings, join rules, and reference SQL.
+4. **Strict, non-disruptive Ask-First rules**: AI asks a brief clarification only when the question truly lacks a key statistical target (e.g. a bare "how is business doing?" with no time window) and strictly matches the rule's trigger scenario. When you have already given a clear metric, time range, or dimension, AI **computes the full result directly under the profile's default definition and states the assumption in one line at the end** — no multiple-choice questionnaires and no unsolicited rule-proposal upsells.
 All querying goes through read-only tools rather than poking around underlying storage paths. SQLite, PostgreSQL, MySQL, BigQuery, and ClickHouse all support native read-only SQL pushdown for exact full-table results; non-SQL sources load a bounded sample into a one-off in-memory database with explicit sample-scope labels.
 
 ### 5. Knowledge Capture and Approval: AI Proposes, You Approve (Skill: datavoice-rules-archive)

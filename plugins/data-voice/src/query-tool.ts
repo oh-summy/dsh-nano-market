@@ -388,15 +388,16 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
           // ① 只走本地离线增量规则构建（零 adapter.listTables 远端网络开销、毫秒级完成）；
           // ② 用官方 exec.deferContext 把本次新增、尚未下发过的规则随外层 run_code 结果一起送达模型（不多跑一轮 LLM）；
           // ③ 不再往返回对象塞全量 r.rulesContext，避免模型 inspect(r) 时把已下发过的全量规则二次倒回上下文。
-          const runRuleInject = async () => {
+          const runRuleInject = async (guard: { isExpired: () => boolean } = { isExpired: () => false }) => {
             const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
             const ledger = sessionId ? getSessionRuleLedger(sessionId) : new Set<string>();
             const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
-            if (missing.text) {
-              await execCtx.deferContext(buildRuleDeferMessage(missing.text));
-              for (const k of (missing.addedKeys || [])) ledger.add(k);
-              r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
-            }
+            // 超时后迟到的任务（僵尸临界区）直接放弃，不 deferContext 也不记账，确保后续查询自愈补发
+            if (!missing.text || guard.isExpired()) return;
+            await execCtx.deferContext(buildRuleDeferMessage(missing.text));
+            if (guard.isExpired()) return;
+            for (const k of (missing.addedKeys || [])) ledger.add(k);
+            r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
           };
           if (sessionId) await runWithSessionRuleLock(sessionId, runRuleInject);
           else await runRuleInject();
