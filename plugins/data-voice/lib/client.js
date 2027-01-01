@@ -5071,7 +5071,7 @@ function DataVoiceStarterCardEditor(props) {
       return h("div", { style: { border: "1px solid rgba(15,23,42,0.08)", borderRadius: "10px", padding: "10px 12px", background: "#fbfcfd", display: "flex", flexDirection: "column", gap: "10px" } },
         h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "12px" } },
           h("div", { style: { display: "flex", flexDirection: "column", gap: "4px" } },
-            h("span", { style: { fontSize: "11.5px", color: "#64748b", fontWeight: 600 } }, "浅色配色（即点即选）"),
+            h("span", { style: { fontSize: "11.5px", color: "#64748b", fontWeight: 600 } }, "配色方案（原生/纯白/浅色）"),
             h("div", { style: { fontSize: "11px", color: pal.accent } }, pal.label)
           ),
           h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1, minWidth: "220px" } },
