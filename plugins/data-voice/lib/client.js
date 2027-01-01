@@ -6040,7 +6040,8 @@ function DataVoiceStarterPanel(props) {
   const blankFromHook = hasUseSession ? props.useSession((s) => Boolean(s && s.blank)) : undefined;
   const blankFromProp = props.session && typeof props.session.blank === "boolean" ? Boolean(props.session.blank) : undefined;
   const isBlankSession = blankFromHook !== undefined ? blankFromHook : (blankFromProp !== undefined ? blankFromProp : true);
-  const currentSessionKey = String(props.sessionId || (props.session && props.session.id) || "__blank_session__");
+  const sessionHookId = hasUseSession ? props.useSession((s) => s && (s.sessionId || s.id)) : undefined;
+  const currentSessionKey = String((props.session && (props.session.sessionId || props.session.id)) || props.sessionId || sessionHookId || "__blank_session__");
   const isSessionCollapsed = collapsedFor !== null && collapsedFor === currentSessionKey;
 
   const enabled = enabledLocal !== null ? enabledLocal : (index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : true);

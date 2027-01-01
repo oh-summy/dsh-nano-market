@@ -320,7 +320,7 @@ test('深度渲染 5：起始页三按钮语义——折叠仅当前会话生效
     }));
   }
   let currentSid = 'session-A';
-  const propsFor = (sid) => ({ sessionId: sid, session: { blank: true } });
+  const propsFor = (sid) => ({ session: { blank: true, sessionId: sid } }); // 模拟真实宿主 zone 只传 session 对象（含 sessionId），不传顶层 props.sessionId
   const renderSid = (sid) => { currentSid = sid; return renderer.render(() => renderer.ReactShim.createElement(H, propsFor(currentSid))); };
 
   // 等待初始 loadIndex 拉取快照
