@@ -409,8 +409,34 @@ function DataVoiceStarterPanel(props) {
   const [busyId, setBusyId] = React.useState("");
   const [toast, setToast] = React.useState("");
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const refreshSeqRef = React.useRef(0);
+  const localSaveGuardRef = React.useRef(null);
+  const cardSig = (raw) => {
+    try {
+      const arr = typeof raw === "string" ? JSON.parse(raw || "[]") : (Array.isArray(raw) ? raw : []);
+      return arr.map((c) => [c && c.id, (c && c.color) || "", (c && c.icon) || "", (c && c.title) || "", (c && c.prompt) || ""].join(":")).join("|");
+    } catch { return ""; }
+  };
   const refresh = React.useCallback(async () => {
-    try { if (typeof loadIndex === "function") { const j = await loadIndex(ctx); if (j) setIndex(j); } } catch {}
+    const seq = ++refreshSeqRef.current;
+    try {
+      if (typeof loadIndex === "function") {
+        const j = await loadIndex(ctx);
+        if (j) {
+          if (seq !== refreshSeqRef.current) return;
+          const guard = localSaveGuardRef.current;
+          if (guard) {
+            if (cardSig(j.starterCards) === guard.sig || Date.now() - guard.at > 3500) {
+              localSaveGuardRef.current = null;
+            } else {
+              // 保存保护窗内且磁盘快照还没追平刚保存的配置：绝不拿旧快照回滚本地状态
+              return;
+            }
+          }
+          setIndex(j);
+        }
+      }
+    } catch {}
   }, [ctx]);
   React.useEffect(() => {
     let alive = true;
@@ -614,7 +640,7 @@ function DataVoiceStarterPanel(props) {
           h("span", { style: { fontSize: "15px", fontWeight: 600 } }, "快捷卡片设置"),
           h("button", { type: "button", onClick: () => { setSettingsOpen(false); void refresh(); }, style: dvscBtnStyle("ghost", { fontSize: "20px" }) }, "×"),
         ),
-        h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onSaved: (savedCards, savedEnabled) => { setEnabledLocal(savedEnabled !== false); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: savedEnabled !== false, starterCards: JSON.stringify(savedCards || cards) })); void refresh(); } }),
+        h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onSaved: (savedCards, savedEnabled) => { const nextCards = savedCards || cards; const enVal = savedEnabled !== false; localSaveGuardRef.current = { at: Date.now(), sig: cardSig(nextCards) }; refreshSeqRef.current += 1; setEnabledLocal(enVal); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: enVal, starterCards: JSON.stringify(nextCards) })); } }),
       ),
     ) : null,
   );

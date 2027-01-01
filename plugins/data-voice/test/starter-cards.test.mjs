@@ -262,7 +262,7 @@ function mountInVm(t, { snapshot }) {
     };
   };
 
-  return { renderPanel, settingsUpdates, promptCalls, draftSets, submitCalls };
+  return { renderPanel, settingsUpdates, promptCalls, draftSets, submitCalls, patchSnapshot: (obj) => { Object.assign(snapshotJson, obj); } };
 }
 
 function walk(node, visit) {
@@ -357,6 +357,43 @@ test('起始卡片组件探针（真实 lib/client.js · 方向二图标胶囊�
   assert.ok(env.settingsUpdates.some((p) => p.starterCardsEnabled === false));
 });
 
+test('保存卡片配色防旧快照回滚回归测试：后端 index.json 尚未追平时，乐观新色不被 refresh 旧快照覆盖', async (t) => {
+  const env = mountInVm(t, { snapshot: { starterCardsEnabled: true } });
+  const panel = env.renderPanel();
+  await new Promise((r) => setTimeout(r, 10));
+  const firstPillBg = (tree) => {
+    let val = null;
+    walk(tree, (n) => { if (val === null && n.props && n.props['data-dv-chip-card']) val = n.props.style.background; });
+    return val;
+  };
+  const initialBg = firstPillBg(panel.rerender());
+  assert.ok(initialBg && initialBg !== '#ffffff', '初始默认胶囊不是纯白: ' + initialBg);
+
+  // 打开设置弹窗并模拟子组件 save() 回调传入新色卡片（第 1 张纯白）
+  const configBtns = [];
+  walk(panel.rerender(), (n) => { if (n.props && n.props['data-dv-action'] === 'config') configBtns.push(n); });
+  configBtns[0].props.onClick();
+  let settingsComp = null, backdrop = null;
+  walk(panel.rerender(), (n) => {
+    if (!settingsComp && typeof n.type === 'function' && n.props && typeof n.props.onSaved === 'function') settingsComp = n;
+    if (n.props && n.props.style && n.props.style.position === 'fixed' && n.props.style.zIndex === 10080) backdrop = n;
+  });
+  assert.ok(settingsComp && backdrop, '弹窗已打开且含 Settings 组件与遮罩 refresh 回调');
+  const nextCards = JSON.parse(JSON.stringify(settingsComp.props.initialCards));
+  nextCards[0].color = 'white';
+  settingsComp.props.onSaved(nextCards, true);
+  assert.equal(firstPillBg(panel.rerender()), '#ffffff', 'onSaved 乐观更新立即显示纯白 #ffffff');
+
+  // 磁盘 index.json 尚未追平（snapshotJson 仍为默认色）→ 触发遮罩 onClick（内部执行 setSettingsOpen(false) + refresh()）
+  backdrop.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(firstPillBg(panel.rerender()), '#ffffff', '磁盘旧快照 refresh 回来后，刚保存的纯白不被旧快照打回');
+
+  // 磁盘追平为相同配置后，refresh 正常恢复同步不被卡死
+  env.patchSnapshot({ starterCards: JSON.stringify(nextCards) });
+  panel.rerender();
+  assert.equal(firstPillBg(panel.rerender()), '#ffffff', '磁盘追平后状态保持一致');
+});
 test('起始卡片组件探针：9/8/12 张胶囊渲染、显式空数组与关闭开关零渲染', async (t) => {
   const offEnv = mountInVm(t, { snapshot: { starterCardsEnabled: false } });
   const offPanel = offEnv.renderPanel();
