@@ -16,7 +16,7 @@ function dvscBtnStyle(variant, extra) {
 function dvscInputStyle() {
   return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" }
 
-const DvSharedIconColorPanel = createIconColorPicker(React).IconColorPanel;;
+;
 }
 
 async function dvscSendDirect(ctx, sessionId, text) {
@@ -60,6 +60,7 @@ function dvscMiniSvg(entry, size, color, strokeWidth) {
   );
 }
 
+const DvSharedIconColorPanel = createIconColorPicker(React).IconColorPanel;
 function DataVoiceStarterCardEditor(props) {
   const h = React.createElement;
   const card = props.card;
