@@ -5107,7 +5107,7 @@ function DataVoiceStarterCardEditor(props) {
         onClick: stop(),
         onChange: (e) => change({ title: e.target.value }),
         onKeyDown: (e) => { if (e.key === "Enter" || e.key === "Escape") { e.preventDefault(); try { e.currentTarget.blur(); } catch {} } },
-        style: { width: (Math.min(380, Math.max(104, Math.round(titleChars * 13.5 + 28)))) + "px", flex: "none" },
+        style: { width: (Math.min(380, Math.max(92, Math.round(titleChars * 13 + 20)))) + "px", flex: "none" },
       }),
 
       // 当前色小圆点（点它也打开配色/图标面板）
