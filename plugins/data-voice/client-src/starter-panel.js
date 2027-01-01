@@ -145,7 +145,7 @@ function DataVoiceStarterCardEditor(props) {
       // 2. 外观（图标 + 色板 + 固定宽色名 + 实时预览，统一放进浅灰托盘）
       h("span", { style: labelStyle(false) }, "外观"),
       h("div", { style: { display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 } },
-        h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "12px", padding: "7px 10px", borderRadius: "9px", background: "#f1f5f9", border: "1px solid rgba(15,23,42,0.05)" } },
+        h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "9px", rowGap: "6px", padding: "6px 9px", borderRadius: "9px", background: "#f1f5f9", border: "1px solid rgba(15,23,42,0.05)" } },
           h("button", {
             type: "button",
             onClick: () => setIconOpen(!iconOpen),
@@ -157,7 +157,7 @@ function DataVoiceStarterCardEditor(props) {
             h("span", { style: { fontSize: "9px", color: "#94a3b8" } }, iconOpen ? "▴" : "▾")
           ),
           h("span", { style: { width: "1px", height: "18px", background: "rgba(15,23,42,0.1)", flex: "none" } }),
-          h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center" } },
+          h("div", { style: { display: "flex", flexWrap: "nowrap", gap: "5px", alignItems: "center", flex: "none" } },
             CARD_COLOR_PALETTE.map((c) => {
               const selected = c.id === colorId;
               const bgVal = c.id === "native" ? "linear-gradient(135deg, #ffffff 0%, #ffffff 47%, #cbd5e1 50%, #e2e8f0 100%)" : c.bg;
@@ -169,7 +169,7 @@ function DataVoiceStarterCardEditor(props) {
               });
             })
           ),
-          h("span", { style: { minWidth: "78px", fontSize: "11.5px", color: "#475569", whiteSpace: "nowrap", flex: "none" } }, pal.label),
+          h("span", { style: { minWidth: "70px", fontSize: "11.5px", color: "#475569", whiteSpace: "nowrap", flex: "none" } }, pal.label),
           // 预览胶囊直接放在浅灰托盘最右端（白色与原生色均能清晰衬托）
           h("div", { title: "起始页胶囊实时预览", style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", height: "28px", borderRadius: "14px", background: pal.bg, border: "1px solid " + (colorId === "native" ? "rgba(100,116,139,0.3)" : (colorId === "white" ? "#d1d5db" : pal.border)), overflow: "hidden", flex: "none", boxSizing: "border-box" } },
             h("span", { style: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "0 3px 0 9px", fontSize: "12px", fontWeight: 500, color: pal.text, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
