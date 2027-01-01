@@ -29,6 +29,57 @@
 - **`accent` 主色强调**：8 种品牌/图表强调色配套色板。
 - **`semantic` 语义状态**：成功、警告、危险、信息、中性状态 5 色。
 
+
+## 可复用组件与行为（`picker.js` + `recent.js`）
+
+未来其他插件/项目如果需要「点图标换 Logo、挑配色、最近使用、顶部归类 Tab、点外部关闭选择器」这一整套交互，直接用共享包里现成的实现，不要各写各的：
+
+### 1. 最近使用记录（`recent.js`，纯函数零 DOM 依赖）
+- `loadRecentIconIds(storageKey?, storage?)`：读取最近使用图标 ID 列表（自动过滤无效 ID 并去重；无记录时返回内置常用兜底 `DEFAULT_RECENT_ICON_IDS`，保证首屏不空）。默认存 `localStorage` 键 `@oh-summy/ui-essentials:recent-icons`，也可传入自定义 `storage` 对象方便测试。
+- `recordRecentIconId(iconId, storageKey?, storage?, maxItems = 24)`：将选中的图标去重置顶持久化（默认上限 24 个）。
+- `getRecentIconEntries(storageKey?, limit = 16, storage?)`：直接取最近使用图标的完整 `IconEntry` 数组。
+- **跨插件共享或隔离**：默认不传 `storageKey` 时多个插件共享同一份最近图标记录；若某插件想隔离自己的最近列表，传自己的 `storageKey`（如 `"@oh-summy/my-plugin:recent-icons"`）即可。
+
+### 2. 选择面板组件（`createIconColorPicker(React)`）
+通过工厂注入当前环境的 `React`，兼容 DSH 插件沙箱打包内联与常规构建，零外部运行时依赖。
+
+```js
+import { createIconColorPicker, bindPopoverOutsideDismiss, RECENT_ICON_STORAGE_KEY } from "@oh-summy/ui-essentials";
+
+const { IconColorPanel } = createIconColorPicker(React);
+
+// 在组件里维护 open 状态，点触发按钮 setOpen(!open)
+// 面板结构（标准且统一，不要在外层再加重复的预览胶囊或「完成」按钮）：
+//   - 顶部：横向紧凑分类胶囊 Tab（最近 | 全部 | 数据 | 电商 | 财务 | 客户 | 物流 | 风控 | 效率 | 通用）+ 右侧紧凑搜索框
+//   - 中部：30×30 正方形紧凑宫格（repeat(auto-fill, 30px)，不拉伸变形）
+//   - 底部：色板行（14 色原生/纯白/浅色 + 当前色名 + 简短操作提示）
+//
+// 默认交互规范：
+//   - 选中图标：立即 onChange({ icon }) + 写入最近使用 + 自动调用 onClose() 关闭选择器
+//   - 选中色板：立即 onChange({ color })，默认保持面板打开方便连续试色（可用 closeOnSelectColor 改为即选即关）
+//   - 点击选择器外部空白处：调用 bindPopoverOutsideDismiss 自动 onClose()——只关闭选择器、不折叠底下的卡片、不拦截其他点击
+
+// React 挂载示例：
+// const logoBtnRef = React.useRef(null), panelRef = React.useRef(null);
+// React.useEffect(() => {
+//   if (!open) return;
+//   return bindPopoverOutsideDismiss(document, (t) => logoBtnRef.current?.contains(t) || panelRef.current?.contains(t), () => setOpen(false));
+// }, [open]);
+// h(IconColorPanel, { icon: card.icon, color: card.color, onChange: (patch) => onChange({ ...card, ...patch }), onClose: () => setOpen(false), storageKey: RECENT_ICON_STORAGE_KEY })
+```
+
+### 常用 Props（`IconColorPanel`）
+| Prop | 默认值 | 说明 |
+|---|---|---|
+| `icon` / `color` | 自动兜底 | 当前选中的图标 id / 色板 id |
+| `onChange(patch)` | 必填 | 选中变化回调，`patch` 为 `{ icon }` 或 `{ color }` |
+| `onClose()` | 可选 | 请求关闭选择面板（点图标自动关闭或外部点选时由外层调用） |
+| `closeOnSelectIcon` | `true` | 选中图标后是否自动触发 `onClose()` |
+| `closeOnSelectColor` | `false` | 选中色板后是否立即关闭（默认保持打开方便连试） |
+| `swatches` | `CARD_COLOR_PALETTE`（原生/纯白/12 浅色共 14 色） | 可传自定义色板数组（如 `getColorsByFamily("pastel")` 只展示浅色） |
+| `recentLimit` | `16` | 「最近」标签下最多展示多少个最近图标 |
+| `storageKey` | `@oh-summy/ui-essentials:recent-icons` | 最近记录的 localStorage 键名 |
+
 ## 使用方式
 
 ### 在插件源码中（Node / TS 插件包）

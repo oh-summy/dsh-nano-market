@@ -16,3 +16,14 @@ export declare function resolveCardIcon(rawIcon?: string, fallbackIdx?: number):
 export declare function resolveCardColor(rawColor?: string, fallbackIdx?: number): string;
 export declare function getCardIconEntry(id?: string): IconEntry;
 export declare function getCardColorEntry(id?: string): ColorToken;
+
+export declare const RECENT_ICON_STORAGE_KEY: string;
+export declare const DEFAULT_RECENT_ICON_IDS: string[];
+export declare function loadRecentIconIds(storageKey?: string, storage?: Pick<Storage, "getItem" | "setItem"> | null): string[];
+export declare function recordRecentIconId(iconId: string, storageKey?: string, storage?: Pick<Storage, "getItem" | "setItem"> | null, maxItems?: number): string[];
+export declare function getRecentIconEntries(storageKey?: string, limit?: number, storage?: Pick<Storage, "getItem" | "setItem"> | null): IconEntry[];
+export interface IconPickerTabDef { id: string; label: string; title: string }
+export declare const PICKER_TAB_DEFS: IconPickerTabDef[];
+export declare function bindPopoverOutsideDismiss(doc: Pick<Document, "addEventListener" | "removeEventListener"> | null | undefined, isInsideTarget: (target: EventTarget | null) => boolean, onDismiss: () => void): () => void;
+export interface IconColorPanelProps { icon?: string; color?: string; onChange?: (patch: { icon?: string; color?: string }) => void; onClose?: () => void; closeOnSelectIcon?: boolean; closeOnSelectColor?: boolean; swatches?: ColorToken[]; recentLimit?: number; storageKey?: string }
+export declare function createIconColorPicker(React: any): { IconColorPanel: (props: IconColorPanelProps) => any; PICKER_TAB_DEFS: IconPickerTabDef[] };

@@ -4,7 +4,7 @@ import vm from "node:vm";
 
 const clientSrc = readFileSync(new URL("../client-src/client.js", import.meta.url), "utf8");
 const sharedRoot = new URL("../../../packages/ui-essentials/src/", import.meta.url);
-const iconsRaw = ["icons.js", "palette.js", "resolver.js"].map((f) => readFileSync(new URL(f, sharedRoot), "utf8")).join("\n\n");
+const iconsRaw = ["icons.js", "palette.js", "resolver.js", "recent.js", "picker.js"].map((f) => readFileSync(new URL(f, sharedRoot), "utf8")).join("\n\n");
 const layoutRaw = readFileSync(new URL("../client-src/starter-layout.mjs", import.meta.url), "utf8");
 // 剥离纯逻辑模块的 export 关键字，内联为同一模块工厂作用域的普通函数/常量（icons 在前，layout 内可引用）
 const iconsJs = iconsRaw.replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "").replace(/^export\s+(const|function)\s+/gm, "$1 ");

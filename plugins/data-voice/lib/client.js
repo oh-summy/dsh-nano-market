@@ -386,6 +386,196 @@ function getCardColorEntry(id) {
   return COLOR_PALETTE.find((x) => x.id === id) || COLOR_PALETTE[0];
 }
 
+
+
+const RECENT_ICON_STORAGE_KEY = "@oh-summy/ui-essentials:recent-icons";
+
+// 首次使用（无历史记录）时的「最近/常用」兜底集合，保证最近栏不空
+const DEFAULT_RECENT_ICON_IDS = [
+  "activity", "trending-up", "bar-chart", "pie-chart", "users", "shopping-bag", "wallet",
+  "repeat", "rotate-ccw", "shield-check", "zap", "rocket", "sparkles", "star", "target", "search",
+];
+
+const VALID_ICON_SET = new Set(ICON_LIBRARY.map((x) => x.id));
+
+function resolveStorage(storage) {
+  if (storage) return storage;
+  try { return (typeof globalThis !== "undefined" && globalThis.localStorage) ? globalThis.localStorage : null; } catch { return null; }
+}
+
+function loadRecentIconIds(storageKey = RECENT_ICON_STORAGE_KEY, storage) {
+  const key = String(storageKey || RECENT_ICON_STORAGE_KEY);
+  const st = resolveStorage(storage);
+  if (st) {
+    try {
+      const raw = st.getItem(key);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          const clean = [];
+          for (const id of arr) {
+            if (typeof id === "string" && VALID_ICON_SET.has(id) && !clean.includes(id)) clean.push(id);
+          }
+          if (clean.length) return clean;
+        }
+      }
+    } catch {}
+  }
+  return DEFAULT_RECENT_ICON_IDS.slice();
+}
+
+function recordRecentIconId(iconId, storageKey = RECENT_ICON_STORAGE_KEY, storage, maxItems = 24) {
+  const id = String(iconId || "").trim();
+  const prev = loadRecentIconIds(storageKey, storage).filter((x) => x !== id);
+  const next = (VALID_ICON_SET.has(id) ? [id, ...prev] : prev).slice(0, Math.max(1, Number(maxItems) || 24));
+  const st = resolveStorage(storage);
+  if (st) { try { st.setItem(String(storageKey || RECENT_ICON_STORAGE_KEY), JSON.stringify(next)); } catch {} }
+  return next;
+}
+
+function getRecentIconEntries(storageKey = RECENT_ICON_STORAGE_KEY, limit = 16, storage) {
+  const ids = loadRecentIconIds(storageKey, storage).slice(0, Math.max(1, Number(limit) || 16));
+  return ids.map((id) => ICON_LIBRARY.find((x) => x.id === id)).filter(Boolean);
+}
+
+
+
+
+
+
+
+// 顶部紧凑分类胶囊标签（短中文名，保证一行排下不拥挤）
+const PICKER_TAB_DEFS = [
+  { id: "recent", label: "最近", title: "最近使用 / 常用图标" },
+  { id: "all", label: "全部", title: "全部 96 款图标" },
+  { id: "data-analytics", label: "数据", title: "数据与分析" },
+  { id: "commerce", label: "电商", title: "电商交易" },
+  { id: "finance", label: "财务", title: "财务支付" },
+  { id: "customer", label: "客户", title: "客户会员" },
+  { id: "logistics", label: "物流", title: "仓储物流" },
+  { id: "risk-quality", label: "风控", title: "质量与风控" },
+  { id: "workflow", label: "效率", title: "流程与效率" },
+  { id: "general", label: "通用", title: "通用标记" },
+];
+
+// 绑定「点击弹层外部空白处自动关闭」行为：不拦截、不阻止冒泡（用户点击的其他按钮/输入框照常响应，也不会折叠底下的卡片）。
+// 返回清理函数供 React useEffect cleanup 或手动销毁使用。
+function bindPopoverOutsideDismiss(doc, isInsideTarget, onDismiss) {
+  if (!doc || typeof doc.addEventListener !== "function") return () => {};
+  const handler = (e) => {
+    const t = e && e.target;
+    if (t && typeof isInsideTarget === "function" && isInsideTarget(t)) return;
+    if (typeof onDismiss === "function") onDismiss();
+  };
+  doc.addEventListener("mousedown", handler);
+  return () => { try { doc.removeEventListener("mousedown", handler); } catch {} };
+}
+
+// 工厂模式注入 React（兼容 DSH 插件沙箱内 require("react") 或宿主导入 React，打包内联后零外部依赖）
+function createIconColorPicker(React) {
+  const h = React.createElement;
+  function miniSvg(entry, size, color) {
+    return h("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: color, strokeWidth: 1.85, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } },
+      (entry.d || []).map((d, i) => h("path", { key: i, d }))
+    );
+  }
+
+  // IconColorPanel：可独立嵌入任何弹层/侧栏的图标与配色选择面板（无预览胶囊、无完成按钮、外部点击由外层 bindPopoverOutsideDismiss 控制关闭）
+  function IconColorPanel(props) {
+    const [tab, setTab] = React.useState("recent");
+    const [query, setQuery] = React.useState("");
+    const [recentRev, setRecentRev] = React.useState(0);
+    const iconId = resolveCardIcon(props.icon, 0);
+    const colorId = resolveCardColor(props.color, 0);
+    const pal = getCardColorEntry(colorId);
+    const accentRing = (colorId === "native" || colorId === "white") ? "#2563eb" : pal.accent;
+    const selIconBg = (colorId === "white" || colorId === "native") ? "#eff6ff" : pal.bg;
+    const selIconAccent = (colorId === "white" || colorId === "native") ? "#2563eb" : pal.accent;
+    const swatches = Array.isArray(props.swatches) && props.swatches.length ? props.swatches : CARD_COLOR_PALETTE;
+    const recentLimit = Number(props.recentLimit) || 16;
+    const storageKey = props.storageKey || RECENT_ICON_STORAGE_KEY;
+    const closeOnSelectIcon = props.closeOnSelectIcon !== false;
+    const closeOnSelectColor = props.closeOnSelectColor === true;
+
+    const q = String(query || "").trim();
+    let list;
+    if (q) {
+      list = searchIcons(q, "all");
+    } else if (tab === "recent") {
+      list = getRecentIconEntries(storageKey, recentLimit);
+    } else {
+      list = searchIcons("", tab);
+    }
+    void recentRev;
+
+    const pickIcon = (id) => {
+      recordRecentIconId(id, storageKey, undefined, 24);
+      setRecentRev((n) => n + 1);
+      if (typeof props.onChange === "function") props.onChange({ icon: id });
+      if (closeOnSelectIcon && typeof props.onClose === "function") props.onClose();
+    };
+    const pickColor = (id) => {
+      if (typeof props.onChange === "function") props.onChange({ color: id });
+      if (closeOnSelectColor && typeof props.onClose === "function") props.onClose();
+    };
+
+    return h("div", { "data-dv-shared-icon-color-panel": "1", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+      // 顶部：分类标签胶囊栏（横向可滚动） + 右侧紧凑搜索框
+      h("div", { style: { display: "flex", alignItems: "center", gap: "6px" } },
+        h("div", { style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "4px", overflowX: "auto", padding: "1px 0", flexWrap: "nowrap" } },
+          PICKER_TAB_DEFS.map((t) => {
+            const active = !q && tab === t.id;
+            return h("button", {
+              key: t.id, type: "button", title: t.title, "data-dv-icon-tab": t.id, "aria-label": "图标分类：" + t.title,
+              onClick: () => { setTab(t.id); setQuery(""); },
+              style: { height: "24px", padding: "0 8px", borderRadius: "12px", border: "1px solid " + (active ? "#2563eb" : "rgba(15,23,42,0.1)"), background: active ? "#2563eb" : "#fff", color: active ? "#ffffff" : "#475569", fontSize: "11.5px", fontWeight: active ? 600 : 500, cursor: "pointer", whiteSpace: "nowrap", flex: "none", fontFamily: "inherit", boxSizing: "border-box" },
+            }, t.label);
+          })
+        ),
+        h("input", {
+          value: query,
+          onChange: (e) => setQuery(e.target.value),
+          placeholder: "搜索图标…",
+          "aria-label": "搜索图标",
+          style: { width: "122px", flex: "none", height: "25px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.13)", background: "#fff", color: "#1f2328", fontSize: "11.5px", fontFamily: "inherit", outline: "none", boxSizing: "border-box" },
+        })
+      ),
+
+      // 中部：紧凑正方形小格宫格（30x30 固定正方形，auto-fill 排列，绝不拉伸成长方形）
+      h("div", { style: { maxHeight: "176px", overflowY: "auto", display: "grid", gridTemplateColumns: "repeat(auto-fill, 30px)", gap: "4px", alignContent: "start", padding: "5px", borderRadius: "8px", background: "#fff", border: "1px solid rgba(15,23,42,0.07)" } },
+        list.length ? list.map((ic) => {
+          const sel = ic.id === iconId;
+          return h("button", {
+            key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
+            onClick: () => pickIcon(ic.id),
+            style: { width: "30px", height: "30px", boxSizing: "border-box", borderRadius: "7px", cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, background: sel ? selIconBg : "#fff", border: sel ? ("1.5px solid " + accentRing) : "1px solid rgba(15,23,42,0.05)" },
+          }, miniSvg(ic, 16, sel ? selIconAccent : "#475569"));
+        }) : h("div", { style: { gridColumn: "1 / -1", fontSize: "12px", color: "#94a3b8", padding: "10px 6px" } }, "没有匹配的图标，换个关键词试试")
+      ),
+
+      // 底部：色板行（纯 14 色 + 当前色名 + 右侧操作提示小字；没有预览胶囊、没有完成按钮）
+      h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "6px", rowGap: "6px" } },
+        h("span", { style: { fontSize: "11px", fontWeight: 600, color: "#64748b", marginRight: "2px", flex: "none" } }, "配色"),
+        swatches.map((c) => {
+          const selected = c.id === colorId;
+          const bgVal = c.id === "native" ? "linear-gradient(135deg, #ffffff 0%, #ffffff 47%, #cbd5e1 50%, #e2e8f0 100%)" : c.bg;
+          const bdVal = selected ? "1px solid transparent" : ("1px solid " + (c.id === "native" ? "rgba(100,116,139,0.4)" : (c.id === "white" ? "#cbd5e1" : c.border)));
+          return h("button", {
+            key: c.id, type: "button", title: c.label, "aria-label": "配色：" + c.label, "data-dv-color-swatch": c.id,
+            onClick: () => pickColor(c.id),
+            style: { width: "19px", height: "19px", borderRadius: "5px", cursor: "pointer", background: bgVal, border: bdVal, boxShadow: selected ? ("0 0 0 1.5px #f8fafc, 0 0 0 3.5px #2563eb") : "none", boxSizing: "border-box", padding: 0, flex: "none" },
+          });
+        }),
+        h("span", { style: { fontSize: "11px", color: "#64748b", marginLeft: "3px", flex: "none" } }, pal.label),
+        h("span", { style: { marginLeft: "auto", fontSize: "11px", color: "#94a3b8", flex: "none" } }, "选图标即生效关闭 · 点外部空白处关闭")
+      )
+    );
+  }
+
+  return { IconColorPanel, PICKER_TAB_DEFS };
+}
+
+
 // 新建会话「数说快捷数据卡片」纯逻辑（无 DOM / 无宿主依赖）——独立单测，构建时内联进 lib/client.js。
 
 const MAX_STARTER_CARDS = 12;
@@ -4982,7 +5172,9 @@ function dvscBtnStyle(variant, extra) {
 }
 
 function dvscInputStyle() {
-  return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" };
+  return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" }
+
+const DvSharedIconColorPanel = createIconColorPicker(React).IconColorPanel;;
 }
 
 async function dvscSendDirect(ctx, sessionId, text) {
@@ -5038,6 +5230,12 @@ function DataVoiceStarterCardEditor(props) {
   const [styleOpen, setStyleOpen] = React.useState(false);
   const [iconCat, setIconCat] = React.useState("all");
   const [iconQuery, setIconQuery] = React.useState("");
+  const logoBtnRef = React.useRef(null);
+  const stylePanelRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!styleOpen || typeof document === "undefined") return undefined;
+    return bindPopoverOutsideDismiss(document, (target) => Boolean((logoBtnRef.current && logoBtnRef.current.contains(target)) || (stylePanelRef.current && stylePanelRef.current.contains(target))), () => setStyleOpen(false));
+  }, [styleOpen]);
   const index = props.index;
   const sources = (index && Array.isArray(index.sources)) ? index.sources : [];
   const tables = (index && Array.isArray(index.tables)) ? index.tables : [];
@@ -5092,6 +5290,7 @@ function DataVoiceStarterCardEditor(props) {
       h("button", {
         type: "button",
         "data-dv-logo-btn": card.id,
+        ref: logoBtnRef,
         title: "点击切换 Logo 图标和配色",
         "aria-label": "更换图标和配色：" + icEntry.label,
         onClick: () => setStyleOpen(!styleOpen),
@@ -5110,15 +5309,6 @@ function DataVoiceStarterCardEditor(props) {
         style: { width: (Math.min(380, Math.max(92, Math.round(titleChars * 13 + 20)))) + "px", flex: "none" },
       }),
 
-      // 当前色小圆点（点它也打开配色/图标面板）
-      h("button", {
-        type: "button",
-        title: "当前配色：" + pal.label + "（点击更换配色和图标）",
-        "aria-label": "当前配色：" + pal.label,
-        onClick: () => setStyleOpen(!styleOpen),
-        style: { width: "20px", height: "20px", borderRadius: "50%", border: "1px solid " + (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.4)" : pal.border), background: pal.bg, cursor: "pointer", padding: 0, flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", boxSizing: "border-box" },
-      }, h("span", { style: { width: "7px", height: "7px", borderRadius: "50%", background: pal.accent, display: "block" } })),
-
       // 右侧操作组
       h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "5px", flex: "none" } },
         h("button", { type: "button", title: "上移", "aria-label": "上移卡片", disabled: props.first, onClick: stop(props.onUp), style: miniBtn(props.first, false) }, "↑"),
@@ -5133,52 +5323,17 @@ function DataVoiceStarterCardEditor(props) {
       )
     ),
 
-    // Logo 与配色选择面板（点第一行 Logo / 色点展开；折叠态也可用）
-    styleOpen ? h("div", { style: { margin: "0 12px 10px", padding: "10px 12px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc", display: "flex", flexDirection: "column", gap: "9px" } },
-      h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "9px", rowGap: "8px" } },
-        h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#64748b", flex: "none" } }, "配色"),
-        h("div", { style: { display: "flex", flexWrap: "nowrap", gap: "5px", alignItems: "center", flex: "none" } },
-          CARD_COLOR_PALETTE.map((c) => {
-            const selected = c.id === colorId;
-            const bgVal = c.id === "native" ? "linear-gradient(135deg, #ffffff 0%, #ffffff 47%, #cbd5e1 50%, #e2e8f0 100%)" : c.bg;
-            const bdVal = selected ? "1px solid transparent" : ("1px solid " + (c.id === "native" ? "rgba(100,116,139,0.4)" : (c.id === "white" ? "#cbd5e1" : c.border)));
-            return h("button", {
-              key: c.id, type: "button", title: c.label, "aria-label": "配色：" + c.label, "data-dv-color-swatch": c.id,
-              onClick: () => change({ color: c.id }),
-              style: { width: "20px", height: "20px", borderRadius: "5px", cursor: "pointer", background: bgVal, border: bdVal, boxShadow: selected ? ("0 0 0 2px #f8fafc, 0 0 0 4px " + brandBlue) : "none", boxSizing: "border-box", padding: 0, flex: "none", margin: "2px 0" },
-            });
-          })
-        ),
-        h("span", { style: { fontSize: "11.5px", color: "#64748b", minWidth: "62px", flex: "none" } }, pal.label),
-        h("div", { title: "起始页胶囊实时预览", style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", height: "28px", borderRadius: "14px", background: pal.bg, border: "1px solid " + (colorId === "native" ? "rgba(100,116,139,0.3)" : (colorId === "white" ? "#d1d5db" : pal.border)), overflow: "hidden", flex: "none", boxSizing: "border-box" } },
-          h("span", { style: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "0 3px 0 9px", fontSize: "12px", fontWeight: 500, color: pal.text, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
-            dvscMiniSvg(icEntry, 13, pal.accent),
-            card.title || "卡片标题"
-          ),
-          h("span", { style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "24px", height: "26px", borderLeft: "1px solid " + pal.border, color: pal.accent, fontSize: "11px", flex: "none" } }, "↗")
-        ),
-        h("button", { type: "button", onClick: () => setStyleOpen(false), style: dvscBtnStyle("outline", { height: "26px", fontSize: "11.5px", marginLeft: "6px" }) }, "完成")
-      ),
-      h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
-        h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#64748b", flex: "none" } }, "图标"),
-        h("select", { value: iconCat, onChange: (e) => setIconCat(e.target.value), "aria-label": "图标分类筛选", style: Object.assign({}, compactSelectStyle, { height: "26px", flex: "none" }) },
-          (typeof ICON_CATEGORIES !== "undefined" ? ICON_CATEGORIES : [{ id: "all", label: "全部" }]).map((c) => h("option", { key: c.id, value: c.id }, c.label + (c.id === "all" ? "（96）" : "")))
-        ),
-        h("input", { value: iconQuery, onChange: (e) => setIconQuery(e.target.value), placeholder: "搜索图标（如：退款 / 客户 / trend）", "aria-label": "搜索图标", style: Object.assign({}, compactSelectStyle, { height: "26px", flex: 1, minWidth: "100px", padding: "0 9px" }) }),
-        h("span", { style: { fontSize: "11px", color: "#94a3b8", flex: "none", minWidth: "38px", textAlign: "right" } }, iconList.length + " 款")
-      ),
-      h("div", { style: { maxHeight: "170px", overflowY: "auto", display: "grid", gridTemplateColumns: "repeat(10, minmax(0, 1fr))", gap: "4px", padding: "4px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.06)", background: "#fff" } },
-        iconList.length ? iconList.map((ic) => {
-          const sel = ic.id === iconId;
-          return h("button", {
-            key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
-            onClick: () => { change({ icon: ic.id }); setStyleOpen(false); },
-            style: { height: "28px", borderRadius: "6px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", background: sel ? pal.bg : "#fff", border: sel ? ("1.5px solid " + accentRing) : "1px solid rgba(15,23,42,0.06)" }
-          }, dvscMiniSvg(ic, 15, sel ? (colorId === "white" || colorId === "native" ? "#2563eb" : pal.accent) : "#475569"));
-        }) : h("div", { style: { gridColumn: "1 / -1", textAlign: "center", fontSize: "12px", color: "#94a3b8", padding: "12px 0" } }, "没有匹配的图标，换个关键词试试")
-      )
+    // Logo 与配色选择面板：直接使用共享包 @oh-summy/ui-essentials 的 IconColorPanel（顶部最近+分类胶囊、30px 正方形宫格、色板行；无预览胶囊无完成按钮，点外部自动关闭）
+    styleOpen ? h("div", { ref: stylePanelRef, style: { margin: "0 12px 10px", padding: "9px 10px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc" } },
+      h(DvSharedIconColorPanel, {
+        icon: iconId,
+        color: colorId,
+        onChange: (patch) => change(patch),
+        onClose: () => setStyleOpen(false),
+        closeOnSelectIcon: true,
+        closeOnSelectColor: false,
+      })
     ) : null,
-
     // 展开编辑区：仅 数据源 + 提示词 两行（名称与图标颜色已直接在上方第一行修改）
     expanded ? h("div", { style: { padding: "11px 14px 13px", borderTop: "1px solid rgba(15,23,42,0.07)", display: "grid", gridTemplateColumns: "54px minmax(0, 1fr)", columnGap: "12px", rowGap: "10px", alignItems: "center", background: "#fff" } },
       h("span", { style: labelStyle(false) }, "数据源"),

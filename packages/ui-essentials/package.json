@@ -20,7 +20,15 @@
       "types": "./src/index.d.ts",
       "default": "./src/palette.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./recent": {
+      "types": "./src/index.d.ts",
+      "default": "./src/recent.js"
+    },
+    "./picker": {
+      "types": "./src/index.d.ts",
+      "default": "./src/picker.js"
+    }
   },
   "scripts": {
     "build": "node -e \"import('./src/index.js').then(() => console.log('ui-essentials pure ESM ready (no build step needed)'))\"",

@@ -14,7 +14,9 @@ function dvscBtnStyle(variant, extra) {
 }
 
 function dvscInputStyle() {
-  return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" };
+  return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" }
+
+const DvSharedIconColorPanel = createIconColorPicker(React).IconColorPanel;;
 }
 
 async function dvscSendDirect(ctx, sessionId, text) {
@@ -70,6 +72,12 @@ function DataVoiceStarterCardEditor(props) {
   const [styleOpen, setStyleOpen] = React.useState(false);
   const [iconCat, setIconCat] = React.useState("all");
   const [iconQuery, setIconQuery] = React.useState("");
+  const logoBtnRef = React.useRef(null);
+  const stylePanelRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!styleOpen || typeof document === "undefined") return undefined;
+    return bindPopoverOutsideDismiss(document, (target) => Boolean((logoBtnRef.current && logoBtnRef.current.contains(target)) || (stylePanelRef.current && stylePanelRef.current.contains(target))), () => setStyleOpen(false));
+  }, [styleOpen]);
   const index = props.index;
   const sources = (index && Array.isArray(index.sources)) ? index.sources : [];
   const tables = (index && Array.isArray(index.tables)) ? index.tables : [];
@@ -124,6 +132,7 @@ function DataVoiceStarterCardEditor(props) {
       h("button", {
         type: "button",
         "data-dv-logo-btn": card.id,
+        ref: logoBtnRef,
         title: "点击切换 Logo 图标和配色",
         "aria-label": "更换图标和配色：" + icEntry.label,
         onClick: () => setStyleOpen(!styleOpen),
@@ -142,15 +151,6 @@ function DataVoiceStarterCardEditor(props) {
         style: { width: (Math.min(380, Math.max(92, Math.round(titleChars * 13 + 20)))) + "px", flex: "none" },
       }),
 
-      // 当前色小圆点（点它也打开配色/图标面板）
-      h("button", {
-        type: "button",
-        title: "当前配色：" + pal.label + "（点击更换配色和图标）",
-        "aria-label": "当前配色：" + pal.label,
-        onClick: () => setStyleOpen(!styleOpen),
-        style: { width: "20px", height: "20px", borderRadius: "50%", border: "1px solid " + (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.4)" : pal.border), background: pal.bg, cursor: "pointer", padding: 0, flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", boxSizing: "border-box" },
-      }, h("span", { style: { width: "7px", height: "7px", borderRadius: "50%", background: pal.accent, display: "block" } })),
-
       // 右侧操作组
       h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "5px", flex: "none" } },
         h("button", { type: "button", title: "上移", "aria-label": "上移卡片", disabled: props.first, onClick: stop(props.onUp), style: miniBtn(props.first, false) }, "↑"),
@@ -165,52 +165,17 @@ function DataVoiceStarterCardEditor(props) {
       )
     ),
 
-    // Logo 与配色选择面板（点第一行 Logo / 色点展开；折叠态也可用）
-    styleOpen ? h("div", { style: { margin: "0 12px 10px", padding: "10px 12px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc", display: "flex", flexDirection: "column", gap: "9px" } },
-      h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "9px", rowGap: "8px" } },
-        h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#64748b", flex: "none" } }, "配色"),
-        h("div", { style: { display: "flex", flexWrap: "nowrap", gap: "5px", alignItems: "center", flex: "none" } },
-          CARD_COLOR_PALETTE.map((c) => {
-            const selected = c.id === colorId;
-            const bgVal = c.id === "native" ? "linear-gradient(135deg, #ffffff 0%, #ffffff 47%, #cbd5e1 50%, #e2e8f0 100%)" : c.bg;
-            const bdVal = selected ? "1px solid transparent" : ("1px solid " + (c.id === "native" ? "rgba(100,116,139,0.4)" : (c.id === "white" ? "#cbd5e1" : c.border)));
-            return h("button", {
-              key: c.id, type: "button", title: c.label, "aria-label": "配色：" + c.label, "data-dv-color-swatch": c.id,
-              onClick: () => change({ color: c.id }),
-              style: { width: "20px", height: "20px", borderRadius: "5px", cursor: "pointer", background: bgVal, border: bdVal, boxShadow: selected ? ("0 0 0 2px #f8fafc, 0 0 0 4px " + brandBlue) : "none", boxSizing: "border-box", padding: 0, flex: "none", margin: "2px 0" },
-            });
-          })
-        ),
-        h("span", { style: { fontSize: "11.5px", color: "#64748b", minWidth: "62px", flex: "none" } }, pal.label),
-        h("div", { title: "起始页胶囊实时预览", style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", height: "28px", borderRadius: "14px", background: pal.bg, border: "1px solid " + (colorId === "native" ? "rgba(100,116,139,0.3)" : (colorId === "white" ? "#d1d5db" : pal.border)), overflow: "hidden", flex: "none", boxSizing: "border-box" } },
-          h("span", { style: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "0 3px 0 9px", fontSize: "12px", fontWeight: 500, color: pal.text, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
-            dvscMiniSvg(icEntry, 13, pal.accent),
-            card.title || "卡片标题"
-          ),
-          h("span", { style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "24px", height: "26px", borderLeft: "1px solid " + pal.border, color: pal.accent, fontSize: "11px", flex: "none" } }, "↗")
-        ),
-        h("button", { type: "button", onClick: () => setStyleOpen(false), style: dvscBtnStyle("outline", { height: "26px", fontSize: "11.5px", marginLeft: "6px" }) }, "完成")
-      ),
-      h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
-        h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#64748b", flex: "none" } }, "图标"),
-        h("select", { value: iconCat, onChange: (e) => setIconCat(e.target.value), "aria-label": "图标分类筛选", style: Object.assign({}, compactSelectStyle, { height: "26px", flex: "none" }) },
-          (typeof ICON_CATEGORIES !== "undefined" ? ICON_CATEGORIES : [{ id: "all", label: "全部" }]).map((c) => h("option", { key: c.id, value: c.id }, c.label + (c.id === "all" ? "（96）" : "")))
-        ),
-        h("input", { value: iconQuery, onChange: (e) => setIconQuery(e.target.value), placeholder: "搜索图标（如：退款 / 客户 / trend）", "aria-label": "搜索图标", style: Object.assign({}, compactSelectStyle, { height: "26px", flex: 1, minWidth: "100px", padding: "0 9px" }) }),
-        h("span", { style: { fontSize: "11px", color: "#94a3b8", flex: "none", minWidth: "38px", textAlign: "right" } }, iconList.length + " 款")
-      ),
-      h("div", { style: { maxHeight: "170px", overflowY: "auto", display: "grid", gridTemplateColumns: "repeat(10, minmax(0, 1fr))", gap: "4px", padding: "4px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.06)", background: "#fff" } },
-        iconList.length ? iconList.map((ic) => {
-          const sel = ic.id === iconId;
-          return h("button", {
-            key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
-            onClick: () => { change({ icon: ic.id }); setStyleOpen(false); },
-            style: { height: "28px", borderRadius: "6px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", background: sel ? pal.bg : "#fff", border: sel ? ("1.5px solid " + accentRing) : "1px solid rgba(15,23,42,0.06)" }
-          }, dvscMiniSvg(ic, 15, sel ? (colorId === "white" || colorId === "native" ? "#2563eb" : pal.accent) : "#475569"));
-        }) : h("div", { style: { gridColumn: "1 / -1", textAlign: "center", fontSize: "12px", color: "#94a3b8", padding: "12px 0" } }, "没有匹配的图标，换个关键词试试")
-      )
+    // Logo 与配色选择面板：直接使用共享包 @oh-summy/ui-essentials 的 IconColorPanel（顶部最近+分类胶囊、30px 正方形宫格、色板行；无预览胶囊无完成按钮，点外部自动关闭）
+    styleOpen ? h("div", { ref: stylePanelRef, style: { margin: "0 12px 10px", padding: "9px 10px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc" } },
+      h(DvSharedIconColorPanel, {
+        icon: iconId,
+        color: colorId,
+        onChange: (patch) => change(patch),
+        onClose: () => setStyleOpen(false),
+        closeOnSelectIcon: true,
+        closeOnSelectColor: false,
+      })
     ) : null,
-
     // 展开编辑区：仅 数据源 + 提示词 两行（名称与图标颜色已直接在上方第一行修改）
     expanded ? h("div", { style: { padding: "11px 14px 13px", borderTop: "1px solid rgba(15,23,42,0.07)", display: "grid", gridTemplateColumns: "54px minmax(0, 1fr)", columnGap: "12px", rowGap: "10px", alignItems: "center", background: "#fff" } },
       h("span", { style: labelStyle(false) }, "数据源"),

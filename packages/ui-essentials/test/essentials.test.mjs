@@ -73,3 +73,84 @@ test("解析函数：显式 icon/color 保留、非法回退、按家族筛选�
   assert.ok(getColorsByFamily("semantic").every((c) => c.family === "semantic"));
   assert.ok(getColorsByFamily("native").length >= 2);
 });
+
+import {
+  RECENT_ICON_STORAGE_KEY, DEFAULT_RECENT_ICON_IDS,
+  loadRecentIconIds, recordRecentIconId, getRecentIconEntries,
+  PICKER_TAB_DEFS, createIconColorPicker, bindPopoverOutsideDismiss,
+} from "../src/index.js";
+
+test("最近使用图标：空存储回退默认常用、选中后去重置顶并持久化、截断与非法 ID 防御", () => {
+  const mem = new Map();
+  const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) };
+  const key = "test:recent-icons";
+  const init = loadRecentIconIds(key, storage);
+  assert.deepEqual(init, DEFAULT_RECENT_ICON_IDS, "无历史记录时返回内置常用兜底");
+  recordRecentIconId("rocket", key, storage);
+  recordRecentIconId("shield-check", key, storage);
+  recordRecentIconId("rocket", key, storage);
+  const after = loadRecentIconIds(key, storage);
+  assert.equal(after[0], "rocket", "最近选中的 rocket 排第一位");
+  assert.equal(after.filter((x) => x === "rocket").length, 1, "不重复");
+  assert.equal(after[1], "shield-check", "上上次选中的排第二");
+  recordRecentIconId("not-exist-icon-xyz", key, storage);
+  assert.ok(!loadRecentIconIds(key, storage).includes("not-exist-icon-xyz"), "非法图标 ID 不写入最近记录");
+  for (const ic of ICON_LIBRARY) recordRecentIconId(ic.id, key, storage);
+  assert.equal(loadRecentIconIds(key, storage).length, 24, "默认最多保留 24 个最近图标");
+  const entries = getRecentIconEntries(key, 10, storage);
+  assert.equal(entries.length, 10);
+  assert.ok(!RECENT_ICON_STORAGE_KEY.includes("test:"));
+});
+
+test("共享 IconColorPanel：顶部紧凑分类+最近标签、正方形 30px 宫格、无预览胶囊无完成按钮、选图标自动回调 onClose 并记最近", () => {
+  const nodes = [];
+  const hooks = [];
+  let hookIdx = 0;
+  const ReactMock = {
+    createElement: (type, props, ...children) => { const n = { type, props: Object.assign({}, props || {}, { children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }) }; nodes.push(n); return n; },
+    useState: (init) => { const i = hookIdx++; if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init; const set = (v) => { hooks[i] = typeof v === "function" ? v(hooks[i]) : v; }; return [hooks[i], set]; },
+  };
+  const { IconColorPanel } = createIconColorPicker(ReactMock);
+  assert.equal(PICKER_TAB_DEFS[0].id, "recent");
+  assert.ok(PICKER_TAB_DEFS.some((t) => t.id === "commerce"));
+  const mem = new Map();
+  globalThis.localStorage = { getItem: (k) => mem.get(k) || null, setItem: (k, v) => mem.set(k, String(v)) };
+  try {
+    let picked = null, closedCount = 0;
+    hookIdx = 0; nodes.length = 0;
+    IconColorPanel({ icon: "activity", color: "sky", onChange: (p) => { picked = p; }, onClose: () => { closedCount++; } });
+    const tabs = nodes.filter((n) => n.props && n.props["data-dv-icon-tab"]);
+    assert.ok(tabs.length >= 9 && tabs[0].props["data-dv-icon-tab"] === "recent", "顶部第一格为最近标签");
+    assert.ok(!nodes.some((n) => n.type === "select"), "不再使用下拉框选分类");
+    const allText = JSON.stringify(nodes.map((n) => n.props.children));
+    assert.ok(!allText.includes("完成"), "面板中不存在完成按钮");
+    assert.ok(!allText.includes("起始页胶囊实时预览"), "面板中不存在重复标题预览胶囊");
+    const picks = nodes.filter((n) => n.props && n.props["data-dv-icon-pick"]);
+    assert.ok(picks.length > 5);
+    for (const b of picks) { assert.equal(b.props.style.width, "30px"); assert.equal(b.props.style.height, "30px"); }
+    // 点击某个图标：触发 onChange + onClose，且写入 localStorage 最近记录
+    picks[2].props.onClick();
+    assert.ok(picked && picked.icon === picks[2].props["data-dv-icon-pick"]);
+    assert.equal(closedCount, 1, "选中图标后触发 onClose 自动收起选择器");
+    assert.ok(mem.get("@oh-summy/ui-essentials:recent-icons").includes(picked.icon), "选中图标已记入最近使用 localStorage");
+    // 点击色板：默认不触发 onClose（方便连试颜色），但立即回调 color
+    picked = null;
+    const sw = nodes.find((n) => n.props && n.props["data-dv-color-swatch"] === "mint");
+    sw.props.onClick();
+    assert.deepEqual(picked, { color: "mint" });
+    assert.equal(closedCount, 1, "点色板保持面板打开方便试色，由点击外部关闭");
+  } finally { delete globalThis.localStorage; }
+});
+
+test("bindPopoverOutsideDismiss：点击内部不关闭，点击外部触发 onDismiss 且不拦截事件，清理函数解绑", () => {
+  const listeners = {};
+  const fakeDoc = { addEventListener: (t, fn) => { listeners[t] = fn; }, removeEventListener: (t) => { delete listeners[t]; } };
+  let closed = 0;
+  const off = bindPopoverOutsideDismiss(fakeDoc, (t) => t && t.inside === true, () => { closed++; });
+  listeners.mousedown({ target: { inside: true } });
+  assert.equal(closed, 0);
+  listeners.mousedown({ target: { inside: false } });
+  assert.equal(closed, 1);
+  off();
+  assert.equal(listeners.mousedown, undefined);
+});
