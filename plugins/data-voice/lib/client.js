@@ -5148,7 +5148,7 @@ function DataVoiceStarterSettings(props) {
       const enVal = nextEnabled === undefined ? enabled : nextEnabled;
       if (w && w.saveStarterConfig) await w.saveStarterConfig(cleaned, enVal);
       setMsg("已保存");
-      if (props.onSaved) props.onSaved();
+      if (props.onSaved) props.onSaved(cleaned, enVal);
     } catch (e) { setMsg("保存失败：" + (e && e.message ? e.message : String(e))); }
     finally { setSaving(false); }
   };
@@ -5582,7 +5582,7 @@ function DataVoiceStarterPanel(props) {
           h("span", { style: { fontSize: "15px", fontWeight: 600 } }, "快捷卡片设置"),
           h("button", { type: "button", onClick: () => { setSettingsOpen(false); void refresh(); }, style: dvscBtnStyle("ghost", { fontSize: "20px" }) }, "×"),
         ),
-        h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onSaved: () => { void refresh(); } }),
+        h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onSaved: (savedCards, savedEnabled) => { setEnabledLocal(savedEnabled !== false); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: savedEnabled !== false, starterCards: JSON.stringify(savedCards || cards) })); void refresh(); } }),
       ),
     ) : null,
   );
