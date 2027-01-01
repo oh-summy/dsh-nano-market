@@ -1,5 +1,4 @@
-// 卡片编辑器与共享 IconColorPanel 的深度真实渲染单测：
-// 不同于只检查 vnode 外壳的浅层测试，这里真实执行每一层函数组件与 Hook（能拦截 ReferenceError / 子组件崩溃这类真浏览器级问题）。
+// 卡片编辑器与共享 IconColorPanel 的深度真实渲染单测（整棵子树函数组件与 Hook 真实执行）
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -14,7 +13,6 @@ function createDeepRenderer() {
   let visitedPaths = new Set();
   let curSlots = null;
   let hookIdx = 0;
-
   const ReactShim = {
     Fragment: "fragment",
     createElement: (type, props, ...children) => ({
@@ -47,7 +45,6 @@ function createDeepRenderer() {
       }
     },
   };
-
   function renderNode(node, path) {
     if (node === null || node === undefined || typeof node !== "object") return node;
     if (Array.isArray(node)) return node.map((c, i) => renderNode(c, path + "/" + i));
@@ -64,7 +61,6 @@ function createDeepRenderer() {
     const kids = node.props && Array.isArray(node.props.children) ? node.props.children.map((c, i) => renderNode(c, path + "/" + i)) : [];
     return Object.assign({}, node, { props: Object.assign({}, node.props, { children: kids }) });
   }
-
   return {
     ReactShim,
     render: (fn) => { visitedPaths = new Set(); const out = renderNode(fn(), "root"); for (const k of Array.from(cacheByPath.keys())) { if (!visitedPaths.has(k)) cacheByPath.delete(k); } return out; },
@@ -77,6 +73,8 @@ function walk(tree, visit) {
   visit(tree);
   if (tree.props && Array.isArray(tree.props.children)) for (const c of tree.props.children) walk(c, visit);
 }
+function findOne(tree, pred) { let hit = null; walk(tree, (n) => { if (!hit && pred(n)) hit = n; }); return hit; }
+function findAll(tree, pred) { const out = []; walk(tree, (n) => { if (pred(n)) out.push(n); }); return out; }
 
 function mountCardEditorForTest() {
   const renderer = createDeepRenderer();
@@ -108,13 +106,14 @@ function mountCardEditorForTest() {
   vm.runInContext(code, sandbox, { filename: "lib/client.js" });
   factory();
   const Editor = sandbox.__testEditor;
-  assert.equal(typeof Editor, "function", "拿到真实的 DataVoiceStarterCardEditor 组件函数");
+  assert.equal(typeof Editor, "function");
 
   function Harness(props) {
     const [card, setCard] = renderer.ReactShim.useState(props.initialCard);
     const [expanded, setExpanded] = renderer.ReactShim.useState(props.initialExpanded === true);
     return renderer.ReactShim.createElement(Editor, {
-      card, index: { sources: [{ id: "src1", name: "示例源" }], tables: [] },
+      card,
+      index: { sources: props.sources || [{ id: "src1", name: "示例源" }], tables: props.tables || [] },
       idxLabel: "#1", first: true, last: true,
       expanded, onToggleExpand: () => setExpanded(!expanded),
       onChange: (nc) => setCard(nc),
@@ -124,84 +123,106 @@ function mountCardEditorForTest() {
   return { renderer, Harness };
 }
 
-test("深度渲染 1：点 Logo 展开共享 IconColorPanel 全链路无异常（无标题旁蓝点、无下拉框、无预览胶囊、无完成按钮、30px 正方形宫格）", () => {
+test("深度渲染 1：第一行点击边界明确（标题右侧空白热区点击可折叠/展开、标题输入不冒泡）；配色行在 Logo 宫格上方且无完成按钮", () => {
   const { renderer, Harness } = mountCardEditorForTest();
   const initialCard = { id: "c1", title: "数据源概况体检", prompt: "请体检", items: [], icon: "activity", color: "sky" };
-  const tree1 = renderer.render(() => renderer.ReactShim.createElement(Harness, { initialCard, initialExpanded: false }));
+  const props = { initialCard, initialExpanded: false };
+  let tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
 
-  // 第一行结构检查：标题 input 后紧跟右侧操作组 div（没有多余蓝色圆点按钮）
-  let titleInput = null;
-  walk(tree1, (n) => { if (!titleInput && n.props && n.props.className === "dvsc-title-inline") titleInput = n; });
-  assert.ok(titleInput, "第一行直接就是标题输入框");
-  const seqBtns = []; walk(tree1, (n) => { if (n.props && n.props["data-dv-seq-toggle"]) seqBtns.push(n); });
-  const logoBtns = []; walk(tree1, (n) => { if (n.props && n.props["data-dv-logo-btn"]) logoBtns.push(n); });
-  assert.equal(seqBtns.length, 1, "第一行有序号折叠按钮");
-  assert.equal(logoBtns.length, 1, "第一行有 Logo 按钮");
+  // 标题右侧空白热区存在并位于标题输入框之后
+  const spacer = findOne(tree, (n) => n.props && n.props["data-dv-fold-spacer"] === "c1");
+  assert.ok(spacer, "存在标题右侧空白折叠热区");
+  assert.equal(spacer.props.style.flex, 1, "空白热区 flex:1 占满标题右侧空白");
+  assert.equal(spacer.props.style.cursor, "pointer", "空白热区鼠标为手型指针");
 
-  // 点击序号按钮：展开卡片编辑区（数据源 + 提示词），展开区不含名称行
-  seqBtns[0].props.onClick();
-  const treeExpanded = renderer.render(() => renderer.ReactShim.createElement(Harness, { initialCard, initialExpanded: false }));
-  const textareas = []; walk(treeExpanded, (n) => { if (n.type === "textarea") textareas.push(n); });
-  assert.equal(textareas.length, 1, "点击序号展开后显示提示词输入框");
+  // 初始折叠无提示词 textarea，点击空白热区 -> 展开；再点 -> 收起
+  assert.equal(findAll(tree, (n) => n.type === "textarea").length, 0);
+  spacer.props.onClick();
+  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  assert.equal(findAll(tree, (n) => n.type === "textarea").length, 1, "点标题右侧空白区展开卡片");
 
-  // 点击 Logo 按钮：展开共享选择器面板（真实执行 IconColorPanel 函数体）
-  logoBtns[0].props.onClick();
-  const treeOpen = renderer.render(() => renderer.ReactShim.createElement(Harness, { initialCard, initialExpanded: false }));
-  let panelRoot = null;
-  walk(treeOpen, (n) => { if (!panelRoot && n.props && n.props["data-dv-shared-icon-color-panel"]) panelRoot = n; });
-  assert.ok(panelRoot, "点击 Logo 成功渲染出共享 IconColorPanel（无 ReferenceError）");
+  // 点击标题 input 的 onClick（有 stopPropagation），不会收起卡片
+  findOne(tree, (n) => n.props && n.props.className === "dvsc-title-inline").props.onClick({ stopPropagation: () => {} });
+  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  assert.equal(findAll(tree, (n) => n.type === "textarea").length, 1, "点击标题输入框不会触发折叠");
 
-  const tabs = []; walk(panelRoot, (n) => { if (n.props && n.props["data-dv-icon-tab"]) tabs.push(n); });
-  assert.ok(tabs.length >= 9, "顶部有最近+全部+各业务分类标签");
-  assert.equal(tabs[0].props["data-dv-icon-tab"], "recent", "第一个标签是「最近」");
-
-  const allText = JSON.stringify(panelRoot.props.children);
-  assert.ok(!allText.includes("完成"), "面板里没有「完成」按钮文字");
-  assert.ok(!allText.includes("起始页胶囊实时预览"), "面板里没有重复的标题预览胶囊");
-  let hasSelect = false; walk(panelRoot, (n) => { if (n.type === "select") hasSelect = true; });
-  assert.equal(hasSelect, false, "面板里不再有下拉框");
-
-  const icons = []; walk(panelRoot, (n) => { if (n.props && n.props["data-dv-icon-pick"]) icons.push(n); });
-  assert.ok(icons.length > 5, "「最近」默认展示常用图标集合");
-  for (const b of icons) { assert.equal(b.props.style.width, "30px"); assert.equal(b.props.style.height, "30px"); }
+  // 打开 Logo 面板检查配色行在宫格上方
+  findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]).props.onClick();
+  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  const panelRoot = findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]);
+  assert.ok(panelRoot, "共享面板渲染成功");
+  const rows = panelRoot.props.children;
+  assert.equal(rows[0].props["data-dv-picker-swatch-row"], "1", "配色行在 Logo 宫格上方（第 1 行）");
+  assert.equal(rows[2].props["data-dv-picker-icon-grid"], "1", "Logo 宫格在第 3 行");
+  assert.ok(!JSON.stringify(rows).includes("完成"), "没有完成按钮");
 });
 
-test("深度渲染 2：点选图标立即生效并自动收起选择面板；再打开点色板立即换色并可在最近标签看到新选图标", () => {
+test("深度渲染 2：实时预览模式——连续换图标与换色都不自动收起面板，可即时看 Logo 变化；点外部关闭后再开最近第一位是最新图标", () => {
   const { renderer, Harness } = mountCardEditorForTest();
   const initialCard = { id: "c1", title: "成交趋势", prompt: "看趋势", items: [], icon: "activity", color: "sky" };
   const props = { initialCard, initialExpanded: false };
   let tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  const renderAgain = () => renderer.render(() => renderer.ReactShim.createElement(Harness, props));
 
-  // 打开 Logo 面板，切到「全部」标签
-  walk(tree, (n) => { if (n.props && n.props["data-dv-logo-btn"]) n.props.onClick(); });
-  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
-  walk(tree, (n) => { if (n.props && n.props["data-dv-icon-tab"] === "all") n.props.onClick(); });
-  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]).props.onClick();
+  tree = renderAgain();
+  findOne(tree, (n) => n.props && n.props["data-dv-icon-tab"] === "all").props.onClick();
+  tree = renderAgain();
 
-  // 点击 rocket 图标
-  const rocketBtns = []; walk(tree, (n) => { if (n.props && n.props["data-dv-icon-pick"] === "rocket") rocketBtns.push(n); });
-  assert.ok(rocketBtns.length === 1);
-  rocketBtns[0].props.onClick();
-  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  // 连选 2 个图标（rocket 再 crown），模拟用户挑选预览，面板始终保持打开！
+  findOne(tree, (n) => n.props && n.props["data-dv-icon-pick"] === "rocket").props.onClick();
+  tree = renderAgain();
+  assert.ok(findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]), "选第一个图标后面板保持打开供继续挑选");
+  findOne(tree, (n) => n.props && n.props["data-dv-icon-pick"] === "crown").props.onClick();
+  tree = renderAgain();
+  assert.ok(findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]), "选第二个图标后面板依然保持打开");
+  const logoAfterCrowns = findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]);
+  assert.ok(logoAfterCrowns.props["aria-label"].includes("皇冠会员"), "Logo 实时预览为最新选的皇冠图标");
 
-  let panelAfter = null; walk(tree, (n) => { if (!panelAfter && n.props && n.props["data-dv-shared-icon-color-panel"]) panelAfter = n; });
-  assert.equal(panelAfter, null, "选中图标后选择面板自动关闭");
-  const logoBtns = []; walk(tree, (n) => { if (n.props && n.props["data-dv-logo-btn"]) logoBtns.push(n); });
-  assert.ok(JSON.stringify(logoBtns[0]).includes("rocket") || logoBtns[0].props["aria-label"].includes("增长起飞"), "Logo 已变为刚选的 rocket 图标");
+  // 再点色板换色，面板也保持打开
+  findOne(tree, (n) => n.props && n.props["data-dv-color-swatch"] === "pink").props.onClick();
+  tree = renderAgain();
+  assert.equal(findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]).props.style.background, "#fdf2f8", "Logo 底色实时变为粉色");
+  assert.ok(findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]), "换色后面板依旧保持打开");
 
-  // 重新打开 Logo 面板，默认「最近」第一个应是 rocket
-  logoBtns[0].props.onClick();
-  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
-  const recentPicks = [];
-  let panelRoot = null; walk(tree, (n) => { if (!panelRoot && n.props && n.props["data-dv-shared-icon-color-panel"]) panelRoot = n; });
-  walk(panelRoot, (n) => { if (n.props && n.props["data-dv-icon-pick"]) recentPicks.push(n); });
-  assert.equal(recentPicks[0].props["data-dv-icon-pick"], "rocket", "「最近」标签第一个就是刚选过的 rocket");
+  // 再点 Logo 触发按钮（相当于外部切换关闭）收起面板，重开后「最近」第一位为最后选的 crown
+  findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]).props.onClick();
+  tree = renderAgain();
+  assert.equal(findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]), null, "面板成功收起");
+  findOne(tree, (n) => n.props && n.props["data-dv-logo-btn"]).props.onClick();
+  tree = renderAgain();
+  const recentPicks = findAll(findOne(tree, (n) => n.props && n.props["data-dv-shared-icon-color-panel"]), (n) => n.props && n.props["data-dv-icon-pick"]);
+  assert.equal(recentPicks[0].props["data-dv-icon-pick"], "crown", "重开后「最近」第一格是最后选择的 crown");
+});
 
-  // 点色板换色：立即更新 Logo 背景色且面板保持打开
-  walk(tree, (n) => { if (n.props && n.props["data-dv-color-swatch"] === "pink") n.props.onClick(); });
-  tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
-  logoBtns.length = 0; walk(tree, (n) => { if (n.props && n.props["data-dv-logo-btn"]) logoBtns.push(n); });
-  assert.equal(logoBtns[0].props.style.background, "#fdf2f8", "点粉色板后 Logo 按钮底色立即变成樱花粉");
-  panelAfter = null; walk(tree, (n) => { if (!panelAfter && n.props && n.props["data-dv-shared-icon-color-panel"]) panelAfter = n; });
-  assert.ok(panelAfter, "点色板后面板保持打开方便继续试色（外部点击关闭）");
+test("深度渲染 3：精美自定义数据源选择面板（无原生 select 下拉框、图标行可选、搜索过滤、范围胶囊选择单表并添加）", () => {
+  const { renderer, Harness } = mountCardEditorForTest();
+  const sources = [{ id: "srcA", name: "电商零售源", kind: "local" }, { id: "srcB", name: "会员 CRM 源", kind: "sqlite" }];
+  const tables = [{ sourceId: "srcA", tableId: "orders", displayName: "订单表" }, { sourceId: "srcA", tableId: "refunds", displayName: "退款表" }];
+  const initialCard = { id: "c1", title: "测试源选择", prompt: "分析", items: [], icon: "activity", color: "sky" };
+  const props = { initialCard, initialExpanded: true, sources, tables };
+  let tree = renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+  const renderAgain = () => renderer.render(() => renderer.ReactShim.createElement(Harness, props));
+
+  findOne(tree, (n) => n.props && n.props["data-dv-source-trigger"]).props.onClick();
+  tree = renderAgain();
+  const panel = findOne(tree, (n) => n.props && n.props["data-dv-source-panel"]);
+  assert.ok(panel, "数据源自定义面板展开");
+  assert.equal(findAll(panel, (n) => n.type === "select").length, 0, "面板中不再使用原生 select 下拉框");
+  assert.equal(findAll(panel, (n) => n.props && n.props["data-dv-source-option"]).length, 2, "展示两个可选数据源行");
+  assert.ok(findOne(panel, (n) => n.props && n.props["aria-label"] === "搜索数据源"), "顶部有搜索输入框");
+
+  // 点选 srcA -> 出现引用范围胶囊（整张数据源 + 订单表 + 退款表）
+  findOne(panel, (n) => n.props && n.props["data-dv-source-option"] === "srcA").props.onClick();
+  tree = renderAgain();
+  const panel2 = findOne(tree, (n) => n.props && n.props["data-dv-source-panel"]);
+  const chips = findAll(panel2, (n) => n.props && n.props["data-dv-scope-chip"]);
+  assert.equal(chips.length, 3, "出现整张数据源 + 2 张表的胶囊选项");
+  // 选 orders 胶囊并点添加引用
+  findOne(panel2, (n) => n.props && n.props["data-dv-scope-chip"] === "orders").props.onClick();
+  tree = renderAgain();
+  findOne(tree, (n) => n.props && n.props["data-dv-source-add-confirm"]).props.onClick();
+  tree = renderAgain();
+  assert.equal(findOne(tree, (n) => n.props && n.props["data-dv-source-panel"]), null, "添加后数据源面板自动收起");
+  assert.ok(JSON.stringify(tree).includes("订单表"), "卡片数据源行已出现刚绑定的「订单表」标签");
 });

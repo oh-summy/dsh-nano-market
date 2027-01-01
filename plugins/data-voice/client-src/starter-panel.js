@@ -69,37 +69,40 @@ function DataVoiceStarterCardEditor(props) {
   const stop = (fn) => (e) => { if (e && typeof e.stopPropagation === "function") e.stopPropagation(); if (fn) fn(); };
   const [srcPick, setSrcPick] = React.useState("");
   const [tblPick, setTblPick] = React.useState("");
+  const [srcQuery, setSrcQuery] = React.useState("");
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [styleOpen, setStyleOpen] = React.useState(false);
-  const [iconCat, setIconCat] = React.useState("all");
-  const [iconQuery, setIconQuery] = React.useState("");
   const logoBtnRef = React.useRef(null);
   const stylePanelRef = React.useRef(null);
+  const srcTriggerRef = React.useRef(null);
+  const srcPanelRef = React.useRef(null);
   React.useEffect(() => {
     if (!styleOpen || typeof document === "undefined") return undefined;
     return bindPopoverOutsideDismiss(document, (target) => Boolean((logoBtnRef.current && logoBtnRef.current.contains(target)) || (stylePanelRef.current && stylePanelRef.current.contains(target))), () => setStyleOpen(false));
   }, [styleOpen]);
+  React.useEffect(() => {
+    if (!pickerOpen || typeof document === "undefined") return undefined;
+    return bindPopoverOutsideDismiss(document, (target) => Boolean((srcTriggerRef.current && srcTriggerRef.current.contains(target)) || (srcPanelRef.current && srcPanelRef.current.contains(target))), () => { setPickerOpen(false); setSrcQuery(""); });
+  }, [pickerOpen]);
   const index = props.index;
   const sources = (index && Array.isArray(index.sources)) ? index.sources : [];
   const tables = (index && Array.isArray(index.tables)) ? index.tables : [];
   const srcTables = srcPick ? tables.filter((t) => t.sourceId === srcPick) : [];
   const change = (patch) => props.onChange(Object.assign({}, card, patch));
+  const resetSrcPicker = () => { setSrcPick(""); setTblPick(""); setSrcQuery(""); setPickerOpen(false); };
   const addItem = (sid, tid, label) => {
     if (!sid) return;
     const key = sid + "::" + (tid || "");
-    if ((card.items || []).some((it) => (it.sourceId + "::" + (it.tableId || "")) === key)) { setPickerOpen(false); return; }
+    if ((card.items || []).some((it) => (it.sourceId + "::" + (it.tableId || "")) === key)) { resetSrcPicker(); return; }
     if ((card.items || []).length >= 20) return;
     change({ items: (card.items || []).concat([Object.assign({ sourceId: sid }, tid ? { tableId: tid } : {}, { label: label || tid || sid })]) });
-    setSrcPick(""); setTblPick(""); setPickerOpen(false);
+    resetSrcPicker();
   };
   const srcNameOf = (sid) => { const s = sources.find((x) => x.id === sid); return s ? s.name : sid; };
   const iconId = resolveCardIcon(card.icon, 0);
   const colorId = resolveCardColor(card.color, 0);
   const icEntry = getCardIconEntry(iconId);
   const pal = getCardColorEntry(colorId);
-  const accentRing = (colorId === "native" || colorId === "white") ? "#2563eb" : pal.accent;
-  const brandBlue = "#2563eb";
-  const iconList = (typeof searchIcons === "function" ? searchIcons(iconQuery, iconCat) : []);
 
   const miniBtn = (disabled, danger) => ({
     width: "26px", height: "26px", flex: "none", padding: 0, borderRadius: "6px",
@@ -107,16 +110,20 @@ function DataVoiceStarterCardEditor(props) {
     display: "inline-flex", alignItems: "center", justifyContent: "center",
     color: danger ? "#dc2626" : "#475569", opacity: disabled ? 0.32 : 1, fontSize: "12.5px", lineHeight: 1,
   });
-  const compactSelectStyle = { height: "28px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.13)", fontSize: "12px", background: "#fff", color: "#1f2328", fontFamily: "inherit", outline: "none", boxSizing: "border-box" };
   const labelStyle = (topAlign) => ({ fontSize: "12px", color: "#64748b", textAlign: "right", whiteSpace: "nowrap", alignSelf: topAlign ? "flex-start" : "center", paddingTop: topAlign ? "8px" : 0 });
   const titleChars = Array.from(card.title || "").length;
+  const dbIconEntry = { d: ["M12 8c4.97 0 9-1.34 9-3s-4.03-3-9-3-9 1.34-9 3 4.03 3 9 3z", "M21 12c0 1.66-4 3-9 3s-9-1.34-9-3", "M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"] };
+  const searchIconEntry = { d: ["M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0z", "m21 21-6-6"] };
+  const checkIconEntry = { d: ["M20 6 9 17l-5-5"] };
+
+  const qq = String(srcQuery || "").trim().toLowerCase();
+  const filteredSources = sources.filter((src) => !qq || String(src.name || "").toLowerCase().includes(qq) || String(src.id || "").toLowerCase().includes(qq));
 
   return h("div", { style: { flexShrink: 0, border: "1px solid " + (expanded || styleOpen ? "rgba(37,99,235,0.22)" : "rgba(15,23,42,0.09)"), borderRadius: "10px", background: "#fff", overflow: "hidden", boxShadow: expanded ? "0 1px 3px rgba(15,23,42,0.04)" : "none" } },
 
-    // 第一行（核心信息行）：序号（点折叠） + Logo（点换图标/颜色） + 名称输入框（点直接改） + 色点 + 右侧操作
+    // 第一行：序号（点击折叠/展开） + Logo（点击开关图标颜色面板） + 标题输入框（点击直接改字） + 空白热区（点击折叠/展开） + 右侧按钮组
     h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", minHeight: "46px", boxSizing: "border-box", background: (expanded || styleOpen) ? "#fbfdff" : "#fff", userSelect: "none" } },
 
-      // 1) 序号按钮：点击展开/折叠
       h("button", {
         type: "button",
         "data-dv-seq-toggle": card.id,
@@ -129,22 +136,21 @@ function DataVoiceStarterCardEditor(props) {
         h("span", null, props.idxLabel)
       ),
 
-      // 2) Logo 按钮：点击打开图标与颜色选择面板（折叠态也能直接打开修改）
       h("button", {
         type: "button",
         "data-dv-logo-btn": card.id,
         ref: logoBtnRef,
-        title: "点击切换 Logo 图标和配色",
+        title: "点击切换 Logo 图标和配色（预览模式，点外部空白处收起）",
         "aria-label": "更换图标和配色：" + icEntry.label,
         onClick: () => setStyleOpen(!styleOpen),
-        style: { width: "30px", height: "30px", borderRadius: "8px", border: "1px solid " + (styleOpen ? brandBlue : (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.32)" : pal.border)), background: pal.bg, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, flex: "none", boxSizing: "border-box" }
+        style: { width: "30px", height: "30px", borderRadius: "8px", border: "1px solid " + (styleOpen ? "#2563eb" : (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.32)" : pal.border)), background: pal.bg, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, flex: "none", boxSizing: "border-box" }
       }, dvscMiniSvg(icEntry, 17, pal.accent)),
 
-      // 3) 名称：第一行内联输入框，点击直接改（不触发折叠）
       h("input", {
         value: card.title,
         placeholder: "点击输入卡片名称",
         className: "dvsc-title-inline",
+        title: "点击修改卡片名称",
         "aria-label": "卡片名称（点击直接修改）",
         onClick: stop(),
         onChange: (e) => change({ title: e.target.value }),
@@ -152,8 +158,16 @@ function DataVoiceStarterCardEditor(props) {
         style: { width: (Math.min(380, Math.max(92, Math.round(titleChars * 13 + 20)))) + "px", flex: "none" },
       }),
 
-      // 右侧操作组
-      h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "5px", flex: "none" } },
+      // 标题右侧空白弹性区：专门用于点击展开/折叠
+      h("div", {
+        "data-dv-fold-spacer": card.id,
+        title: expanded ? "点击空白处收起卡片" : "点击空白处展开卡片",
+        "aria-label": (expanded ? "空白热区收起卡片 " : "空白热区展开卡片 ") + (card.title || ""),
+        onClick: toggleExpand,
+        style: { flex: 1, alignSelf: "stretch", minWidth: "24px", cursor: "pointer", borderRadius: "6px" },
+      }),
+
+      h("div", { style: { display: "flex", alignItems: "center", gap: "5px", flex: "none" } },
         h("button", { type: "button", title: "上移", "aria-label": "上移卡片", disabled: props.first, onClick: stop(props.onUp), style: miniBtn(props.first, false) }, "↑"),
         h("button", { type: "button", title: "下移", "aria-label": "下移卡片", disabled: props.last, onClick: stop(props.onDown), style: miniBtn(props.last, false) }, "↓"),
         h("button", { type: "button", title: "删除卡片", "aria-label": "删除卡片", onClick: stop(props.onDelete), style: miniBtn(false, true) }, dvscTrashIcon("#dc2626")),
@@ -161,23 +175,24 @@ function DataVoiceStarterCardEditor(props) {
           type: "button",
           "data-dv-toggle-card": card.id,
           onClick: stop(toggleExpand),
-          style: { height: "26px", marginLeft: "4px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.09)", background: expanded ? "#eff6ff" : "#fff", color: expanded ? brandBlue : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", minWidth: "46px" }
+          style: { height: "26px", marginLeft: "4px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.09)", background: expanded ? "#eff6ff" : "#fff", color: expanded ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", minWidth: "46px" }
         }, expanded ? "收起" : "展开")
       )
     ),
 
-    // Logo 与配色选择面板：直接使用共享包 @oh-summy/ui-essentials 的 IconColorPanel（顶部最近+分类胶囊、30px 正方形宫格、色板行；无预览胶囊无完成按钮，点外部自动关闭）
+    // Logo 与配色面板（共享包 IconColorPanel：配色置顶、默认实时预览不自动收起，点外部空白或再点 Logo 收起）
     styleOpen ? h("div", { ref: stylePanelRef, style: { margin: "0 12px 10px", padding: "9px 10px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc" } },
       h(DvSharedIconColorPanel, {
         icon: iconId,
         color: colorId,
         onChange: (patch) => change(patch),
         onClose: () => setStyleOpen(false),
-        closeOnSelectIcon: true,
+        closeOnSelectIcon: false,
         closeOnSelectColor: false,
       })
     ) : null,
-    // 展开编辑区：仅 数据源 + 提示词 两行（名称与图标颜色已直接在上方第一行修改）
+
+    // 展开编辑区：仅 数据源 + 提示词 两行
     expanded ? h("div", { style: { padding: "11px 14px 13px", borderTop: "1px solid rgba(15,23,42,0.07)", display: "grid", gridTemplateColumns: "54px minmax(0, 1fr)", columnGap: "12px", rowGap: "10px", alignItems: "center", background: "#fff" } },
       h("span", { style: labelStyle(false) }, "数据源"),
       h("div", { style: { display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 } },
@@ -192,24 +207,80 @@ function DataVoiceStarterCardEditor(props) {
           )),
           h("button", {
             type: "button",
+            ref: srcTriggerRef,
+            "data-dv-source-trigger": card.id,
             onClick: () => setPickerOpen(!pickerOpen),
-            style: { height: "24px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.12)", background: pickerOpen ? "#eff6ff" : "#fff", color: pickerOpen ? brandBlue : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" }
+            style: { height: "24px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.12)", background: pickerOpen ? "#eff6ff" : "#fff", color: pickerOpen ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" }
           }, pickerOpen ? "收起引用" : "+ 引用数据源"),
           h("span", { style: { fontSize: "11px", color: "#94a3b8", marginLeft: "2px" } }, (card.items || []).length ? "运行时自动携带 @ 引用" : "未绑定（仅发送提示词文本）")
         ),
-        pickerOpen ? h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "6px", padding: "7px 9px", borderRadius: "8px", background: "#f8fafc", border: "1px solid rgba(15,23,42,0.07)" } },
-          h("select", { value: srcPick, "aria-label": "选择数据源", onChange: (e) => { setSrcPick(e.target.value); setTblPick(""); }, style: Object.assign({}, compactSelectStyle, { width: "auto", minWidth: "150px", maxWidth: "240px" }) },
-            h("option", { value: "" }, "选择数据源…"),
-            sources.map((s) => h("option", { key: s.id, value: s.id }, s.name))
+
+        // 精美自定义数据源选择下拉面板（替代原生 select：搜索条 + 图标数据源列表 + 范围胶囊组 + 底部状态与按钮）
+        pickerOpen ? h("div", {
+          ref: srcPanelRef,
+          "data-dv-source-panel": card.id,
+          style: { border: "1px solid rgba(15,23,42,0.11)", borderRadius: "12px", background: "#fff", boxShadow: "0 8px 28px rgba(15,23,42,0.09)", overflow: "hidden", display: "flex", flexDirection: "column" },
+        },
+          h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", borderBottom: "1px solid rgba(15,23,42,0.07)", background: "#fafbfc" } },
+            dvscMiniSvg(searchIconEntry, 14, "#94a3b8"),
+            h("input", {
+              value: srcQuery,
+              onChange: (e) => setSrcQuery(e.target.value),
+              placeholder: "搜索数据源名称…",
+              "aria-label": "搜索数据源",
+              style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", fontSize: "12.5px", color: "#0f172a", fontFamily: "inherit", padding: 0 },
+            }),
+            h("button", { type: "button", title: "关闭选择", "aria-label": "关闭数据源选择", onClick: resetSrcPicker, style: { border: 0, background: "transparent", color: "#94a3b8", cursor: "pointer", fontSize: "16px", lineHeight: 1, padding: "0 2px" } }, "×")
           ),
-          srcPick ? h("select", { value: tblPick, "aria-label": "选择数据表", onChange: (e) => setTblPick(e.target.value), style: Object.assign({}, compactSelectStyle, { width: "auto", minWidth: "130px", maxWidth: "220px" }) },
-            h("option", { value: "" }, "整张数据源（不限单表）"),
-            srcTables.map((t) => h("option", { key: t.tableId, value: t.tableId }, t.displayName || t.tableId))
+          h("div", { style: { maxHeight: "164px", overflowY: "auto", padding: "6px", display: "flex", flexDirection: "column", gap: "2px" } },
+            filteredSources.length ? filteredSources.map((src) => {
+              const selected = srcPick === src.id;
+              const tCount = tables.filter((t) => t.sourceId === src.id).length;
+              const kindText = tCount ? (tCount + " 张表") : (src.kind ? String(src.kind) : "数据源");
+              return h("button", {
+                key: src.id, type: "button", "data-dv-source-option": src.id,
+                onClick: () => { setSrcPick(src.id); setTblPick(""); },
+                style: { display: "flex", alignItems: "center", gap: "10px", width: "100%", padding: "6px 8px", borderRadius: "8px", border: selected ? "1px solid rgba(37,99,235,0.28)" : "1px solid transparent", background: selected ? "#eff6ff" : "transparent", cursor: "pointer", textAlign: "left", fontFamily: "inherit", boxSizing: "border-box" },
+              },
+                h("span", { style: { width: "30px", height: "30px", borderRadius: "8px", background: selected ? "#dbeafe" : "#f1f5f9", display: "inline-flex", alignItems: "center", justifyContent: "center", flex: "none", boxSizing: "border-box" } },
+                  dvscMiniSvg(dbIconEntry, 15, selected ? "#2563eb" : "#64748b")
+                ),
+                h("span", { style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1 } },
+                  h("span", { style: { fontSize: "12.5px", fontWeight: 500, color: selected ? "#1d4ed8" : "#1f2328", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, src.name || src.id),
+                  h("span", { style: { fontSize: "11px", color: selected ? "#3b82f6" : "#94a3b8" } }, kindText)
+                ),
+                selected ? dvscMiniSvg(checkIconEntry, 15, "#2563eb", 2.2) : null
+              );
+            }) : h("div", { style: { padding: "18px 10px", textAlign: "center", fontSize: "12px", color: "#94a3b8" } }, sources.length ? "没有匹配的数据源，换个关键词试试" : "当前还没有登记数据源")
+          ),
+          srcPick ? h("div", { style: { padding: "9px 12px 10px", borderTop: "1px solid rgba(15,23,42,0.07)", background: "#fcfdff" } },
+            h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "7px" } },
+              h("span", { style: { fontSize: "11px", fontWeight: 600, color: "#64748b" } }, "引用范围"),
+              h("span", { style: { fontSize: "11px", color: "#94a3b8" } }, "可选整张数据源或指定单表")
+            ),
+            h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", maxHeight: "78px", overflowY: "auto" } },
+              [{ id: "", label: "整张数据源" }].concat(srcTables.map((t) => ({ id: t.tableId, label: t.displayName || t.tableId }))).map((op) => {
+                const on = tblPick === op.id;
+                return h("button", {
+                  key: op.id || "__all__", type: "button", "data-dv-scope-chip": op.id || "all",
+                  onClick: () => setTblPick(op.id),
+                  style: { height: "24px", padding: "0 10px", borderRadius: "12px", border: "1px solid " + (on ? "#2563eb" : "rgba(15,23,42,0.12)"), background: on ? "#eff6ff" : "#fff", color: on ? "#1d4ed8" : "#475569", fontSize: "11.5px", fontWeight: on ? 600 : 400, cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" },
+                }, op.label);
+              })
+            )
           ) : null,
-          h("button", { type: "button", disabled: !srcPick, onClick: () => { const t = srcTables.find((x) => x.tableId === tblPick); addItem(srcPick, tblPick || undefined, t ? (t.displayName || t.tableId) : undefined); }, style: dvscBtnStyle("primary", { height: "26px", fontSize: "11.5px", opacity: srcPick ? 1 : 0.45 }) }, "添加"),
-          h("button", { type: "button", onClick: () => { setPickerOpen(false); setSrcPick(""); setTblPick(""); }, style: dvscBtnStyle("ghost", { height: "26px", fontSize: "11.5px" }) }, "取消")
+          h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "9px 12px", borderTop: "1px solid rgba(15,23,42,0.07)", background: "#fff" } },
+            h("span", { style: { fontSize: "11.5px", color: srcPick ? "#334155" : "#94a3b8", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 } },
+              srcPick ? ("将引用 @" + srcNameOf(srcPick) + (tblPick ? " · 指定数据表" : " · 整张数据源")) : "点击上方选择一个数据源"
+            ),
+            h("div", { style: { display: "flex", alignItems: "center", gap: "6px", flex: "none" } },
+              h("button", { type: "button", onClick: resetSrcPicker, style: dvscBtnStyle("ghost", { height: "28px", fontSize: "12px" }) }, "取消"),
+              h("button", { type: "button", disabled: !srcPick, "data-dv-source-add-confirm": card.id, onClick: () => { const t = srcTables.find((x) => x.tableId === tblPick); addItem(srcPick, tblPick || undefined, t ? (t.displayName || t.tableId) : undefined); }, style: dvscBtnStyle("primary", { height: "28px", fontSize: "12px", opacity: srcPick ? 1 : 0.42 }) }, "添加引用")
+            )
+          )
         ) : null
       ),
+
       h("span", { style: labelStyle(true) }, "提示词"),
       h("textarea", {
         value: card.prompt,
