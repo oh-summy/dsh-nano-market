@@ -129,7 +129,7 @@ export async function buildQueryRulesContext(
   tenant: string,
   cfg: SourceConfig,
   args: Record<string, unknown>,
-): Promise<{ tableIds: string[]; text: string }> {
+): Promise<{ tableIds: string[]; sourceIncluded: boolean; text: string }> {
   const adapter = getAdapter(cfg.kind);
   let refTableIds: string[] = [];
   try { refTableIds = (await adapter.listTables(cfg)).map((t) => t.tableId); } catch { refTableIds = []; }
@@ -153,32 +153,39 @@ export async function buildQueryRulesContext(
   }
 
   const sections: string[] = [];
+  const includedTableIds: string[] = [];
   const overflowTables: string[] = [];
+  let sourceIncluded = false;
   let usedChars = 0;
   const headerBudget = 700;
+  const budget = MAX_RULES_TOTAL_CHARS - headerBudget;
 
   const srcProf = await store.readProfile(tenant, cfg.id, undefined, cfg.kind).catch(() => null);
   if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
-    const block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
-    if (usedChars + block.length <= MAX_RULES_TOTAL_CHARS - headerBudget) {
+    let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+    if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+    if (usedChars + block.length <= budget) {
       sections.push(block);
       usedChars += block.length;
+      sourceIncluded = true;
     }
   }
 
   for (const tid of involved) {
     const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
     if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-    const block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
-    if (usedChars + block.length <= MAX_RULES_TOTAL_CHARS - headerBudget) {
+    let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
+    if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+    if (usedChars + block.length <= budget) {
       sections.push(block);
       usedChars += block.length;
+      includedTableIds.push(tid);
     } else {
       overflowTables.push(tid);
     }
   }
 
-  if (!sections.length) return { tableIds: involved, text: "" };
+  if (!sections.length) return { tableIds: [], sourceIncluded: false, text: "" };
   if (overflowTables.length) {
     sections.push("（其余涉及表 " + overflowTables.join("、") + " 的规则因单次篇幅上限未展开，需要时用 datavoice_read_profile({ sourceId: " + JSON.stringify(cfg.id) + ", tableIds: " + JSON.stringify(overflowTables) + " }) 读取。）");
   }
@@ -187,5 +194,80 @@ export async function buildQueryRulesContext(
     "只附带本次 SQL/参数实际涉及的表规则与源级通用规则（未涉及表的规则不展开）。作答前必须先读完并遵守：",
     "",
   ].join("\n");
-  return { tableIds: involved, text: head + sections.join("\n\n") };
+  return { tableIds: includedTableIds, sourceIncluded, text: head + sections.join("\n\n") };
+}
+/**
+ * 为 PTC 模式补注构建「当前会话尚未下发过的」增量规则（只读本地磁盘档案 store.readProfile，
+ * 绝不调用 adapter.listTables 触发远端 API 探查，耗时 <5ms）：
+ * 返回 text 仅包含本次查询涉及、但 alreadyKeys 中没有的规则块。
+ */
+export async function buildOfflineMissingRules(
+  store: DataVoiceStore,
+  tenant: string,
+  cfg: SourceConfig,
+  args: Record<string, unknown>,
+  alreadyKeys: ReadonlySet<string>,
+): Promise<{ text: string; addedKeys: string[] }> {
+  const local = await store.listTableProfiles(tenant, cfg.id).catch(() => []);
+  const localTables = local.map((x) => x.tableId);
+  const candidates: string[] = [];
+  const pushCand = (v: unknown) => { const s = String(v || "").trim(); if (s) candidates.push(s); };
+  if (args.tableId) pushCand(args.tableId);
+  if (Array.isArray(args.tables)) for (const t of args.tables) pushCand(t);
+  if (args.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) candidates.push(t);
+  if (Array.isArray(args.queries)) {
+    for (const q of args.queries) {
+      const sql = q && typeof q === "object" ? String((q as Record<string, unknown>).sql || "") : "";
+      if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) candidates.push(t);
+    }
+  }
+
+  let involved = resolveInvolvedTableIds(localTables, candidates, MAX_RULE_TABLES);
+  if (!localTables.length) {
+    const cleaned: string[] = [];
+    for (const c of candidates) {
+      const s = cleanTableIdent(c);
+      if (s && !cleaned.includes(s)) cleaned.push(s);
+      if (cleaned.length >= MAX_RULE_TABLES) break;
+    }
+    involved = cleaned;
+  }
+
+  const sections: string[] = [];
+  const addedKeys: string[] = [];
+  let usedChars = 0;
+  // 单块预截断到 C、整批预算 2C：数学上保证前两块（源级 + 本表）即便各自顶满也必然同时装得下，绝不互相挤掉
+  const blockCap = MAX_RULES_TOTAL_CHARS;
+  const totalCap = MAX_RULES_TOTAL_CHARS * 2;
+  const srcKey = "src:" + cfg.id;
+  if (!alreadyKeys.has(srcKey)) {
+    const srcProf = await store.readProfile(tenant, cfg.id, undefined, cfg.kind).catch(() => null);
+    if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
+      let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+      if (block.length > blockCap) block = block.slice(0, blockCap - 60) + "\n…（单块超长已截断，完整规则见 read_profile）";
+      sections.push(block);
+      usedChars += block.length;
+      addedKeys.push(srcKey);
+    }
+  }
+  for (const tid of involved) {
+    const k = "tbl:" + cfg.id + ":" + tid;
+    if (alreadyKeys.has(k)) continue;
+    const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
+    if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
+    let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
+    if (block.length > blockCap) block = block.slice(0, blockCap - 60) + "\n…（单块超长已截断，完整规则见 read_profile）";
+    if (usedChars + block.length > totalCap) continue;
+    sections.push(block);
+    usedChars += block.length;
+    addedKeys.push(k);
+  }
+  if (!sections.length) return { text: "", addedKeys: [] };
+  const text = [
+    "### 本次查询涉及表的正式规则（数说自动补齐 · 同一会话按表去重只下发一次）",
+    "你在 run_code 里调用 datavoice_query 查到的以下规则此前尚未在当前对话下发过（PTC 模式下工具返回对象中的 rulesContext 不会自动展示给你，已由插件在此直接附上）。作答前必须遵守其中的暗号/话术、枚举口径与计算公式（无需再调 datavoice_read_profile 重读）：",
+    "",
+    sections.join("\n\n"),
+  ].join("\n");
+  return { text, addedKeys };
 }

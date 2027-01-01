@@ -5,7 +5,7 @@ import os, { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fs, { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import net from "node:net";
@@ -1496,28 +1496,25 @@ async function parseTextIntoProfileProposals(ctx, store, opts) {
 // src/profile-skills.ts
 const TABLE_MATCHING_SKILL = {
 	name: "datavoice-table-matching",
-	description: "数据档案渐进式找表与规则执行规范（当用户想查数据、指定或 @ 了表、需要按数据档案规则分析时使用）：@表 直接遵守预读规则；@数据源 只含源规则与概述，表级规则随 datavoice_query 结果自动附带；未指定表时用核心关键词召回候选对比，减少轮次。",
-	whenToUse: "用户提出数据查询/分析需求（无论是否指定表或 @ 了表），需要找表、按数据档案规则取数分析时使用。",
+	description: "数据档案渐进式找表规范（仅在用户未指定具体数据源/表、不知道查哪张表时使用）：用业务关键词召回候选表、批量读 2~3 张规则对比并验证选表。若用户已用 @ 指定数据源/表或上下文已有预读规则，请勿加载本 Skill，直接加载对应分析方法 Skill 并遵守查询自动附带的规则。",
+	whenToUse: "用户提出数据查询/分析需求但没有指定具体表或数据源，需要先找到合适的数据表时使用。",
 	content: [
-		"# datavoice-table-matching — 数据档案驱动的找表与规则执行规范",
+		"# datavoice-table-matching — 数据档案渐进式找表规范",
 		"",
-		"## 一、两种入口与「档案规则什么时候生效」",
-		"1. **入口 A：用户已指定了表/源（如 @demo.orders、直接说用 sales_dw 的 orders 表）**",
-		"   - 若 @ 的是「具体表」：数说会在用户消息旁预读注入该表【数据档案正式规则】（含表规则与源级规则）和少量样本（消息中带「目标表数据档案」段）。",
-		"   - 若 @ 的是「数据源」而非某张表：预读只注入【源级通用规则】与各表【概述】（刻意不含各表表级规则，避免一次性塞入全源几十张表规则塞爆上下文）。此时凡本次回答实际查询/使用了某张表的数据，datavoice_query 会在结果上方自动附带这些表的正式规则——收到结果后必须读完再作答，并把涉及表的暗号/话术与源级暗号一并逐一告知用户（不能只报源暗号）。仅在为选表而需要完整列结构/示例 SQL 时才额外调 datavoice_read_profile（可用 tableIds 一次批量读 2~3 张候选表）。",
-		"   - **必须逐条阅读并严格遵守这些已注入的正式规则**——包括其中的「暗号/固定话术要求」「反问规则（先问用户再查）」「业务过滤规则」「计算公式」「连表规则」。这些规则的优先级高于样本数据的直觉推断！",
-		"   - 若上下文里已经附带了数据档案规则，**不要再重复调用 datavoice_read_profile**，直接按规则执行；若上下文只有样本没附规则（例如旧格式标签），才主动调 datavoice_read_profile 读取。",
-		"   - **取数工具使用要点（避免绕路与误判口径）**：优先直接用 datavoice_query 的只读 SQL 完成统计（一次 queries 数组可批量跑多条 SQL）。sqlite / pg / mysql / bq(BigQuery) / clickhouse 均已支持原生 SQL 下推，返回 scope=\"full\" 即为源库全表精确结果（tableId 传唯一短表名或 dataset.table 均可自动匹配；SQL 正文里推荐写 dataset.table 完整表名（BQ 也可写 project.dataset.table 或反引号全名），写唯一裸表名时插件也会自动补全源配置的 dataset 前缀）。**严禁**把 scope=\"sample\"（含 scopeNote 样本警告）的内存库统计结果当作全表精确数字汇报；若意外拿到 sample 结果或原生下推报错，先用清晰错误信息修正 SQL（1~2 次内解决），不要无目的盲试表名或默认转去 bash 调 bq CLI（bash 双引号内反引号会被 shell 当命令替换吃掉）。",
-		"2. **入口 B：用户只说了想查什么数据，没有指定具体表** → 按下面「少轮次渐进找表四步」执行。",
+		"## 〇、职责边界（最高优先级，防止与分析方法 Skill 抢入口）",
+		"- 本 Skill 的唯一职责是「用户没有指明查哪张表 / 哪个数据源时，帮模型找准候选表」。",
+		"- **当用户已经用 @ 指定了数据源或表（消息里含 <data_source> / <referenced-data-sources> 预读规则），或者已明确说要用哪张表时：绝对不要加载本 Skill！** 数据档案规则已由预读注入与 datavoice_query 自动附带的 rulesContext 完整下发，直接遵守规则即可，不需要找表 Skill 当「读规则前置」。",
+		"- 用户已指定数据源/表后的具体干活方法：做数据质量体检/清洗去重/关联排雷请直接加载「datavoice-processing」；算指标/同比环比/结构/漏斗/留存请直接加载「datavoice-analysis」；找涨跌原因/归因/活动效果/预测请直接加载「datavoice-insight」。这些方法论 Skill 与数据档案规则自动联动，不要绕道本找表 Skill。",
 		"",
-		"## 二、未指定表时：少轮次渐进找表（目标 2~4 次工具内找准候选表）",
+		"## 一、未指定表时：少轮次渐进找表（目标 2~4 次工具内找准候选表）",
 		"- **第 1 步 · 提炼核心关键词并检索（1 次工具）**：先理解用户到底想分析什么业务对象/指标，提炼 **2~5 个核心业务名词关键词**（例如用户问「这个月各平台卖货收入如何」→ 提炼「订单 销售 收入 渠道」，不要整句照搬），调用一次 datavoice_profile_overviews({ keyword: \"词1 词2\", limit: 12 })（若已知限定某数据源可加 sourceId）。",
 		"  工具会在所有档案头部元数据（概述 summary / 适用 when_to_use / 不适用 when_not_to_use / 关键词 keywords）中打分排序，只返回 Top 候选（带 totalMatchingTables / returnedTables）。若返回 zeroKeywordHit: true，换一组更贴近业务的上位词再试**最多 1 次**；仍 0 命中就停止穷举，直接问用户确认数据方向。",
 		"- **第 2 步 · 批量读取 2~3 张候选表完整档案对比（1~2 次工具）**：从上一步结果里挑最像的 **2~3 张候选表**（结合 overview_status、summary、when_to_use、when_not_to_use），调 datavoice_read_profile({ sourceId, tableIds: [\"表A\", \"表B\"] }) **一次批量读取它们的正式规则与源级规则进行对比**（若候选在不同数据源，可同时发多个 datavoice_read_profile 调用）。",
 		"- **第 3 步 · 一次批量样本反查验证（0~1 次工具）**：如果对比规则后仍分不清哪张表最合适（或字段枚举值不确定），用**一次** datavoice_query({ sourceId, queries: [{ name: \"t1\", sql: \"...\" }, { name: \"t2\", sql: \"...\" }] }) 批量拉少量样本/枚举分布同时验证多张表，选定最契合用户需求的表。",
-		"- **第 4 步 · 先澄清再取数**：若选定表的规则中存在「反问规则」且命中当前问题，必须先向用户提问澄清（用 ask_user_question 给选项）；确认后按全部正式规则执行 datavoice_query 完成分析。",
+		"- **第 4 步 · 规则遵守与先问再算**：候选表选定后，datavoice_query 会在查询结果上方自动附带这些表的正式规则（含暗号/话术、计算公式、枚举口径、连表规则、反问规则）——收到结果后必须读完再作答，反问规则仅在其场景被严格满足（问题缺少关键口径导致无法唯一计算）时才先问；问题已明确给出指标/时间窗/维度时直接按默认口径算完给结论（末尾一行注明口径假设），不要问卷式追问；涉及表的暗号与源级暗号一并告知。确认表后若需做深度指标拆解或归因，再按需加载「datavoice-analysis」或「datavoice-insight」方法论 Skill。",
+		"- **取数范围口径**：sqlite / pg / mysql / bq(BigQuery) / clickhouse 走原生 SQL 下推返回 scope=full；非 SQL 源（CSV/Excel/在线表格）若载入行数未达 maxRows 上限（即全量载入未截断）同样返回 scope=full，只有被截断的表才返回 scope=sample 并附样本警告——**仅当返回 scope=sample 时才不可当作全表精确数字汇报，也禁止绕过工具去 bash 翻底层文件**。",
 		"",
-		"## 三、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
+		"## 二、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
 		"正常使用且顺利找到表、1~2 次 SQL 就准确拿到结果时**绝对不要发起回溯**，严禁「每用一次表就写一条规则/关键词」。只有出现明显的「高成本探索才找到」「因为档案没写清而错失了本该用的表返工」「用户补充了档案外的新信息」或「取数绕路/口径踩坑或用户主动复盘」时，才在回答完用户问题后按 datavoice-rules-archive Skill 提出精简的回溯补全建议。"
 	].join("\n")
 };
@@ -5502,27 +5499,35 @@ async function buildQueryRulesContext(store, tenant, cfg, args) {
 	let involved = resolveInvolvedTableIds(refTableIds, candidates, 8);
 	if (!refTableIds.length) involved = resolveInvolvedTableIds((await store.listTableProfiles(tenant, cfg.id).catch(() => [])).map((x) => x.tableId), candidates, 8);
 	const sections = [];
+	const includedTableIds = [];
 	const overflowTables = [];
+	let sourceIncluded = false;
 	let usedChars = 0;
+	const budget = 8300;
 	const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
 	if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
-		const block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
-		if (usedChars + block.length <= 8300) {
+		let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+		if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length <= budget) {
 			sections.push(block);
 			usedChars += block.length;
+			sourceIncluded = true;
 		}
 	}
 	for (const tid of involved) {
 		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
 		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
-		const block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
-		if (usedChars + block.length <= 8300) {
+		let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
+		if (block.length > budget && !sections.length) block = block.slice(0, budget) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length <= budget) {
 			sections.push(block);
 			usedChars += block.length;
+			includedTableIds.push(tid);
 		} else overflowTables.push(tid);
 	}
 	if (!sections.length) return {
-		tableIds: involved,
+		tableIds: [],
+		sourceIncluded: false,
 		text: ""
 	};
 	if (overflowTables.length) sections.push("（其余涉及表 " + overflowTables.join("、") + " 的规则因单次篇幅上限未展开，需要时用 datavoice_read_profile({ sourceId: " + JSON.stringify(cfg.id) + ", tableIds: " + JSON.stringify(overflowTables) + " }) 读取。）");
@@ -5532,8 +5537,176 @@ async function buildQueryRulesContext(store, tenant, cfg, args) {
 		""
 	].join("\n");
 	return {
-		tableIds: involved,
+		tableIds: includedTableIds,
+		sourceIncluded,
 		text: head + sections.join("\n\n")
+	};
+}
+/**
+* 为 PTC 模式补注构建「当前会话尚未下发过的」增量规则（只读本地磁盘档案 store.readProfile，
+* 绝不调用 adapter.listTables 触发远端 API 探查，耗时 <5ms）：
+* 返回 text 仅包含本次查询涉及、但 alreadyKeys 中没有的规则块。
+*/
+async function buildOfflineMissingRules(store, tenant, cfg, args, alreadyKeys) {
+	const localTables = (await store.listTableProfiles(tenant, cfg.id).catch(() => [])).map((x) => x.tableId);
+	const candidates = [];
+	const pushCand = (v) => {
+		const s = String(v || "").trim();
+		if (s) candidates.push(s);
+	};
+	if (args.tableId) pushCand(args.tableId);
+	if (Array.isArray(args.tables)) for (const t of args.tables) pushCand(t);
+	if (args.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) candidates.push(t);
+	if (Array.isArray(args.queries)) for (const q of args.queries) {
+		const sql = q && typeof q === "object" ? String(q.sql || "") : "";
+		if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) candidates.push(t);
+	}
+	let involved = resolveInvolvedTableIds(localTables, candidates, 8);
+	if (!localTables.length) {
+		const cleaned = [];
+		for (const c of candidates) {
+			const s = cleanTableIdent(c);
+			if (s && !cleaned.includes(s)) cleaned.push(s);
+			if (cleaned.length >= 8) break;
+		}
+		involved = cleaned;
+	}
+	const sections = [];
+	const addedKeys = [];
+	let usedChars = 0;
+	const blockCap = MAX_RULES_TOTAL_CHARS;
+	const totalCap = MAX_RULES_TOTAL_CHARS * 2;
+	const srcKey = "src:" + cfg.id;
+	if (!alreadyKeys.has(srcKey)) {
+		const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
+		if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
+			let block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+			if (block.length > blockCap) block = block.slice(0, 8940) + "\n…（单块超长已截断，完整规则见 read_profile）";
+			sections.push(block);
+			usedChars += block.length;
+			addedKeys.push(srcKey);
+		}
+	}
+	for (const tid of involved) {
+		const k = "tbl:" + cfg.id + ":" + tid;
+		if (alreadyKeys.has(k)) continue;
+		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
+		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
+		let block = ["【表 " + tid + " 正式规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(p.rules)].join("\n");
+		if (block.length > blockCap) block = block.slice(0, 8940) + "\n…（单块超长已截断，完整规则见 read_profile）";
+		if (usedChars + block.length > totalCap) continue;
+		sections.push(block);
+		usedChars += block.length;
+		addedKeys.push(k);
+	}
+	if (!sections.length) return {
+		text: "",
+		addedKeys: []
+	};
+	return {
+		text: [
+			"### 本次查询涉及表的正式规则（数说自动补齐 · 同一会话按表去重只下发一次）",
+			"你在 run_code 里调用 datavoice_query 查到的以下规则此前尚未在当前对话下发过（PTC 模式下工具返回对象中的 rulesContext 不会自动展示给你，已由插件在此直接附上）。作答前必须遵守其中的暗号/话术、枚举口径与计算公式（无需再调 datavoice_read_profile 重读）：",
+			"",
+			sections.join("\n\n")
+		].join("\n"),
+		addedKeys
+	};
+}
+// src/session-rule-ledger.ts
+const MAX_TRACKED_SESSIONS = 256;
+const LOCK_TIMEOUT_MS = 2500;
+const ledgers = /* @__PURE__ */ new Map();
+const locks = /* @__PURE__ */ new Map();
+function normKey(sessionId) {
+	return String(sessionId == null ? "" : sessionId).trim();
+}
+function ruleKeySource(sourceId) {
+	return "src:" + String(sourceId || "");
+}
+function ruleKeyTable(sourceId, tableId) {
+	return "tbl:" + String(sourceId || "") + ":" + String(tableId || "");
+}
+function getSessionRuleLedger(sessionId) {
+	const sid = normKey(sessionId);
+	if (!sid) return /* @__PURE__ */ new Set();
+	const existing = ledgers.get(sid);
+	if (existing) {
+		ledgers.delete(sid);
+		ledgers.set(sid, existing);
+		return existing;
+	}
+	const set = /* @__PURE__ */ new Set();
+	ledgers.set(sid, set);
+	while (ledgers.size > MAX_TRACKED_SESSIONS) {
+		let victim;
+		for (const k of ledgers.keys()) if (!locks.has(k)) {
+			victim = k;
+			break;
+		}
+		if (victim === void 0) break;
+		ledgers.delete(victim);
+	}
+	return set;
+}
+function sessionIdOfAgent(agent) {
+	const a = agent || {};
+	const sess = a.session;
+	return normKey(sess && sess.id || a.sessionId || "");
+}
+/**
+* 按会话串行执行规则查重与 deferContext。
+* 带过期令牌 guard：若临界区超时让调用方先行返回数据结果，后台尚未结束的迟到 fn 会在提交副作用前检查 guard.isExpired() 并放弃执行，
+* 绝不往已结束收集的工具上下文里 deferContext、也不污染账本（规则留给后续查询自愈补发，宁重复勿漏发）。
+*/
+function runWithSessionRuleLock(sessionId, fn, opts) {
+	const key = normKey(sessionId) || "__anon__";
+	const timeoutMs = opts && opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : LOCK_TIMEOUT_MS;
+	const prev = locks.get(key) || Promise.resolve();
+	let expired = false;
+	const guard = { isExpired: () => expired };
+	const next = prev.catch(() => void 0).then(() => fn(guard));
+	next.catch(() => void 0);
+	const raced = new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			expired = true;
+			reject(/* @__PURE__ */ new Error("data-voice rule lock critical-section timeout"));
+		}, timeoutMs);
+		if (typeof timer.unref === "function") timer.unref();
+		next.then((v) => {
+			clearTimeout(timer);
+			resolve(v);
+		}, (e) => {
+			clearTimeout(timer);
+			reject(e);
+		});
+	});
+	const tail = raced.then(() => void 0, () => void 0);
+	locks.set(key, tail);
+	tail.then(() => {
+		if (locks.get(key) === tail) locks.delete(key);
+	});
+	return raced;
+}
+/** 仅供单元测试观测内部 Map 规模（验证无泄漏），业务代码勿用 */
+function __ruleLedgerInternalsForTest() {
+	return {
+		ledgers: ledgers.size,
+		locks: locks.size
+	};
+}
+function buildRuleDeferMessage(text) {
+	return {
+		id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-rule-" + Date.now() + "-" + Math.random().toString(16).slice(2),
+		role: "user",
+		source: {
+			kind: "plugin:data-voice",
+			form: "recall"
+		},
+		content: [{
+			type: "text",
+			text: String(text || "")
+		}]
 	};
 }
 // src/query-tool.ts
@@ -5555,7 +5728,20 @@ async function resolveSource(store, sourceId) {
 	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
 	return found;
 }
-const SAMPLE_SCOPE_NOTE = "注意：本次统计在样本内存库上执行（scope=sample，非全量数据），COUNT/SUM/GROUP BY 等数字仅代表已载入样本，不可当作全表精确结果汇报！";
+function makeSampleScopeNote(tid, maxScan) {
+	return "注意：本次 SQL 引用的表「" + tid + "」载入行数已达 maxRows=" + maxScan + " 截断上限（scope=sample），COUNT/SUM/GROUP BY 等聚合数字仅为已载入样本统计，不可当作全表精确结果汇报！";
+}
+function sqlReferencesTable(sqlText, tableName) {
+	const lower = sqlText.toLowerCase(), t = tableName.toLowerCase();
+	const isWord = (c) => Boolean(c && /[a-z0-9_]/.test(c));
+	let from = 0;
+	while (true) {
+		const idx = lower.indexOf(t, from);
+		if (idx < 0) return false;
+		if (!isWord(lower[idx - 1]) && !isWord(lower[idx + t.length])) return true;
+		from = idx + 1;
+	}
+}
 function isNativeSqlKind(kind) {
 	return kind === "sqlite" || kind === "pg" || kind === "mysql" || kind === "bq" || kind === "clickhouse";
 }
@@ -5716,6 +5902,7 @@ async function querySourceData(deps, args) {
 			if (resolvedIds.errors.has(rawTid)) {
 				results.push({
 					label: rawTid,
+					name: rawTid,
 					table: rawTid,
 					columns: [],
 					rows: [],
@@ -5731,6 +5918,7 @@ async function querySourceData(deps, args) {
 				const cols = Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))).slice(0, 30);
 				results.push({
 					label: rawTid,
+					name: rawTid,
 					table: cid,
 					columns: cols,
 					rows: cleanRows,
@@ -5741,6 +5929,7 @@ async function querySourceData(deps, args) {
 			} catch (e) {
 				results.push({
 					label: rawTid,
+					name: rawTid,
 					table: cid,
 					columns: [],
 					rows: [],
@@ -5764,6 +5953,7 @@ async function querySourceData(deps, args) {
 			const cleanRows = rows.map((r) => toLossless(r));
 			results.push({
 				label: t.label,
+				name: t.label,
 				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
 				rows: cleanRows,
 				rowCount: cleanRows.length,
@@ -5773,6 +5963,7 @@ async function querySourceData(deps, args) {
 		} catch (e) {
 			results.push({
 				label: t.label,
+				name: t.label,
 				columns: [],
 				rows: [],
 				rowCount: 0,
@@ -5792,7 +5983,21 @@ async function querySourceData(deps, args) {
 		let targetIds = [];
 		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
 		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 12).map((r) => r.tableId);
+		let allRefs = null;
+		try {
+			allRefs = await adapter.listTables(cfg);
+		} catch {
+			allRefs = null;
+		}
+		const sqlCands = [];
+		if (args?.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) sqlCands.push(t);
+		if (Array.isArray(args?.queries)) for (const q of args.queries) {
+			const sql = q && typeof q === "object" ? String(q.sql || "") : "";
+			if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) sqlCands.push(t);
+		}
+		if (!targetIds.length && allRefs) targetIds = allRefs.slice(0, 12).map((r) => r.tableId);
+		for (const c of sqlCands) if (!targetIds.includes(c)) targetIds.push(c);
+		targetIds = targetIds.slice(0, 30);
 		const resolved = await resolveCanonicalTableIds(adapter, cfg, targetIds);
 		let canonicalTargets = Array.from(new Set(resolved.canonical));
 		let truncatedTables = false;
@@ -5800,7 +6005,8 @@ async function querySourceData(deps, args) {
 			canonicalTargets = canonicalTargets.slice(0, 20);
 			truncatedTables = true;
 		}
-		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
+		const maxScan = Math.max(200, Math.min(2e4, Math.trunc(Number(args?.maxRows) || 2e3)));
+		const truncatedTableNames = /* @__PURE__ */ new Set();
 		const used = /* @__PURE__ */ new Set();
 		const loadErrors = [];
 		if (truncatedTables) loadErrors.push("指定表数量超过单次上限，本次仅载入前 20 张表");
@@ -5812,6 +6018,11 @@ async function querySourceData(deps, args) {
 			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
 			db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
 			used.add(pName);
+			if (rs.length >= maxScan) {
+				truncatedTableNames.add(tid);
+				truncatedTableNames.add(pName);
+				truncatedTableNames.add(shortName);
+			}
 			if (cols.length) {
 				const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
 				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
@@ -5824,22 +6035,28 @@ async function querySourceData(deps, args) {
 			loadErrors.push("表 " + tid + " 载入样本失败: " + String(e?.message || e).slice(0, 120));
 		}
 		const results = [];
-		const defaultTargets = !args.tableId && !args.tables && canonicalTargets.length < 20 ? "（本次未指定 tableId，仅载入了部分表：" + canonicalTargets.map((x) => x.split(".").pop()).join("、") + "；如需跨全源查表请传 tableId 或 tables）" : "";
+		const loadedLabel = canonicalTargets.map((x) => x.split(".").pop()).join("、");
+		const makeScopeHint = (errText) => /no such table/i.test(errText) ? "（本次内存库已载入表：" + loadedLabel + "；如需跨更多表查询请在 tables 参数中显式指定）" : "";
 		for (const t of sqlTasks) try {
 			const clean = assertReadOnlySql(t.sql, "sqlite");
 			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
+			const hitTrunc = Array.from(truncatedTableNames).find((tn) => sqlReferencesTable(clean, tn));
+			const isSample = Boolean(hitTrunc) || truncatedTables;
 			results.push({
 				label: t.label,
+				name: t.label,
 				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
 				rows: cleanRows,
 				rowCount: cleanRows.length,
-				scope: "sample",
-				scopeNote: SAMPLE_SCOPE_NOTE
+				scope: isSample ? "sample" : "full",
+				...isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}
 			});
 		} catch (e) {
-			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
+			const baseMsg = String(e?.message || e).slice(0, 180);
+			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : makeScopeHint(baseMsg);
 			results.push({
 				label: t.label,
+				name: t.label,
 				columns: [],
 				rows: [],
 				rowCount: 0,
@@ -5862,7 +6079,7 @@ async function querySourceData(deps, args) {
 function makeQueryTool(deps) {
 	return {
 		name: "datavoice_query",
-		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。优先用 queries: [{ name, sql }] 一次批量传 5~15 条只读 SQL 合并取数，减少工具往返轮次。返回对象含 results 数组，每项字段为 { name, label（与 name 同值）, table?, columns, rows, rowCount, scope, scopeNote?, error? }——PTC（run_code）模式下只 inspect 你要看的数据行即可（推荐 for (const r of q.results) r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)），无需也不要去 inspect rulesContext：PTC 返回对象不重复挂全量 rulesContext，本次涉及且当前会话尚未下发过的正式规则由插件通过官方 deferContext 自动附在 run_code 结果之后补齐给你（同表规则全会话只下发一次，已 @ 预读过的不重复），看到补充规则块直接遵守其中的暗号/话术、枚举口径与公式即可，无需再调 read_profile 重读。PTC 下建议把结果存到 globalThis.__dvData（按业务名存 q.results.find(x => x.name === '...')?.rows），跨步复用不串变量。非 PTC 直接调用时规则（rulesContext）附在工具结果文本上方，同样只需下发一次的规则请直接复用上下文已有规则。SQL 模式（sqlite/pg/mysql/bq/clickhouse）原生下推返回 scope=full 全量精确值；非 SQL 源（CSV/Excel/飞书等）内存计算未触发 maxRows 截断时同样返回 scope=full（可直接当全量精确值汇报），仅触发截断时返回 scope=sample 并附 scopeNote。严禁用 bash/read 去翻底层原始 CSV 文件数行数。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5902,7 +6119,7 @@ function makeQueryTool(deps) {
 				},
 				maxRows: {
 					type: "number",
-					description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）"
+					description: "可选：非 SQL 源在内存计算时每表载入的最大行数（默认 2000，最大 20000；表行数小于该值即全量载入并返回 scope=full）"
 				}
 			},
 			required: ["sourceId"],
@@ -5915,7 +6132,10 @@ function makeQueryTool(deps) {
 					sourceId: { type: "string" },
 					sourceName: { type: "string" },
 					kind: { type: "string" },
-					results: { type: "array" },
+					results: {
+						type: "array",
+						description: "结果数组，每项含 name / label（同值）、columns、rows、rowCount、scope、error"
+					},
 					rulesContext: { type: "string" },
 					rulesTableIds: {
 						type: "array",
@@ -5933,33 +6153,56 @@ function makeQueryTool(deps) {
 				const v = value;
 				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
 				const list = Array.isArray(v.results) ? v.results : [];
-				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 name / label / columns / rows / rowCount / error）：");
 				if (v.rulesContext) lines.push("", v.rulesContext);
 				for (const item of list) {
 					lines.push("");
-					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
+					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 全量精确结果" : "scope=sample 截断样本结果") + "）"));
 					if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
 					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
 				}
-				if (v.rulesContext) lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 命中反问规则且用户尚未确认时，先简要提问确认再下最终结论。");
+				if (v.rulesContext) lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 反问规则仅在其触发条件被严格满足（用户问题缺少关键统计口径导致无法唯一确定计算对象）时才先确认；若用户问题已明确给出指标、时间范围或分析维度，直接按默认口径给出结论并在末尾一行注明口径假设即可，不要抛问卷打断输出。");
 				return [{
 					type: "text",
 					text: lines.join("\n")
 				}];
 			}
 		},
-		async execute(args) {
+		async execute(args, execCtx) {
 			const safeArgs = args || {};
 			const r = await querySourceData({
 				store: deps.store,
 				tenant: deps.tenant
 			}, safeArgs);
 			try {
-				const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
-				const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
-				if (rc.text) {
-					r.rulesContext = rc.text;
-					r.rulesTableIds = rc.tableIds;
+				const hasParent = Boolean(execCtx && execCtx.parent);
+				const canDefer = hasParent && typeof execCtx.deferContext === "function";
+				const sessionId = sessionIdOfAgent(execCtx && execCtx.agent);
+				if (canDefer) {
+					const runRuleInject = async (guard = { isExpired: () => false }) => {
+						const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+						const ledger = sessionId ? getSessionRuleLedger(sessionId) : /* @__PURE__ */ new Set();
+						const missing = await buildOfflineMissingRules(deps.store, deps.tenant, cfg, safeArgs, ledger);
+						if (!missing.text || guard.isExpired()) return;
+						await execCtx.deferContext(buildRuleDeferMessage(missing.text));
+						if (guard.isExpired()) return;
+						for (const k of missing.addedKeys || []) ledger.add(k);
+						r.rulesTableIds = (missing.addedKeys || []).filter((k) => k.startsWith("tbl:")).map((k) => k.slice(k.indexOf(":", 4) + 1));
+					};
+					if (sessionId) await runWithSessionRuleLock(sessionId, runRuleInject);
+					else await runRuleInject();
+				} else if (!hasParent) {
+					const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+					const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
+					if (rc.text) {
+						r.rulesContext = rc.text;
+						r.rulesTableIds = rc.tableIds;
+						if (sessionId) await runWithSessionRuleLock(sessionId, async () => {
+							const ledger = getSessionRuleLedger(sessionId);
+							if (rc.sourceIncluded) ledger.add(ruleKeySource(cfg.id));
+							for (const tid of rc.tableIds || []) ledger.add(ruleKeyTable(cfg.id, tid));
+						});
+					}
 				}
 			} catch {}
 			return toLossless(r);
@@ -6329,7 +6572,7 @@ function createDataVoiceTools(deps) {
 	};
 	const readProfile = {
 		name: "datavoice_read_profile",
-		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——它会在结果上方自动附带本次涉及表的正式规则，无需为拿规则逐表预读本工具。",
+		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——非 PTC 模式规则附在结果上方，PTC run_code 模式由插件自动通过 deferContext 补齐当前会话未下发过的规则并按表去重，无需为拿规则逐表预读本工具。字段路径约定：批量 tableIds 模式读返回的 tables[i]（规则 tables[i].rules，列定义 tables[i].columns 或 tables[i].schemaSnapshot.columns，两者同值；批量模式不返回顶层 profile）；单表 tableId 模式读 profile.rules 与 profile.schemaSnapshot.columns；源级模式读 profile.rules。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -6395,7 +6638,8 @@ function createDataVoiceTools(deps) {
 						overview_status: d.overview_status,
 						rules: d.rules,
 						pendingCount: d.pending.length,
-						columns: d.schemaSnapshot?.columns || void 0
+						columns: d.schemaSnapshot?.columns || [],
+						schemaSnapshot: { columns: d.schemaSnapshot?.columns || [] }
 					});
 				}
 				await deps.sync?.();
@@ -6404,11 +6648,10 @@ function createDataVoiceTools(deps) {
 					sourceId,
 					tableId: "",
 					tableIds: batchIds,
-					profile: {},
 					source_overview: srcProf ? srcProf.overview : void 0,
 					source_rules: srcRules,
 					tables: items,
-					message: "已一次读取 " + items.length + " 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules），请对比各表概述与规则选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。若多轮才找准或曾选错表，完成后请回溯反馈概述关键词缺口。"
+					message: "已一次读取 " + items.length + " 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules）。字段路径：每张表档案在 tables[i]——规则读 tables[i].rules，列定义读 tables[i].columns（或同值的 tables[i].schemaSnapshot.columns），概述读 tables[i].overview；批量模式不返回顶层 profile 对象。请对比选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。"
 				};
 			}
 			if (tableId) {
@@ -6427,7 +6670,7 @@ function createDataVoiceTools(deps) {
 						source_overview: srcProf ? srcProf.overview : void 0,
 						source_rules: srcRules
 					},
-					message: "已读取表级数据档案（profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）"
+					message: "已读取表级数据档案（列定义在 profile.schemaSnapshot.columns；profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）"
 				};
 			}
 			let onlyTableBlock = {};
@@ -8506,12 +8749,18 @@ function renderProfileRulesText(p, label) {
 	out.push("### " + label);
 	const ov = p.overview;
 	if (ov) out.push("- 概述：" + (ov.summary || "") + "；适用场景：" + (ov.when_to_use || "") + (ov.when_not_to_use ? "；不适用：" + ov.when_not_to_use : ""));
-	if (Array.isArray(p.rules) && p.rules.length) for (const r of p.rules) out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + r.content + (r.sql ? "（参考 SQL：" + r.sql + "）" : ""));
+	if (Array.isArray(p.rules) && p.rules.length) for (const r of p.rules) {
+		const casesSuffix = Array.isArray(r.cases) && r.cases.length ? "；取值对照：" + r.cases.map((c) => String(c && c.scene || "") + "=[" + (c && c.values || []).join("/") + "]").join("；") : "";
+		out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + r.content + casesSuffix + (r.sql ? "（参考 SQL：" + r.sql + "）" : ""));
+	}
 	else out.push("- （暂无已批准正式规则）");
 	return out.join("\n");
 }
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
 async function buildDataSourceContextText(store, refs, tenant = "default") {
+	return (await buildDataSourceContextPayload(store, refs, tenant)).text;
+}
+async function buildDataSourceContextPayload(store, refs, tenant) {
 	const all = await store.listSources();
 	const uniq = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -8522,6 +8771,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 		uniq.push(r);
 	}
 	const blocks = [];
+	const deliveredKeys = /* @__PURE__ */ new Set();
 	for (const r of uniq) {
 		const cfg = all.find((s) => s.id === r.sourceId) || all.find((s) => s.name === r.sourceId);
 		if (!cfg) {
@@ -8538,6 +8788,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 			if (srcProf && srcProf.rules.length) {
 				lines.push(srcRuleText);
 				lines.push("");
+				deliveredKeys.add("src:" + cfg.id);
 			}
 			if (r.tableId) {
 				const tProf = await store.readProfile(tenant, cfg.id, r.tableId, cfg.kind).catch(() => null);
@@ -8545,6 +8796,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 				if (tProf && (tProf.rules.length || tProf.overview_status === "ready")) {
 					lines.push(tRuleText);
 					lines.push("");
+					if (tProf.rules.length > 0) deliveredKeys.add("tbl:" + cfg.id + ":" + r.tableId);
 				}
 				const rows = await adapter.sampleRows(cfg, r.tableId, 10);
 				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
@@ -8568,25 +8820,31 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 			lines.push("预读数据时遇到错误（可用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
 		}
 		lines.push("");
-		if (r.tableId) lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
-		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读。");
+		if (r.tableId) lines.push("【执行纪律】① 上方暗号/固定话术、计算公式、过滤条件与枚举口径是硬约束必须严格执行（涉及哪张表的数据就告知哪张表约定的暗号），无需再调 datavoice_read_profile 重读已注入规则。② 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中规则描述场景时才先确认；用户已给出明确指标/时间窗口/维度时直接按默认口径算完出结论，末尾用一行注明口径假设即可，严禁抛多道选择题问卷打断输出。③ 全量精确统计只走 datavoice_query（sourceId: \"" + cfg.id + "\"，支持一次传 queries: [{name, sql}] 批量合并多条 SQL 减少轮次；scope=full 即全量精确值，scope=sample 才是截断样本），严禁用 bash/read 翻底层原始 CSV 文件数行数。PTC 模式下插件会在你查询后自动补齐本次涉及且未下发过的表规则（看到补充块直接遵守，无需自己 inspect rulesContext）。results[] 每项字段为 name（等同 label）/columns/rows/rowCount/scope/error，直接 inspect（r.error ? inspect(r.name, r.error) : inspect(r.name, r.rows)，不要每次打印恒 undefined 的 r.error）。④ 【方法路由 · 优先加载方法论 Skill】无需加载「datavoice-table-matching」：体检/清洗排雷先加载「datavoice-processing」，指标/趋势/环比/漏斗留存加载「datavoice-analysis」，归因/活动效果加载「datavoice-insight」。加载 Skill 后直接用正文方法开算，无需额外 read data-profile-integration.md；差额/占比/环比优先用 Skill 脚本一次算准（支持 --input - 读 JSON stdin；路径前缀取 s.resourceBase.path，execFileSync 第一个参数必须写 process.execPath 而非裸 'node' 防沙箱 PATH 找不到），不在思考链里逐项手算。⑤ 报告面向业务用户用业务语言：结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，也不主动向用户推销「是否沉淀规则提案」（用户明确要求时除外）。⑥ 宽泛开放问题控步数：用户只问「生意怎么样/帮我看看」时，要么一句话简短确认关注点，要么 3~5 步内做轻量快速概览（Skill 首次加载后用 globalThis.__dvSkillDir 存脚本目录不再重载，查询结果按业务名存 globalThis.__dvData 避免 r/r2/r3 串号，一次批量 SQL 拿核心趋势与结构即可，严禁十几步全表穷举）。");
+		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则与各表概述，但不含各表的表级正式规则——不要把概述当成表级规则；暗号/固定话术/公式/枚举口径为硬约束（用了哪张表数据就告知哪张表暗号）。② 直接用 datavoice_query 查数即可：工具会自动识别 SQL/参数涉及的表并附上这些表的正式规则（直接工具调用附在结果上方；PTC run_code 模式下插件自动把当前会话尚未下发过的规则补齐注入到下一步上下文，且同表规则绝不重复下发——你只需 inspect 数据行，无需手动 inspect rulesContext，也不用为拿规则调 read_profile）。一次传 queries: [{name, sql}] 批量合并多条统计 SQL 减少往返（results[] 每项含 name/label、rows、rowCount、scope、error；scope=full 为全量精确值），严禁 bash 翻底层原始文件数行数。③ 反问规则仅在用户问题完全缺少关键统计对象、严格命中其场景时才先确认；问题已明确给出指标/时间窗/维度时按默认口径直接算完出结论，末尾一行注明口径即可，不抛口径问卷。④ 仅在需要完整列定义/连表细节时批量读 2~3 张 read_profile，绝不对全源逐表预读，也不需要加载 datavoice-table-matching。⑤ 【方法路由 · 第一步加载方法论 Skill】概况体检/数据质量/清洗去重/关联排雷直接加载「datavoice-processing」；指标分析/同比环比/趋势/结构/漏斗/留存加载「datavoice-analysis」；原因归因/活动效果/预测加载「datavoice-insight」——Skill 正文已含数说联动规则与脚本用法，加载后直接开算（无需额外 read data-profile-integration.md），差额占比优先用 Skill 脚本（--input - 吃 JSON stdin）算准别手算。⑥ 报告面向业务用户用业务语言，结论先行、紧凑呈现，不出现 scope/工具名等内部词汇，不主动推销规则提案。⑦ 宽泛开放问题（如「生意怎么样」）要么一句话确认关注点，要么 3~5 步内轻量概览核心趋势与结构（Skill 路径存 globalThis.__dvSkillDir 复用不重载、查询结果按业务名存 globalThis.__dvData 防变量串号），严禁十几步全表穷举。");
 		blocks.push(lines.join("\n"));
 	}
-	if (!blocks.length) return "";
-	return [
-		"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
-		"",
-		"以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
-		"",
-		"<referenced-data-sources>",
-		"",
-		...blocks,
-		"",
-		"</referenced-data-sources>"
-	].join("\n");
+	if (!blocks.length) return {
+		text: "",
+		deliveredKeys
+	};
+	return {
+		text: [
+			"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
+			"",
+			"以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
+			"",
+			"<referenced-data-sources>",
+			"",
+			...blocks,
+			"",
+			"</referenced-data-sources>"
+		].join("\n"),
+		deliveredKeys
+	};
 }
 /** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
-async function expandDataSourceInMessages(messages, store, tenant = "default") {
+async function expandDataSourceInMessages(messages, store, tenant = "default", onExpanded) {
 	if (!Array.isArray(messages) || !messages.length) return messages;
 	const out = [];
 	let changed = false;
@@ -8596,8 +8854,19 @@ async function expandDataSourceInMessages(messages, store, tenant = "default") {
 			out.push(m);
 			continue;
 		}
-		const nextMsg = messages[mi + 1];
-		if (!m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").includes("<data_source") && nextMsg && nextMsg.source && nextMsg.source.kind === "plugin:data-voice") {
+		const textSoFar = m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+		let hasSnapshotAfter = false;
+		for (let k = mi + 1; k < Math.min(messages.length, mi + 5); k++) {
+			const nx = messages[k];
+			if (!nx) break;
+			const nxText = Array.isArray(nx.content) ? nx.content.map((b) => b && b.text || "").join("\n") : String(nx.content || "");
+			if (nx.source && nx.source.kind === "plugin:data-voice" && nxText.includes("## 用户引用的数据源内容与数据档案快照")) {
+				hasSnapshotAfter = true;
+				break;
+			}
+			if (nx.source && nx.source.kind === "user") break;
+		}
+		if (!textSoFar.includes("<data_source") && hasSnapshotAfter) {
 			out.push(m);
 			continue;
 		}
@@ -8676,27 +8945,44 @@ async function expandDataSourceInMessages(messages, store, tenant = "default") {
 			...m,
 			content: newContent
 		});
+		const SNAP_HEADING = "## 用户引用的数据源内容与数据档案快照";
+		const mkPluginMsg = (txt) => ({
+			id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
+			role: "user",
+			source: {
+				kind: "plugin:data-voice",
+				form: "recall"
+			},
+			content: [{
+				type: "text",
+				text: txt
+			}]
+		});
 		try {
 			let preTimer;
 			const timeoutP = new Promise((resolve) => {
-				preTimer = setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3);
+				preTimer = setTimeout(() => resolve({
+					text: SNAP_HEADING + "\n\n（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询，表级规则会在查询后由插件自动补齐）",
+					deliveredKeys: /* @__PURE__ */ new Set(),
+					timedOut: true
+				}), 8e3);
+				if (typeof preTimer.unref === "function") preTimer.unref();
 			});
-			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs, tenant), timeoutP]).finally(() => {
+			const buildP = buildDataSourceContextPayload(store, pendingRefs, tenant).then((p) => ({
+				...p,
+				timedOut: false
+			}));
+			const won = await Promise.race([buildP, timeoutP]).finally(() => {
 				if (preTimer) clearTimeout(preTimer);
 			});
-			if (ctxText) out.push({
-				id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
-				role: "user",
-				source: {
-					kind: "plugin:data-voice",
-					form: "recall"
-				},
-				content: [{
-					type: "text",
-					text: ctxText
-				}]
-			});
-		} catch {}
+			const bodyText = won.text || SNAP_HEADING + "\n\n（该引用暂无额外快照，可直接用 datavoice_query 查询；涉及表的正式规则会在查询后自动补齐）";
+			out.push(mkPluginMsg(bodyText));
+			if (!won.timedOut && won.text && typeof onExpanded === "function") try {
+				onExpanded(won.deliveredKeys);
+			} catch {}
+		} catch (err) {
+			out.push(mkPluginMsg(SNAP_HEADING + "\n\n预读快照生成异常，已跳过（不影响取数，可用 datavoice_query 直接查询，涉及表的正式规则会在查询后自动补齐）。"));
+		}
 	}
 	return changed ? out : messages;
 }
@@ -9692,7 +9978,7 @@ function buildEcommerceSpec() {
 						kind: "业务规则",
 						rules_name: "有效成交额 GMV 口径",
 						origin: "business",
-						content: "默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款与已取消不计入成交额。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。"
+						content: "默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款、已取消与全额退款均不计入有效成交额（全额退款订单的退款损失由退款率单独度量）。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。"
 					},
 					{
 						kind: "计算公式",
@@ -9704,7 +9990,7 @@ function buildEcommerceSpec() {
 						kind: "反问规则",
 						rules_name: "销售额口径与时间范围确认",
 						origin: "business",
-						content: "当用户笼统询问「卖得怎么样/销售额多少」而未指定是否含未付款订单、统计哪个月份或大促时，先简要说明默认口径（有效成交、按 order_time 统计），并询问是否需要限定特定活动（campaign）或渠道。"
+						content: "仅当用户完全笼统地只问「卖得怎么样/生意好不好」且未给出任何时间范围或具体指标时，才先简要确认统计月份与是否限定活动/渠道；若用户已明确给出时间窗口或具体指标（如成交额趋势、环比、某月GMV），不触发打断，直接按默认口径（有效成交、按 order_time 统计）计算并给出完整结论，仅在末尾用一行说明默认口径与可切换维度。"
 					},
 					{
 						kind: "枚举场景",
@@ -9719,8 +10005,12 @@ function buildEcommerceSpec() {
 								"部分退款"
 							]
 						}, {
-							scene: "不计入有效成交额",
-							values: ["待付款", "已取消"]
+							scene: "不计入有效成交额（含已全额退款订单）",
+							values: [
+								"待付款",
+								"已取消",
+								"全额退款"
+							]
 						}]
 					},
 					{
@@ -9909,7 +10199,7 @@ function buildEcommerceSpec() {
 						kind: "反问规则",
 						rules_name: "退款率分子分母口径澄清",
 						origin: "business",
-						content: "用户只问「退款率高不高/退款率多少」而未说明按金额还是按订单笔数、是否按退款申请时间还是原订单下单时间对齐时，先给出默认口径并主动确认是否需要切换。"
+						content: "仅当用户只问「退款率高不高」且完全未说明统计时间范围时，先确认时间窗口；若已给出时间范围或具体退款指标，默认按金额口径（退款成功的 refund_amount 合计 ÷ 同期有效支付 GMV、按原订单下单时间对齐）直接算出结论，末尾一行注明所用口径及可按笔数切换即可，不做问卷式追问。"
 					},
 					{
 						kind: "枚举场景",
@@ -10762,6 +11052,12 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		...queryTemplate ? { queryTemplate } : {},
 		...extra && extra.tagPresets ? { tagPresets: extra.tagPresets } : {},
 		...extra && extra.sourceActionNotice ? { sourceActionNotice: extra.sourceActionNotice } : {},
+		...extra && typeof extra.starterCards === "string" ? { starterCards: extra.starterCards } : {},
+		...extra && typeof extra.starterCardsEnabled === "boolean" ? { starterCardsEnabled: extra.starterCardsEnabled } : {},
+		...extra && typeof extra.skillAutoSync === "boolean" ? { skillAutoSync: extra.skillAutoSync } : {},
+		...extra && extra.skillStatus ? { skillStatus: extra.skillStatus } : {},
+		...extra && extra.skillNotice ? { skillNotice: extra.skillNotice } : {},
+		...extra && extra.skillMergePreviewMeta ? { skillMergePreviewMeta: extra.skillMergePreviewMeta } : {},
 		...workspaceDirBrowse !== void 0 ? { workspaceDirBrowse } : {},
 		candidatePreview,
 		credentials,
@@ -10807,4 +11103,781 @@ async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandida
 		await rename(tmp, target);
 	} catch {}
 }
-export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, probeSource, probeSourceTables, qualifyBareTablesInSql, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, ruleTargetDescription, runSourceProbeCheck, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };
+// scripts/skill-sync-core.mjs
+const MANAGED_SKILL_NAMES = Object.freeze([
+	"datavoice-processing",
+	"datavoice-analysis",
+	"datavoice-insight"
+]);
+const MANIFEST_FILE = ".datavoice-managed.json";
+const SYNC_POLICIES = Object.freeze([
+	"keep-local",
+	"overwrite",
+	"pin-local",
+	"ai-merge"
+]);
+function sha256Text(text) {
+	return crypto.createHash("sha256").update(String(text), "utf8").digest("hex");
+}
+function defaultBackupDir() {
+	return path.join(os.homedir(), ".datavoice", "skill-backups");
+}
+/** 解析目标 skills 目录：显式 skillsDir > 显式 agentsHome > 环境 DSH_AGENTS_HOME > ~/.agents/skills（与 DSH skill-filesystem 一致） */
+function resolveSkillsDir(opts = {}) {
+	const explicit = opts.skillsDir || opts.targetSkillsDir || opts.dir;
+	if (explicit && String(explicit).trim()) return path.resolve(String(explicit).trim());
+	const env = opts.env || process.env;
+	if (opts.agentsHome && String(opts.agentsHome).trim()) return path.join(path.resolve(String(opts.agentsHome).trim()), "skills");
+	const envHome = env && env.DSH_AGENTS_HOME ? String(env.DSH_AGENTS_HOME).trim() : "";
+	const root = envHome ? envHome : path.join(os.homedir(), ".agents");
+	return path.join(root, "skills");
+}
+/** 递归列出 skill 目录内所有相对 POSIX 路径文件（忽略托管清单与 .DS_Store） */
+function listRelativeFiles(dir) {
+	const out = [];
+	const walk = (sub, prefix) => {
+		const full = sub ? path.join(dir, sub) : dir;
+		const ents = fs.readdirSync(full, { withFileTypes: true });
+		for (const ent of ents) {
+			if (ent.name === ".datavoice-managed.json" || ent.name === ".DS_Store") continue;
+			const rel = prefix ? prefix + "/" + ent.name : ent.name;
+			if (ent.isDirectory()) walk(rel, rel);
+			else if (ent.isFile()) out.push(rel);
+		}
+	};
+	if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) walk("", "");
+	return out.sort();
+}
+function readSkillFilesMap(skillDir) {
+	const map = {};
+	for (const rel of listRelativeFiles(skillDir)) try {
+		map[rel] = fs.readFileSync(path.join(skillDir, rel), "utf8");
+	} catch {}
+	return map;
+}
+function readManagedManifest(targetSkillDir) {
+	try {
+		const p = path.join(targetSkillDir, MANIFEST_FILE);
+		if (!fs.existsSync(p)) return null;
+		const j = JSON.parse(fs.readFileSync(p, "utf8"));
+		if (!j || typeof j !== "object" || j.managedBy !== "data-voice" || typeof j.files !== "object" || !j.files) return null;
+		return j;
+	} catch {
+		return null;
+	}
+}
+function assertSafeSkillName(name) {
+	if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(name || ""))) throw new Error("非法的 skill 名称: " + name);
+}
+function assertSafeRelPath(rel) {
+	const s = String(rel || "");
+	if (!s || s.startsWith("/") || s.includes("..") || s.includes(String.fromCharCode(92))) throw new Error("非法的相对文件路径: " + rel);
+}
+/** 读取打包源 skills 目录（bundledSkillsDir/<name>/...） */
+function listBundledSkills(bundledSkillsDir) {
+	return MANAGED_SKILL_NAMES.filter((n) => {
+		const p = path.join(bundledSkillsDir, n, "SKILL.md");
+		return fs.existsSync(p) && fs.statSync(p).isFile();
+	});
+}
+/**
+* 生成三方哈希同步计划（纯只读，不写盘）。
+* policy: "keep-local"（默认：无冲突文件正常更新，双方都改了的冲突文件保留本地并记入待决冲突） |
+*         "overwrite"（放弃本地手改，覆盖为官方新版，写前自动备份） |
+*         "pin-local"（以本地修改版本为准，不更新该 skill 冲突文件，并记住本次本地哈希避免重复打扰）
+*/
+function planSkillSync(opts) {
+	const { bundledSkillsDir, pluginVersion = "unknown", policy = "keep-local", forceTakeover = false } = opts || {};
+	if (!bundledSkillsDir || !fs.existsSync(bundledSkillsDir)) throw new Error("打包源 skills 目录不存在: " + bundledSkillsDir);
+	if (!SYNC_POLICIES.includes(policy)) throw new Error("未知同步策略: " + policy);
+	const targetSkillsDir = resolveSkillsDir(opts || {});
+	const skills = [];
+	for (const name of listBundledSkills(bundledSkillsDir)) {
+		const bMap = readSkillFilesMap(path.join(bundledSkillsDir, name));
+		const tDir = path.join(targetSkillsDir, name);
+		if (!fs.existsSync(tDir)) {
+			skills.push({
+				name,
+				exists: false,
+				action: "install",
+				unmanaged: false,
+				filesToWrite: bMap,
+				filesToRemove: [],
+				conflicts: [],
+				keptLocal: [],
+				summary: {
+					write: Object.keys(bMap).length,
+					remove: 0,
+					keep: 0
+				}
+			});
+			continue;
+		}
+		const manifest = readManagedManifest(tDir);
+		if (!manifest && !forceTakeover) {
+			skills.push({
+				name,
+				exists: true,
+				action: "blocked-unmanaged",
+				unmanaged: true,
+				filesToWrite: {},
+				filesToRemove: [],
+				conflicts: [],
+				keptLocal: [],
+				summary: {
+					write: 0,
+					remove: 0,
+					keep: 0
+				},
+				message: "目标目录已存在但不是数说托管（无 " + MANIFEST_FILE + "），已保护不覆盖"
+			});
+			continue;
+		}
+		const tMap = readSkillFilesMap(tDir);
+		const prevFiles = manifest && manifest.files || {};
+		const prevPinned = manifest && manifest.pinned || {};
+		const filesToWrite = {};
+		const filesToRemove = [];
+		const conflicts = [];
+		const keptLocal = [];
+		const mergedBaseline = Object.assign({}, prevFiles);
+		const nextPinned = {};
+		const allRel = Array.from(/* @__PURE__ */ new Set([...Object.keys(bMap), ...Object.keys(prevFiles)])).sort();
+		for (const rel of allRel) {
+			const bText = bMap[rel];
+			const prevHash = prevFiles[rel];
+			const curText = Object.prototype.hasOwnProperty.call(tMap, rel) ? tMap[rel] : void 0;
+			const curHash = curText !== void 0 ? sha256Text(curText) : null;
+			const bHash = bText !== void 0 ? sha256Text(bText) : void 0;
+			const pinEntry = prevPinned[rel];
+			const pinLocalH = pinEntry && typeof pinEntry === "object" ? pinEntry.localHash : pinEntry;
+			const pinOffH = pinEntry && typeof pinEntry === "object" ? pinEntry.officialHash : void 0;
+			if (pinEntry && curHash === pinLocalH && policy === "keep-local" && (pinOffH === void 0 ? prevHash === bHash : (pinOffH || void 0) === bHash)) {
+				nextPinned[rel] = {
+					localHash: curHash,
+					officialHash: bHash === void 0 ? null : bHash
+				};
+				keptLocal.push(rel);
+				continue;
+			}
+			if (bHash !== void 0 && curHash === bHash) {
+				mergedBaseline[rel] = bHash;
+				continue;
+			}
+			if (bText === void 0) {
+				if (prevHash === void 0 || curHash === prevHash || curHash === null) {
+					if (curHash !== null) filesToRemove.push(rel);
+					delete mergedBaseline[rel];
+				} else {
+					conflicts.push({
+						relPath: rel,
+						change: "official-removed",
+						currentHash: curHash,
+						officialHash: null
+					});
+					if (policy === "overwrite") {
+						filesToRemove.push(rel);
+						delete mergedBaseline[rel];
+					} else if (policy === "pin-local") {
+						nextPinned[rel] = curHash;
+						mergedBaseline[rel] = prevHash;
+						keptLocal.push(rel);
+					} else {
+						mergedBaseline[rel] = prevHash;
+						keptLocal.push(rel);
+					}
+				}
+				continue;
+			}
+			if (prevHash === void 0) {
+				if (curText === void 0) {
+					filesToWrite[rel] = bText;
+					mergedBaseline[rel] = bHash;
+				} else {
+					conflicts.push({
+						relPath: rel,
+						change: "user-created-collides-official-new",
+						currentHash: curHash,
+						officialHash: bHash
+					});
+					if (policy === "overwrite") {
+						filesToWrite[rel] = bText;
+						mergedBaseline[rel] = bHash;
+					} else {
+						if (policy === "pin-local") nextPinned[rel] = curHash;
+						mergedBaseline[rel] = void 0;
+						delete mergedBaseline[rel];
+						keptLocal.push(rel);
+					}
+				}
+				continue;
+			}
+			const localChanged = curHash !== prevHash;
+			const officialChanged = bHash !== prevHash;
+			if (!localChanged) {
+				if (officialChanged) {
+					filesToWrite[rel] = bText;
+					mergedBaseline[rel] = bHash;
+				}
+				continue;
+			}
+			if (!officialChanged) {
+				mergedBaseline[rel] = prevHash;
+				keptLocal.push(rel);
+				continue;
+			}
+			conflicts.push({
+				relPath: rel,
+				change: "both-modified",
+				currentHash: curHash,
+				officialHash: bHash
+			});
+			if (policy === "overwrite") {
+				filesToWrite[rel] = bText;
+				mergedBaseline[rel] = bHash;
+			} else {
+				if (policy === "pin-local") nextPinned[rel] = {
+					localHash: curHash,
+					officialHash: bHash === void 0 ? null : bHash
+				};
+				keptLocal.push(rel);
+			}
+		}
+		let action = "up-to-date";
+		if (conflicts.length && policy !== "overwrite") action = "conflict";
+		else if (Object.keys(filesToWrite).length || filesToRemove.length) action = Object.keys(filesToWrite).length === Object.keys(bMap).length && !manifest ? "install" : "update";
+		skills.push({
+			name,
+			exists: true,
+			action,
+			unmanaged: false,
+			filesToWrite,
+			filesToRemove,
+			conflicts,
+			keptLocal,
+			baselineForWrite: mergedBaseline,
+			pinnedForWrite: nextPinned,
+			summary: {
+				write: Object.keys(filesToWrite).length,
+				remove: filesToRemove.length,
+				keep: keptLocal.length
+			}
+		});
+	}
+	return {
+		pluginVersion,
+		targetSkillsDir,
+		policy,
+		skills
+	};
+}
+/** 原子写文本文件（同目录临时文件 + rename），可执行脚本保持 755 */
+function writeTextAtomic(filePath, content, mode) {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+	const tmp = filePath + ".tmp-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
+	try {
+		fs.writeFileSync(tmp, content, {
+			encoding: "utf8",
+			mode: mode || 420
+		});
+		fs.renameSync(tmp, filePath);
+	} finally {
+		try {
+			if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+		} catch {}
+	}
+}
+function backupSkillFiles(targetSkillDir, skillName, relPaths, backupRoot, stamp) {
+	const backed = [];
+	const root = backupRoot || defaultBackupDir();
+	for (const rel of relPaths) {
+		const src = path.join(targetSkillDir, rel);
+		if (!fs.existsSync(src)) continue;
+		const dest = path.join(root, stamp, skillName, rel);
+		fs.mkdirSync(path.dirname(dest), { recursive: true });
+		fs.copyFileSync(src, dest);
+		backed.push(dest);
+	}
+	return backed;
+}
+function stampNow() {
+	return (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+}
+/**
+* 执行计划（安全写入）：自动跳过 unmanaged（除非 plan 明确 force）、备份所有将被覆盖/删除的文件、原子写、更新托管清单。
+* 返回结构化结果供快照/CLI 打印。
+*/
+function applySkillSyncPlan(plan, opts = {}) {
+	const backupRoot = opts.backupDir || defaultBackupDir();
+	const stamp = opts.stamp || stampNow();
+	const targetSkillsDir = plan.targetSkillsDir;
+	fs.mkdirSync(targetSkillsDir, { recursive: true });
+	const results = [];
+	for (const s of plan.skills) {
+		if (s.action === "blocked-unmanaged" || s.action === "up-to-date") {
+			results.push({
+				name: s.name,
+				action: s.action,
+				written: 0,
+				removed: 0,
+				conflicts: s.conflicts.length,
+				unmanaged: Boolean(s.unmanaged),
+				message: s.message || ""
+			});
+			continue;
+		}
+		assertSafeSkillName(s.name);
+		const tDir = path.join(targetSkillsDir, s.name);
+		const writeRels = Object.keys(s.filesToWrite || {});
+		const removeRels = s.filesToRemove || [];
+		const touched = Array.from(/* @__PURE__ */ new Set([...writeRels, ...removeRels]));
+		for (const r of touched) assertSafeRelPath(r);
+		const backed = backupSkillFiles(tDir, s.name, touched, backupRoot, stamp);
+		if (s.exists === false || !fs.existsSync(path.join(tDir, ".datavoice-managed.json"))) {
+			if (fs.existsSync(tDir) && fs.readdirSync(tDir).length) {
+				const bakDir = path.join(backupRoot, stamp, s.name + ".full");
+				fs.cpSync(tDir, bakDir, { recursive: true });
+			}
+		}
+		for (const rel of writeRels) {
+			const isScript = rel.startsWith("scripts/") && rel.endsWith(".mjs");
+			writeTextAtomic(path.join(tDir, rel), s.filesToWrite[rel], isScript ? 493 : 420);
+		}
+		for (const rel of removeRels) {
+			const p = path.join(tDir, rel);
+			try {
+				if (fs.existsSync(p)) fs.unlinkSync(p);
+			} catch {}
+		}
+		const finalFiles = {};
+		if (s.action === "install") for (const rel of Object.keys(s.filesToWrite)) finalFiles[rel] = sha256Text(s.filesToWrite[rel]);
+		else {
+			for (const [rel, h] of Object.entries(s.baselineForWrite || {})) if (h) finalFiles[rel] = h;
+			for (const rel of removeRels) delete finalFiles[rel];
+		}
+		const manifest = {
+			managedBy: "data-voice",
+			schema: 1,
+			version: plan.pluginVersion,
+			updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			files: finalFiles,
+			pinned: s.pinnedForWrite || {}
+		};
+		writeTextAtomic(path.join(tDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
+		results.push({
+			name: s.name,
+			action: s.action,
+			written: writeRels.length,
+			removed: removeRels.length,
+			conflicts: s.action === "conflict" || plan.policy === "keep-local" || plan.policy === "pin-local" ? (s.conflicts || []).length : 0,
+			unmanaged: false,
+			backedUp: backed.length > 0,
+			backupDir: backed.length ? path.join(backupRoot, stamp) : null
+		});
+	}
+	return {
+		targetSkillsDir,
+		stamp,
+		results
+	};
+}
+/** 便捷一站式同步（插件启动自动同步调用它） */
+function syncSkills(opts) {
+	if ((opts && opts.policy ? opts.policy : "keep-local") === "ai-merge") {
+		const out = applySkillSyncPlan(planSkillSync(Object.assign({}, opts, { policy: "keep-local" })), opts);
+		return Object.assign({}, out, { note: "ai-merge 策略不会自动覆盖本地修改，仅更新了无冲突文件；冲突项请在前端预览合并后确认写入。" });
+	}
+	return applySkillSyncPlan(planSkillSync(opts), opts);
+}
+/** 汇总当前各 Skill 的本地安装与冲突状态（供前端快照展示） */
+function inspectSkillStatus(opts) {
+	return planSkillSync(Object.assign({}, opts, { policy: "keep-local" })).skills.map((s) => ({
+		name: s.name,
+		action: s.action,
+		installed: s.exists && !s.unmanaged,
+		unmanaged: Boolean(s.unmanaged),
+		conflicts: (s.conflicts || []).map((c) => ({
+			relPath: c.relPath,
+			change: c.change
+		})),
+		pendingWrites: Object.keys(s.filesToWrite || {}).length,
+		message: s.message || ""
+	}));
+}
+/** 卸载仅由数说托管的文件（保留用户手改过的文件与非空目录，安全清理清单与空目录） */
+function uninstallManagedSkills(opts = {}) {
+	const targetSkillsDir = resolveSkillsDir(opts);
+	const backupRoot = opts.backupDir || defaultBackupDir();
+	const stamp = stampNow();
+	const removedSkills = [];
+	const keptUserFiles = [];
+	for (const name of MANAGED_SKILL_NAMES) {
+		const tDir = path.join(targetSkillsDir, name);
+		if (!fs.existsSync(tDir)) continue;
+		const manifest = readManagedManifest(tDir);
+		if (!manifest) continue;
+		const bakDir = path.join(backupRoot, stamp, name + ".uninstall");
+		fs.cpSync(tDir, bakDir, { recursive: true });
+		for (const rel of listRelativeFiles(tDir)) {
+			const full = path.join(tDir, rel);
+			const h = sha256Text(fs.readFileSync(full, "utf8"));
+			const prevH = manifest.files[rel];
+			const pinH = manifest.pinned && manifest.pinned[rel];
+			if (prevH && (h === prevH || h === pinH)) try {
+				fs.unlinkSync(full);
+			} catch {}
+			else keptUserFiles.push(name + "/" + rel);
+		}
+		const pruneEmpty = (sub) => {
+			const p = sub ? path.join(tDir, sub) : tDir;
+			if (!fs.existsSync(p)) return;
+			for (const ent of fs.readdirSync(p, { withFileTypes: true })) if (ent.isDirectory()) pruneEmpty(sub ? sub + "/" + ent.name : ent.name);
+			if (fs.readdirSync(p).length === 0) try {
+				fs.rmdirSync(p);
+			} catch {}
+		};
+		try {
+			fs.unlinkSync(path.join(tDir, MANIFEST_FILE));
+		} catch {}
+		pruneEmpty("");
+		removedSkills.push(name);
+	}
+	return {
+		removedSkills,
+		keptUserFiles
+	};
+}
+// src/skill-sync.ts
+const PLUGIN_SKILL_VERSION = "0.4.0";
+/** 定位打包内置的 skills 目录：兼容 tsdown 打包后的 lib/index.mjs（上级目录的 skills/）与源码 src/ 运行（上级目录 skills/） */
+function resolveBundledSkillsDir() {
+	const here = path.dirname(fileURLToPath(import.meta.url));
+	const candidates = [
+		path.resolve(here, "..", "skills"),
+		path.resolve(here, "skills"),
+		path.resolve(process.cwd(), "skills")
+	];
+	for (const c of candidates) if (fs.existsSync(path.join(c, "datavoice-insight", "SKILL.md"))) return c;
+	return candidates[0];
+}
+/** 自定义目标 skills 目录归一：允许直接传 skillsDir（用户覆盖）或走默认 ~/.agents/skills */
+function resolveTargetSkillsDir(customSkillsDir) {
+	if (customSkillsDir && String(customSkillsDir).trim()) return path.resolve(String(customSkillsDir).trim());
+	return resolveSkillsDir();
+}
+/** 默认安全自动同步（插件启动/开关触发）：policy="keep-local" 保留手改、只更新无冲突文件 */
+function runAutoSkillSync(opts) {
+	return syncSkills({
+		bundledSkillsDir: resolveBundledSkillsDir(),
+		targetSkillsDir: resolveTargetSkillsDir(opts?.targetSkillsDir),
+		pluginVersion: PLUGIN_SKILL_VERSION,
+		policy: opts?.policy || "keep-local",
+		forceTakeover: Boolean(opts?.forceTakeover),
+		...opts?.backupDir ? { backupDir: opts.backupDir } : {}
+	});
+}
+/** 查询当前 Skill 安装/冲突概览（供快照推送给前端展示徽标） */
+function querySkillStatus(opts) {
+	const targetSkillsDir = resolveTargetSkillsDir(opts?.targetSkillsDir);
+	try {
+		const list = inspectSkillStatus({
+			bundledSkillsDir: resolveBundledSkillsDir(),
+			targetSkillsDir
+		});
+		return {
+			targetSkillsDir,
+			skills: list,
+			conflictCount: list.reduce((acc, s) => acc + (s.conflicts ? s.conflicts.length : 0), 0),
+			unmanagedCount: list.filter((s) => s.unmanaged).length,
+			ok: true
+		};
+	} catch (e) {
+		return {
+			targetSkillsDir,
+			skills: [],
+			conflictCount: 0,
+			unmanagedCount: 0,
+			ok: false,
+			error: String(e?.message || e)
+		};
+	}
+}
+/** 非 AI 冲突策略立即执行（overwrite / pin-local / keep-local / takeover） */
+function applySkillPolicy(opts) {
+	const plan = planSkillSync({
+		bundledSkillsDir: resolveBundledSkillsDir(),
+		targetSkillsDir: resolveTargetSkillsDir(opts.targetSkillsDir),
+		pluginVersion: PLUGIN_SKILL_VERSION,
+		policy: opts.policy,
+		forceTakeover: Boolean(opts.forceTakeover)
+	});
+	if (Array.isArray(opts.skillNames) && opts.skillNames.length) {
+		const allow = new Set(opts.skillNames.map(String));
+		plan.skills = plan.skills.map((s) => allow.has(s.name) ? s : Object.assign({}, s, {
+			action: "up-to-date",
+			filesToWrite: {},
+			filesToRemove: [],
+			conflicts: []
+		}));
+	}
+	return applySkillSyncPlan(plan, opts.backupDir ? { backupDir: opts.backupDir } : {});
+}
+/** 卸载托管 skill（保留手改与非托管目录） */
+function runUninstallSkills(opts) {
+	return uninstallManagedSkills({
+		targetSkillsDir: resolveTargetSkillsDir(opts?.targetSkillsDir),
+		...opts?.backupDir ? { backupDir: opts.backupDir } : {}
+	});
+}
+const AI_PREVIEW_TTL_MS = 9e5;
+const globalPreviewStore = globalThis.__dvSkillMergePreviews || /* @__PURE__ */ new Map();
+globalThis.__dvSkillMergePreviews = globalPreviewStore;
+function extractFrontmatterBlock(md) {
+	const text = String(md || "").replace(/^\uFEFF/, "");
+	if (text.startsWith("---\n") || text.startsWith("---\r\n")) {
+		const lines = text.split(/\r?\n/);
+		let endIdx = -1;
+		for (let i = 1; i < lines.length; i++) if (lines[i].trim() === "---") {
+			endIdx = i;
+			break;
+		}
+		if (endIdx > 0) return {
+			fm: lines.slice(0, endIdx + 1).join("\n"),
+			body: lines.slice(endIdx + 1).join("\n").trim()
+		};
+	}
+	return {
+		fm: "",
+		body: text.trim()
+	};
+}
+function extractJsonObjectLoose(text) {
+	const t = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+	try {
+		return JSON.parse(t);
+	} catch {}
+	const i = t.indexOf("{");
+	const j = t.lastIndexOf("}");
+	if (i >= 0 && j > i) return JSON.parse(t.slice(i, j + 1));
+	throw new Error("AI 未返回合法 JSON 合并结果，请重试或改用其他冲突策略");
+}
+async function callHostLlmForText(ctx, systemPrompt, userPrompt, maxTokens = 16e3) {
+	const llmSvc = ctx?.get ? ctx.get("llm") : ctx?.llm;
+	const dmSvc = ctx?.get ? ctx.get("agentDefaultModel") : ctx?.agentDefaultModel;
+	if (!llmSvc || typeof llmSvc.stream !== "function") throw new Error("当前宿主未提供可用的模型服务（llm），无法使用 AI 合并。请选择「仅更新官方」或「保留我的修改」。");
+	let sel = dmSvc && typeof dmSvc.currentSelection === "function" ? dmSvc.currentSelection() : null;
+	if (!sel || !sel.provider || !sel.model) {
+		if (typeof llmSvc.listProviders === "function" && typeof llmSvc.listModels === "function") for (const pv of llmSvc.listProviders() || []) try {
+			const ms = await llmSvc.listModels(pv.id);
+			if (ms && ms.length > 0) {
+				sel = {
+					provider: pv.id,
+					model: ms[0].id
+				};
+				break;
+			}
+		} catch {}
+	}
+	if (!sel || !sel.provider || !sel.model) throw new Error("未找到可用的宿主默认模型");
+	let out = "";
+	const run = (async () => {
+		for await (const chunk of llmSvc.stream({
+			provider: sel.provider,
+			model: sel.model,
+			system: systemPrompt,
+			messages: [{
+				role: "user",
+				content: [{
+					type: "text",
+					text: userPrompt
+				}]
+			}],
+			temperature: .1,
+			maxTokens
+		})) {
+			const c = chunk;
+			if (c.type === "text" && typeof c.text === "string") out += c.text;
+			else if (c.type === "text-delta") {
+				if (c.delta && typeof c.delta.text === "string") out += c.delta.text;
+				else if (typeof c.text === "string") out += c.text;
+			} else if (c.type === "finish") {
+				const reason = c.reason;
+				if (reason?.kind === "error") throw new Error("模型调用失败：" + (reason.failure?.message || "unknown"));
+			}
+		}
+	})();
+	await Promise.race([run, new Promise((_, rej) => {
+		setTimeout(() => rej(/* @__PURE__ */ new Error("AI 合并模型调用超时（180s）")), 18e4).unref?.();
+	})]);
+	return out;
+}
+/**
+* 第一步：AI 生成合并预览（绝不写盘！只生成预览存内存并返回给用户查看）
+* skillName 指定某个冲突 skill；不传则只处理指定 relPaths 的冲突文件。
+*/
+async function previewAiSkillMerge(ctx, opts) {
+	const { skillName } = opts;
+	if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skillName)) throw new Error("非法 skill 名称");
+	const targetSkillsDir = resolveTargetSkillsDir(opts.targetSkillsDir);
+	const bundledDir = path.join(resolveBundledSkillsDir(), skillName);
+	const targetDir = path.join(targetSkillsDir, skillName);
+	const item = planSkillSync({
+		bundledSkillsDir: path.dirname(bundledDir),
+		targetSkillsDir,
+		policy: "keep-local",
+		pluginVersion: PLUGIN_SKILL_VERSION
+	}).skills.find((s) => s.name === skillName);
+	if (!item) throw new Error("未找到该内置 skill: " + skillName);
+	if (item.unmanaged) throw new Error("该目录不是数说托管目录（可能是你自行创建的同名目录），为防止误覆盖不支持直接 AI 合并；可先备份接管。");
+	const allConflicts = item.conflicts || [];
+	const targets = opts.relPaths && opts.relPaths.length ? allConflicts.filter((c) => opts.relPaths.includes(c.relPath)) : allConflicts;
+	if (!targets.length) throw new Error("当前该 Skill 没有需要合并的冲突文件");
+	const slice = targets.slice(0, 6);
+	const officialMap = /* @__PURE__ */ new Map();
+	for (const c of slice) officialMap.set(c.relPath, fs.existsSync(path.join(bundledDir, c.relPath)) ? fs.readFileSync(path.join(bundledDir, c.relPath), "utf8") : "(官方新版已删除此文件)");
+	const userPayload = slice.map((c) => ({
+		path: c.relPath,
+		changeType: c.change,
+		localContent: fs.existsSync(path.join(targetDir, c.relPath)) ? fs.readFileSync(path.join(targetDir, c.relPath), "utf8").slice(0, 3e4) : "(本地已删除)",
+		officialNewContent: officialMap.get(c.relPath).slice(0, 3e4)
+	}));
+	const parsed = extractJsonObjectLoose(await callHostLlmForText(ctx, [
+		"你是专业的方法论与提示词合并编辑。任务：把用户本地修改过的文件与官方新版本文件融合成一个更好的版本。",
+		"融合规则（必须遵守）：",
+		"1. 保留用户本地添加的专属经验、业务规则、阈值、案例、说明段落——除非它们与官方修复的严重错误直接矛盾；若矛盾以用户明确的个性化口径优先并在 rationale 说明。",
+		"2. 吸收官方新版新增的方法、修复、更清晰表述与结构改进。",
+		"3. 只返回 JSON，不要任何额外解释文字。JSON 结构：" + JSON.stringify({ files: [{
+			path: "相对路径（必须与输入完全一致）",
+			content: "完整文件内容（不是 diff，不要省略号）",
+			rationale: "一句话说明保留了用户什么、融合了官方什么"
+		}] }),
+		"4. 若输入是 SKILL.md，正文部分正常合并；代码只负责重贴 YAML frontmatter，所以 content 中不要包含 --- frontmatter --- 头部（直接输出正文 Markdown 即可）。",
+		"5. 若输入是 .mjs 脚本，content 必须返回完整可运行的 Node ESM 脚本（含原有 import 语句），绝不省略代码或用伪代码替代。"
+	].join("\n"), JSON.stringify(userPayload), 2e4));
+	if (!parsed || !Array.isArray(parsed.files)) throw new Error("AI 合并返回缺少 files 数组");
+	const byPath = /* @__PURE__ */ new Map();
+	for (const f of parsed.files) if (f && typeof f.path === "string" && typeof f.content === "string") byPath.set(f.path, {
+		content: f.content,
+		rationale: String(f.rationale || "")
+	});
+	const previewId = "mp_" + crypto.randomBytes(8).toString("hex");
+	const record = {
+		previewId,
+		skillName,
+		targetSkillsDir,
+		createdAt: Date.now(),
+		expiresAt: Date.now() + AI_PREVIEW_TTL_MS,
+		files: {}
+	};
+	const outFiles = [];
+	for (const c of slice) {
+		const got = byPath.get(c.relPath);
+		if (!got || got.content.trim().length < 20) continue;
+		let merged = got.content;
+		if (c.relPath === "SKILL.md") {
+			const officialFm = extractFrontmatterBlock(officialMap.get(c.relPath) || "").fm;
+			const stripped = extractFrontmatterBlock(got.content).body;
+			merged = (officialFm ? officialFm + "\n\n" : "") + stripped + "\n";
+		}
+		if (c.relPath.endsWith(".mjs")) {
+			const tmpCheck = path.join(os.tmpdir(), "dv-merge-check-" + crypto.randomBytes(4).toString("hex") + ".mjs");
+			try {
+				fs.writeFileSync(tmpCheck, merged, "utf8");
+				const chk = spawnSync(process.execPath, ["--check", tmpCheck], {
+					encoding: "utf8",
+					timeout: 1e4
+				});
+				if (chk.status !== 0) throw new Error("AI 合并后的脚本未通过 Node 语法检查，已阻止写入：" + (chk.stderr || "").slice(0, 200));
+			} finally {
+				try {
+					if (fs.existsSync(tmpCheck)) fs.unlinkSync(tmpCheck);
+				} catch {}
+			}
+		}
+		const curP = path.join(targetDir, c.relPath);
+		const expectedLocalHash = fs.existsSync(curP) ? sha256Text(fs.readFileSync(curP, "utf8")) : null;
+		const officialHash = officialMap.get(c.relPath) && officialMap.get(c.relPath) !== "(官方新版已删除此文件)" ? sha256Text(officialMap.get(c.relPath)) : null;
+		record.files[c.relPath] = {
+			mergedContent: merged,
+			expectedLocalHash,
+			officialHash,
+			rationale: got.rationale
+		};
+		const localContent = fs.existsSync(curP) ? fs.readFileSync(curP, "utf8") : "(本地文件已被删除)";
+		outFiles.push({
+			relPath: c.relPath,
+			localContent,
+			mergedContent: merged,
+			rationale: got.rationale
+		});
+	}
+	if (!outFiles.length) throw new Error("AI 未产出可用的合并内容，请重试或换用「保留我的修改 / 仅更新官方」");
+	for (const [k, v] of globalPreviewStore) if (v.expiresAt < Date.now()) globalPreviewStore.delete(k);
+	globalPreviewStore.set(previewId, record);
+	return {
+		previewId,
+		skillName,
+		files: outFiles
+	};
+}
+/**
+* 第二步：用户确认后落盘（CAS 校验 + 自动备份 + 原子写 + 更新托管基线）。
+*/
+function applyAiSkillMerge(opts) {
+	const rec = globalPreviewStore.get(opts.previewId);
+	if (!rec) throw new Error("合并预览不存在或已失效，请重新生成 AI 合并预览");
+	if (rec.expiresAt < Date.now()) {
+		globalPreviewStore.delete(opts.previewId);
+		throw new Error("合并预览已过期（15 分钟），请重新生成");
+	}
+	const targetDir = path.join(rec.targetSkillsDir, rec.skillName);
+	const acceptSet = Array.isArray(opts.acceptPaths) && opts.acceptPaths.length ? new Set(opts.acceptPaths) : new Set(Object.keys(rec.files));
+	const chosen = [];
+	for (const [relPath, f] of Object.entries(rec.files)) {
+		if (!acceptSet.has(relPath)) continue;
+		const curP = path.join(targetDir, relPath);
+		if ((fs.existsSync(curP) ? sha256Text(fs.readFileSync(curP, "utf8")) : null) !== f.expectedLocalHash) throw new Error("文件 " + relPath + " 在你预览合并期间又被修改过（CAS 保护中止）。请重新生成合并预览后再确认，避免覆盖你的最新修改。");
+		chosen.push({
+			relPath,
+			content: f.mergedContent,
+			officialHash: f.officialHash
+		});
+	}
+	if (!chosen.length) throw new Error("未勾选任何要写入的文件");
+	const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+	const backupRoot = opts.backupDir || path.join(os.homedir(), ".datavoice", "skill-backups");
+	for (const c of chosen) {
+		const curP = path.join(targetDir, c.relPath);
+		if (fs.existsSync(curP)) {
+			const dest = path.join(backupRoot, stamp, rec.skillName, c.relPath);
+			fs.mkdirSync(path.dirname(dest), { recursive: true });
+			fs.copyFileSync(curP, dest);
+		}
+	}
+	const manifestPath = path.join(targetDir, MANIFEST_FILE);
+	const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : {
+		managedBy: "data-voice",
+		schema: 1,
+		version: PLUGIN_SKILL_VERSION,
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		files: {},
+		pinned: {}
+	};
+	manifest.files = manifest.files || {};
+	if (manifest.pinned) for (const c of chosen) delete manifest.pinned[c.relPath];
+	for (const c of chosen) {
+		const isScript = c.relPath.startsWith("scripts/") && c.relPath.endsWith(".mjs");
+		writeTextAtomic(path.join(targetDir, c.relPath), c.content, isScript ? 493 : 420);
+		if (c.officialHash) manifest.files[c.relPath] = c.officialHash;
+		else delete manifest.files[c.relPath];
+	}
+	manifest.version = PLUGIN_SKILL_VERSION;
+	writeTextAtomic(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+	globalPreviewStore.delete(opts.previewId);
+	return {
+		ok: true,
+		writtenPaths: chosen.map((c) => c.relPath),
+		skillName: rec.skillName
+	};
+}
+export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, MAX_RULES_TOTAL_CHARS, MAX_RULE_TABLES, OPTIONAL_DEPS, PLUGIN_SKILL_VERSION, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, __ruleLedgerInternalsForTest, applyAiSkillMerge, applySkillPolicy, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOfflineMissingRules, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, buildQueryRulesContext, buildServiceAccountJwt, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, clearTokenCaches, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, extractSqlTableCandidates, findGcloudBin, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, getSessionRuleLedger, googleScopeForPurpose, gwsSheetAdapter, inspectBqAccess, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, listBqDatasets, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseOAuthCallbackInput, parseCsv as parsePgCsv, parseTextIntoProfileProposals, previewAiSkillMerge, probeSource, probeSourceTables, qualifyBareTablesInSql, querySkillStatus, querySourceData, readLocalGcloudCredential, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveBundledSkillsDir, resolveCanonicalTableIds, resolveGoogleAuth, resolveInvolvedTableIds, resolveLarkLink, resolveLinkInfo, resolveTargetSkillsDir, ruleKeySource, ruleKeyTable, ruleTargetDescription, runAutoSkillSync, runSourceProbeCheck, runUninstallSkills, runWithSessionRuleLock, sanitizeParamsForSnapshot, sanitizePreviewRows, sessionIdOfAgent, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };

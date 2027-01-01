@@ -85,6 +85,7 @@ CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm c
   **命名约定（2026-10-27 定）**：插件名**不以 `dsh-` 开头**（如同 connect-lark；dsh-remote 是 §1.2 的过渡豁免项）。host 标签/可发现性由 keywords（必含 `dsh`/`dsh-plugin`）承载，市场管线不强制包名含 dsh。
    **可发现性事实（2026-10-27 订正，勿写错）**：DSH Discover 的搜索**确实依赖名字**——`dsh-plugin-market` 的 MiniSearch 字段为 name/title/keywords/description/author/taxonomy，权重 `name: 3, title: 3, keywords: 2`。所以去掉 `dsh-` 前缀**不妨碍被列出和检索**，但「搜索排序完全不受影响」「名字不参与搜索」都不成立。另外 `package.json` keywords 与市场 keywords 是**两条链路**：npm 搜索用包 manifest，本市场索引用的是 catalog 的 `meta.keywords`（`build/lib.mjs` 的 withMeta，不会自动从 git 源 package.json 复制）——**两者都要保留**。GitHub 仓库 About/Topics 属仓库展示设置，不是 Discover 可发现性的替代或必要条件。
 - 插件版本 = 其 package.json 的 semver，各自独立演进；市场 tag（v*，本仓库）记市场里程碑。
+- **跨插件纯共享基础包（packages/<名>/）**：只存放纯数据/纯工具库（如 `packages/ui-essentials` 共享图标与色板库），**不是 DSH 可安装插件**——不进 catalog、不加 `dsh.bundle`、不放进 `plugins/`（以免误入 CI `plugins/*/` 插件守卫循环要求 `lib/`）。仓库内插件通过构建脚本将源码内联进自己的 `lib/`（运行时零外部依赖）；**严禁在插件 `dependencies` 中写 `file:../../packages/...`**（会导致用户本机或市场安装解析路径失败）。
 
 
 - **dsh-remote 软链生命周期偏离（2026-11-23 定版）**：issue #29 原设计的「插件停用/卸载撤回软链」**废止**——软链只在装载时物化，普通 stop/disposer **不回收**（无法安全区分自建/插件创建；悬空软链天然失效无副作用），删除走宿主级 `dsh plugin remove`。事实源 = dsh-remote README「软链生命周期」节。

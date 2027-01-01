@@ -27,6 +27,17 @@ export interface DataVoiceIndexEntry {
   profile?: DataProfile;
 }
 
+export interface SnapshotExtra {
+  tagPresets?: string;
+  sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null;
+  starterCards?: string;
+  starterCardsEnabled?: boolean;
+  skillAutoSync?: boolean;
+  skillStatus?: Record<string, unknown> | null;
+  skillNotice?: { at: string; ok: boolean; message: string; nonce?: number; previewId?: string; skillName?: string } | null;
+  skillMergePreviewMeta?: { previewId: string; skillName: string; at: string; files: Array<{ relPath: string; rationale: string }> } | null;
+}
+
 export interface DataVoiceIndexSnapshot {
   schema: 1; generatedAt: string;
   discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>;
@@ -92,7 +103,7 @@ function compactProfileForSnapshot(p: DataProfile): Omit<DataProfile, 'schemaSna
 import { sanitizeParamsForSnapshot } from './sql-util.js';
 export { sanitizeParamsForSnapshot };
 
-export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: { tagPresets?: string; sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null }): Promise<DataVoiceIndexSnapshot> {
+export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: SnapshotExtra): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   const srcProfMap = new Map((await store.listSourceProfiles(tenant).catch(() => [])).map((x) => [x.sourceId, x.profile]));
@@ -109,6 +120,12 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
     ...(queryTemplate ? { queryTemplate } : {}),
     ...(extra && extra.tagPresets ? { tagPresets: extra.tagPresets } : {}),
     ...(extra && extra.sourceActionNotice ? { sourceActionNotice: extra.sourceActionNotice } : {}),
+    ...(extra && typeof extra.starterCards === 'string' ? { starterCards: extra.starterCards } : {}),
+    ...(extra && typeof extra.starterCardsEnabled === 'boolean' ? { starterCardsEnabled: extra.starterCardsEnabled } : {}),
+    ...(extra && typeof extra.skillAutoSync === 'boolean' ? { skillAutoSync: extra.skillAutoSync } : {}),
+    ...(extra && extra.skillStatus ? { skillStatus: extra.skillStatus } : {}),
+    ...(extra && extra.skillNotice ? { skillNotice: extra.skillNotice } : {}),
+    ...(extra && extra.skillMergePreviewMeta ? { skillMergePreviewMeta: extra.skillMergePreviewMeta } : {}),
     ...(workspaceDirBrowse !== undefined ? { workspaceDirBrowse } : {}),
     candidatePreview,
     credentials,
@@ -128,7 +145,7 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
 }
 
 /** 只写数据目录 <dataDir>/index.json 单一文件（原子写、忽略 generatedAt 比对未变不重写）；workspaceRoots 参数仅为签名兼容保留，绝不写入任何工作区目录。 */
-export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: { tagPresets?: string; sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null }): Promise<void> {
+export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: SnapshotExtra): Promise<void> {
   const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks, profileNotice, discoveredTables, queryTemplate, workspaceDirBrowse, extra);
   // 必须写紧凑 JSON：workspaceFiles.read 默认 maxLines=5000，缩进多行 JSON 一旦超 5000 行会被截断导致 JSON.parse 全部失败！
   void workspaceRoots; // 保留入参签名兼容；绝不写入任何工作区目录

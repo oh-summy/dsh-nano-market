@@ -144,7 +144,7 @@ test('审查修复 6：经 registerDataVoiceTools 包装后的全部工具返回
   for (const r of results) assert.equal(hasUndefVal(r), false, '工具返回值不得包含 undefined 属性值');
 });
 
-test('审查修复 7：非 SQL 源(CSV/demo)内存库结果明确标 scope=sample 并附 scopeNote 防误导；SQLite 源走原生下推标 scope=full', async (t) => {
+test('非 SQL 源全量载入未截断返回 scope=full（不再假标 sample 逼模型翻文件）；触发 maxRows 截断才标 sample 并附警告；SQLite 下推为 full', async (t) => {
   useIsolatedHome(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dv-q-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -152,10 +152,19 @@ test('审查修复 7：非 SQL 源(CSV/demo)内存库结果明确标 scope=sampl
   await store.addSource({ id: 'demo', kind: 'demo', name: 'demo', visibility: 'personal', owner: 't', params: {} });
   const tools = createDataVoiceTools({ store, tenant: 'default' });
   const qt = tools.find((d) => d.name === 'datavoice_query');
-  const r1 = await qt.execute({ sourceId: 'demo', tableId: 'orders', sql: 'SELECT COUNT(*) AS cnt FROM orders' });
-  assert.equal(r1.results[0].scope, 'sample');
-  assert.ok(typeof r1.results[0].scopeNote === 'string' && r1.results[0].scopeNote.includes('样本'), 'sample 结果必须带醒目样本口径警告');
-  assert.ok(Number(r1.results[0].rows[0].cnt) > 0);
+  const rFullLocal = await qt.execute({ sourceId: 'demo', tableId: 'orders', sql: 'SELECT COUNT(*) AS cnt FROM orders' });
+  assert.equal(rFullLocal.results[0].scope, 'full', '全量载入未截断的非 SQL 源必须返回 scope=full');
+  assert.equal(rFullLocal.results[0].scopeNote, undefined, 'scope=full 不得附带样本警告误导模型');
+  assert.ok(Number(rFullLocal.results[0].rows[0].cnt) > 0);
+  const csvDir = path.join(dir, 'csv300');
+  fs.mkdirSync(csvDir, { recursive: true });
+  const lines = ['id,val'];
+  for (let i = 1; i <= 300; i++) lines.push(i + ',' + (i * 10));
+  fs.writeFileSync(path.join(csvDir, 'big.csv'), lines.join('\n'), 'utf8');
+  await store.addSource({ id: 'csvbig', kind: 'local', name: 'csvbig', visibility: 'personal', owner: 't', params: { rootPath: csvDir } });
+  const rSample = await qt.execute({ sourceId: 'csvbig', tableId: 'big', sql: 'SELECT COUNT(*) AS cnt FROM big', maxRows: 200 });
+  assert.equal(rSample.results[0].scope, 'sample', '触发 maxRows 截断时必须返回 scope=sample');
+  assert.ok(typeof rSample.results[0].scopeNote === 'string' && rSample.results[0].scopeNote.includes('样本') && rSample.results[0].scopeNote.includes('截断'), 'sample 结果必须带醒目的截断样本口径警告: ' + JSON.stringify(rSample.results[0])); assert.equal(Number(rSample.results[0].rows[0].cnt), 200, '截断到 200 行时 COUNT 只能是 200（非全表 300）');
 
   // SQLite 原生库走原生只读 SQL 下推，返回 scope=full（含 CTE 查询兼容验证）
   const { DatabaseSync } = await import('node:sqlite');
@@ -169,4 +178,16 @@ test('审查修复 7：非 SQL 源(CSV/demo)内存库结果明确标 scope=sampl
   assert.equal(rFull.results[0].error, undefined, 'CTE SQL 原生下推不得报错');
   assert.equal(Number(rFull.results[0].rows[0].n), 2);
   assert.equal(Number(rFull.results[0].rows[0].total), 50);
+});
+
+
+test("Skill 路由职责防回归：datavoice-table-matching 仅用于未指定表找表，预读明确指向三个方法论 Skill 且预置枚举含全额退款", async () => {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const profSkills = fs.readFileSync(path.join(rootDir, "src/profile-skills.ts"), "utf8");
+  assert.ok(profSkills.includes("仅在用户未指定具体数据源/表、不知道查哪张表时使用"));
+  assert.ok(profSkills.includes("绝对不要加载本 Skill"));
+  const refCtx = fs.readFileSync(path.join(rootDir, "src/ref-context.ts"), "utf8");
+  assert.ok(refCtx.includes("【方法路由") && refCtx.includes("datavoice-processing") && refCtx.includes("datavoice-analysis") && refCtx.includes("datavoice-insight"));
+  const builtin = fs.readFileSync(path.join(rootDir, "src/builtin-samples.ts"), "utf8");
+  assert.ok(builtin.includes("values: ['待付款', '已取消', '全额退款']"));
 });

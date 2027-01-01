@@ -35,6 +35,8 @@ import { registerDataVoiceTools, probeSourceTables, refreshSourceTables, refresh
 import { getAdapter } from "./adapters/contract.js";
 import type { SourceConfig } from "./types.js";
 import { writeIndexSnapshots } from "./snapshot.js";
+import { writeFile as writeFsFile, mkdir as mkdirFs, rename as renameFs } from "node:fs/promises";
+import { runAutoSkillSync, querySkillStatus, applySkillPolicy, previewAiSkillMerge, applyAiSkillMerge, runUninstallSkills } from "./skill-sync.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
 import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
@@ -45,6 +47,7 @@ import { TraceTracker, evaluateBacktrackAtTurnEnd } from "./trace-backtrack.js";
 import { ensureBuiltinSamplesSeeded } from "./builtin-samples.js";
 import { configureOptionalDeps, installOptionalDep } from "./optional-deps.js";
 import { expandDataSourceInMessages } from "./ref-context.js";
+import { getSessionRuleLedger, sessionIdOfAgent } from "./session-rule-ledger.js";
 import { DATA_PROFILE_SKILLS } from "./profile-skills.js";
 import { parseTextIntoProfileProposals } from "./profile-parse.js";
 
@@ -99,6 +102,14 @@ export const Config = z.object({
   profileAction: z.string().default('').volatile(),
   profileNonce: z.number().default(0).volatile(),
   queryTemplate: z.string().default('').volatile(),
+  // 分析 Skill 自动同步与冲突处理（默认开启自动同步到 ~/.agents/skills）
+  skillAutoSync: z.boolean().default(true).volatile(),
+  skillTargetDir: z.string().default('').volatile(),
+  skillAction: z.string().default('').volatile(),
+  skillNonce: z.number().default(0).volatile(),
+  // 新建会话快捷数据卡片（JSON 数组字符串，持久化在宿主设置；关闭后起始页 0 渲染）
+  starterCards: z.string().default('').volatile(),
+  starterCardsEnabled: z.boolean().default(true).volatile(),
   // 业务标签预设（JSON 字符串数组：空串=未自定义用内置默认；'[]'=用户清空预设）与安全源配置指令通道（后端基于完整真实 params 执行，防密码被脱敏快照回写抹掉）
   tagPresets: z.string().default('').volatile(),
   sourceConfigAction: z.string().default('').volatile(),
@@ -210,6 +221,10 @@ export function apply(ctx: any, config: any = {}) {
   const probeChecks: Record<string, import('./probes.js').SourceProbeCheck> = {};
   let profileNoticeState: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null = null;
   let sourceActionNoticeState: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null = null;
+  let skillNoticeState: { at: string; ok: boolean; message: string; nonce?: number; previewId?: string; skillName?: string } | null = null;
+  let skillMergePreviewMetaState: { previewId: string; skillName: string; at: string; files: Array<{ relPath: string; rationale: string }> } | null = null;
+  let skillStatusCache: Record<string, unknown> | null = null;
+  const refreshSkillStatusCache = (targetDir?: string) => { const t = targetDir !== undefined ? targetDir : String(readField('skillTargetDir') || ''); skillStatusCache = querySkillStatus({ targetSkillsDir: t }) as unknown as Record<string, unknown> };
   const aiParseInflight = new Set<string>();
   let workspaceDirBrowseState: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null = null;
   const discoveredTablesState: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }> = {};
@@ -220,17 +235,19 @@ export function apply(ctx: any, config: any = {}) {
   const sync = (): Promise<void> => {
     const next = syncChain.then(async () => {
       if (disposed) return;
-      await writeIndexSnapshots(store, plain.activeTenant, [], dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState, probeChecks, profileNoticeState, discoveredTablesState, String(readField('queryTemplate') || ''), workspaceDirBrowseState, { tagPresets: String(readField('tagPresets') || ''), sourceActionNotice: sourceActionNoticeState });
+      await writeIndexSnapshots(store, plain.activeTenant, [], dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState, probeChecks, profileNoticeState, discoveredTablesState, String(readField('queryTemplate') || ''), workspaceDirBrowseState, { tagPresets: String(readField('tagPresets') || ''), sourceActionNotice: sourceActionNoticeState, starterCards: String(readField('starterCards') || ''), starterCardsEnabled: readField('starterCardsEnabled') !== false, skillAutoSync: readField('skillAutoSync') !== false, ...(skillStatusCache ? { skillStatus: skillStatusCache } : {}), ...(skillNoticeState ? { skillNotice: skillNoticeState } : {}), ...(skillMergePreviewMetaState ? { skillMergePreviewMeta: skillMergePreviewMetaState } : {}) });
     }).catch(() => {});
     syncChain = next;
     return next;
   };
 const DATA_VOICE_PROMPT_GUIDE = [
   '<data_source> 或 @名称 的数据源引用（数说 Data Profile）：',
-  '- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope="full" 全量精确值；若返回 scope="sample"/scopeNote 仅为样本统计，严禁当全量值汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。',
-  '- 未指定表找表/选表加载 Skill「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。',
+  '- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随 datavoice_query 自动附带：非 PTC 直接附在结果上方，PTC run_code 模式由插件自动补齐当前会话尚未下发过的规则并按表去重只发一次——只需 inspect 查询返回的 rows，无需自己 inspect rulesContext，也无需 read_profile 重读已下发规则）。取数优先用 datavoice_query 只读 SQL，鼓励一次传 queries: [{name, sql}] 批量合并多条统计减少轮次（scope="full" 为全量精确值，含非 SQL 源未触发 maxRows 截断的情形；只有 scope="sample" 才是截断样本）。必须执行暗号/话术、公式与枚举口径（用了哪张表的数据就告知哪张表暗号），禁止 bash/read 翻底层文件数行数。',
+  '- 反问规则从严触发：仅当问题完全缺少关键统计对象、严格命中规则场景时才先问；用户已给出明确指标/时间范围/维度时直接按默认口径算完出结论，末尾一行注明口径假设即可，严禁抛问卷打断输出。报告面向业务用户用业务语言（结论先行、紧凑表格，不写 scope/rulesContext/工具名等内部黑话，不主动推销规则提案沉淀），差额/占比/环比优先用 Skill 脚本（--input - 读 JSON stdin，execFileSync 用 process.execPath 而非裸 node）算准别手算。宽泛开放题（如「生意怎么样」）要么一句话确认关注点，要么 3~5 步内轻量概览核心指标与结构，严禁十几步全表穷举；PTC 下 Skill 脚本目录与查询结果分别存 globalThis.__dvSkillDir / globalThis.__dvData（按业务名存取）跨步复用，避免重复 skill() 和 r/r2 变量串号。',
+  '- 已 @ 数据源/表时按任务性质直接加载方法论 Skill（正文已含数说联动说明，加载后直接用，无需再 read data-profile-integration.md）：体检/清洗用「datavoice-processing」，指标/趋势/对比/漏斗留存用「datavoice-analysis」，归因/因果/预测用「datavoice-insight」。仅当未指定数据源/表需要找表时才加载「datavoice-table-matching」。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户明确要求回填档案时，加载「datavoice-rules-archive」按三分类过滤处理（未获批准只提交提案待确认，具体数值与工具缺陷绝不写入）。',
 ].join("\n");
-  const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
+
+const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
 
   // 向所有会话注入精炼的 <data_source> 使用指引（与官方 FILE_REFERENCE_PROMPT 同一机制），确保 AI 看到 @ 引用就直奔 datavoice_query
   try {
@@ -660,8 +677,66 @@ const DATA_VOICE_PROMPT_GUIDE = [
   });
   let lastCredNonce = Number(readField('credNonce') || 0);
   let lastProfileNonce = Number(readField('profileNonce') || 0);
+  let lastSkillNonce = Number(readField('skillNonce') || 0);
+  let lastSkillAutoCfgKey = String(readField('skillAutoSync')) + '|' + String(readField('skillTargetDir') || '');
   let lastCredNeedNonce = Number(readField('uiNeedNonce') || 0);
   let lastFsNonce = Number(readField('fsNonce') || 0);
+  const writeSkillPreviewFile = async (payload: unknown): Promise<void> => {
+    await mkdirFs(store.dataDir, { recursive: true });
+    const target = path.join(store.dataDir, "skill-merge-preview.json");
+    const tmp = target + ".tmp-" + process.pid;
+    await writeFsFile(tmp, JSON.stringify(payload), "utf8");
+    await renameFs(tmp, target);
+  };
+  const handleSkillAction = async (cmd: Record<string, unknown>, nonce: number): Promise<void> => {
+    const action = String(cmd.action || "").trim();
+    const targetDir = cmd.targetDir !== undefined && String(cmd.targetDir).trim() ? String(cmd.targetDir).trim() : String(readField("skillTargetDir") || "");
+    try {
+      if (action === "sync") {
+        const out = runAutoSkillSync({ targetSkillsDir: targetDir, policy: String(cmd.policy || "keep-local"), forceTakeover: Boolean(cmd.forceTakeover) });
+        refreshSkillStatusCache(targetDir);
+        const bad = out.results.filter((r) => (r as Record<string, unknown>).unmanaged);
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, message: bad.length ? ("已同步托管 Skill（有 " + bad.length + " 个同名非托管目录已保护未动）") : "已同步分析 Skill 到用户技能目录" };
+      } else if (action === "apply-policy") {
+        applySkillPolicy({ policy: String(cmd.policy || "keep-local"), skillNames: Array.isArray(cmd.skillNames) ? cmd.skillNames.map(String) : undefined, forceTakeover: Boolean(cmd.forceTakeover), targetSkillsDir: targetDir || undefined });
+        refreshSkillStatusCache(targetDir);
+        const label = cmd.policy === "overwrite" ? "已以官方版本更新" : cmd.policy === "pin-local" ? "已固定以本地修改版本为准" : "已按本地优先策略处理";
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, message: label };
+      } else if (action === "preview-ai-merge") {
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, message: "AI 正在分析并合并本地与官方修改，请稍候…", ...(cmd.skillName ? { skillName: String(cmd.skillName) } : {}) };
+        await sync();
+        const prev = await previewAiSkillMerge(ctx, { skillName: String(cmd.skillName || ""), ...(Array.isArray(cmd.relPaths) ? { relPaths: cmd.relPaths.map(String) } : {}), ...(targetDir ? { targetSkillsDir: targetDir } : {}) });
+        await writeSkillPreviewFile(prev);
+        skillMergePreviewMetaState = { previewId: prev.previewId, skillName: prev.skillName, at: new Date().toISOString(), files: prev.files.map((f) => ({ relPath: f.relPath, rationale: f.rationale })) };
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, previewId: prev.previewId, skillName: prev.skillName, message: "AI 合并预览已生成（尚未写入任何文件），请预览确认后再选择写入" };
+      } else if (action === "apply-ai-merge") {
+        const res = applyAiSkillMerge({ previewId: String(cmd.previewId || ""), ...(Array.isArray(cmd.acceptPaths) ? { acceptPaths: cmd.acceptPaths.map(String) } : {}) });
+        skillMergePreviewMetaState = null;
+        refreshSkillStatusCache(targetDir);
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, message: "已写入 AI 合并结果（" + res.writtenPaths.length + " 个文件，原文件已备份）" };
+      } else if (action === "uninstall") {
+        runUninstallSkills({ targetSkillsDir: targetDir || undefined });
+        refreshSkillStatusCache(targetDir);
+        skillNoticeState = { at: new Date().toISOString(), ok: true, nonce, message: "已卸载托管 Skill（保留了你修改过的文件）" };
+      } else {
+        throw new Error("未知的 Skill 操作 action：" + action);
+      }
+    } catch (e) {
+      skillNoticeState = { at: new Date().toISOString(), ok: false, nonce, message: String((e as Error)?.message || e).slice(0, 360) };
+      refreshSkillStatusCache(targetDir);
+    }
+    await sync();
+  };
+  const skillBootSyncTimer = setTimeout(() => {
+    runDetached(ctx, () => {
+      if (disposed || readField("skillAutoSync") === false) return;
+      try {
+        runAutoSkillSync({ targetSkillsDir: String(readField("skillTargetDir") || "") });
+        refreshSkillStatusCache();
+        void sync();
+      } catch (e) { ctx?.logger?.warn?.("[data-voice] 分析 Skill 自动同步跳过：" + String((e as Error)?.message || e)); }
+    });
+  }, 1600);
   // 首次启动一次性预置两个开箱即用的模拟数据源（文件夹 CSV + 预写已生效数据档案）；marker 存在则永不重复注入
   const seedBuiltinTimer = setTimeout(() => {
     runDetached(ctx, () => {
@@ -840,7 +915,12 @@ const DATA_VOICE_PROMPT_GUIDE = [
             return m.content.some((b: any) => b && b.type === 'text' && typeof b.text === 'string' && (b.text.includes('<data_source') || b.text.includes('@')));
           });
           if (!hasCandidate) return decision;
-          const expanded = await expandDataSourceInMessages(decision.messages, store, plain.activeTenant);
+          const sid = sessionIdOfAgent(_payload && _payload.agent);
+          const expanded = await expandDataSourceInMessages(decision.messages, store, plain.activeTenant, (deliveredRuleKeys) => {
+            if (!sid) return;
+            const ledger = getSessionRuleLedger(sid);
+            for (const k of deliveredRuleKeys) ledger.add(k);
+          });
           if (expanded === decision.messages) return decision;
           return { ...decision, messages: expanded };
         } catch {
@@ -891,6 +971,21 @@ const DATA_VOICE_PROMPT_GUIDE = [
             if (scRaw) later(() => { void handleSourceConfigAction(scRaw, scNonce).catch(() => {}); }, 60);
           }
           const pNonce2 = Number(readField('profileNonce') || 0);
+          const sN = Number(readField("skillNonce") || 0);
+          if (sN !== lastSkillNonce) {
+            lastSkillNonce = sN;
+            const sRaw = String(readField("skillAction") || "");
+            if (sRaw) {
+              let sCmd: Record<string, unknown> | null = null;
+              try { sCmd = JSON.parse(sRaw); } catch { ctx?.logger?.warn?.("[data-voice] 忽略非 JSON 的 skillAction"); return; }
+              if (sCmd && typeof sCmd === "object") { const captured: Record<string, unknown> = sCmd; const capNonce = sN; later(() => { runDetached(ctx, () => { void handleSkillAction(captured, capNonce).catch(() => {}); }); }, 50); }
+            }
+          }
+          const autoSyncCfgKey = String(readField("skillAutoSync")) + "|" + String(readField("skillTargetDir") || "");
+          if (autoSyncCfgKey !== lastSkillAutoCfgKey) {
+            lastSkillAutoCfgKey = autoSyncCfgKey;
+            if (readField("skillAutoSync") !== false) later(() => { runDetached(ctx, () => { try { runAutoSkillSync({ targetSkillsDir: String(readField("skillTargetDir") || "") }); refreshSkillStatusCache(); void sync(); } catch {} }); }, 200);
+          }
           if (pNonce2 !== lastProfileNonce) {
             lastProfileNonce = pNonce2;
             const pRaw = String(readField('profileAction') || '');
@@ -953,40 +1048,29 @@ const DATA_VOICE_PROMPT_GUIDE = [
     if (typeof ctx.inject === "function") {
       ctx.inject(["webServer"], (wctx: any) => {
         try {
-          const route = {
-            kind: "exact",
-            path: "/plugins/data-voice/index.json",
-            handler: async (_req: any, res: any) => {
+          const makeSnapHandler = (fileName: string) => async (_req: any, res: any) => {
               try {
-                const fp = path.join(store.dataDir, 'index.json');
-                let st = await stat(fp).catch(() => null);
-                if (!st) { await sync(); st = await stat(fp).catch(() => null); }
-                if (!st) {
-                  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
-                  res.end('{}');
-                  return;
-                }
+                const fp = path.join(store.dataDir, fileName);
+                const st = await stat(fp).catch(() => null);
+                if (!st) { res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end("{}"); return; }
                 const etag = '"' + st.size.toString(16) + '-' + Math.floor(Number(st.mtimeMs)).toString(16) + '"';
-                const inm = String((_req && _req.headers && _req.headers['if-none-match']) || '');
-                if (inm && inm.split(',').map((x: string) => x.trim()).includes(etag)) {
-                  res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'no-cache' });
-                  res.end();
-                  return;
-                }
-                const body = await readFile(fp, 'utf8');
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'ETag': etag, 'Content-Length': Buffer.byteLength(body) });
+                const inm = String((_req && _req.headers && _req.headers["if-none-match"]) || "");
+                if (inm && inm.split(",").map((x: string) => x.trim()).includes(etag)) { res.writeHead(304, { ETag: etag, "Cache-Control": "no-cache" }); res.end(); return; }
+                const body = await readFile(fp, "utf8");
+                res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache", ETag: etag, "Content-Length": Buffer.byteLength(body) });
                 res.end(body);
-              } catch {
-                try { res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end('{}'); } catch { }
-              }
-            },
+              } catch { try { res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end("{}"); } catch { } }
           };
+          const route = { kind: "exact", path: "/plugins/data-voice/index.json", handler: makeSnapHandler("index.json") };
+          const previewRoute = { kind: "exact", path: "/plugins/data-voice/skill-merge-preview.json", handler: makeSnapHandler("skill-merge-preview.json") };
           wctx.effect(() => wctx.webServer.register(route), 'data-voice: snapshot index.json route');
+          wctx.effect(() => wctx.webServer.register(previewRoute), 'data-voice: skill merge preview route');
         } catch { /* webServer 不可用时静默降级 */ }
       });
     }
   } catch { }
   // 启动预热一次凭据与 BQ 可用态（纯内存/JWT，不 spawn lark-cli），让新连接的面板首屏即拿到最新 credentials.bq
+  try { refreshSkillStatusCache(); } catch {}
   later(() => { void credController.buildAndPublish().catch(() => {}); }, 3000);
 
   return async () => {
@@ -995,6 +1079,7 @@ const DATA_VOICE_PROMPT_GUIDE = [
     disposed = true;
     clearTimeout(cleanupInstrTimer);
     clearTimeout(seedBuiltinTimer);
+    clearTimeout(skillBootSyncTimer);
     clearTimeout(bootProbeTimer);
     credController.dispose();
     for (const off of skillDisposers) { try { off(); } catch { /* ignore */ } }

@@ -245,12 +245,12 @@ function buildEcommerceSpec(): SourceSpec {
         when_not_to_use: '不要单独用本表分析退款原因明细（需关联退款表）、物流运输时效（需关联物流表）或支付通道成功率（需关联交易流水表）。',
         keywords: ['订单', 'GMV', '成交额', '客单价', '大促', '渠道', '区域销售', '双11', '销量'],
         rules: [
-          { kind: '业务规则', rules_name: '有效成交额 GMV 口径', origin: 'business', content: '默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款与已取消不计入成交额。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。' },
+          { kind: '业务规则', rules_name: '有效成交额 GMV 口径', origin: 'business', content: '默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款、已取消与全额退款均不计入有效成交额（全额退款订单的退款损失由退款率单独度量）。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。' },
           { kind: '计算公式', rules_name: '客单价计算公式', origin: 'business', content: '客单价（AOV）= 有效订单实付总额 / 有效去重订单数，即 SUM(pay_amount) / COUNT(DISTINCT order_id)（限定有效 order_status）。' },
-          { kind: '反问规则', rules_name: '销售额口径与时间范围确认', origin: 'business', content: '当用户笼统询问「卖得怎么样/销售额多少」而未指定是否含未付款订单、统计哪个月份或大促时，先简要说明默认口径（有效成交、按 order_time 统计），并询问是否需要限定特定活动（campaign）或渠道。' },
+          { kind: '反问规则', rules_name: '销售额口径与时间范围确认', origin: 'business', content: '仅当用户完全笼统地只问「卖得怎么样/生意好不好」且未给出任何时间范围或具体指标时，才先简要确认统计月份与是否限定活动/渠道；若用户已明确给出时间窗口或具体指标（如成交额趋势、环比、某月GMV），不触发打断，直接按默认口径（有效成交、按 order_time 统计）计算并给出完整结论，仅在末尾用一行说明默认口径与可切换维度。' },
           { kind: '枚举场景', rules_name: '订单状态枚举对照', origin: 'business', content: 'order_status 取值含义如下，统计收入与履约漏斗时不可混用：', cases: [
             { scene: '计入有效成交额', values: ['已支付', '已完成', '部分退款'] },
-            { scene: '不计入有效成交额', values: ['待付款', '已取消'] },
+            { scene: '不计入有效成交额（含已全额退款订单）', values: ['待付款', '已取消', '全额退款'] },
           ] },
           { kind: '示例 SQL', rules_name: '各渠道有效 GMV 与客单价排行', origin: 'engineer', content: '对比各销售渠道的有效成交额、成交笔数与客单价：', sql: 'SELECT channel, COUNT(DISTINCT order_id) AS order_cnt, ROUND(SUM(pay_amount), 2) AS gmv, ROUND(SUM(pay_amount) / COUNT(DISTINCT order_id), 2) AS aov FROM orders WHERE order_status IN (' + validStatusSql + ') GROUP BY channel ORDER BY gmv DESC' },
         ],
@@ -296,7 +296,7 @@ function buildEcommerceSpec(): SourceSpec {
         rules: [
           { kind: '业务规则', rules_name: '实际退款损失只计退款成功', origin: 'business', content: '统计实际退款金额与资金损失时，必须过滤 refund_status = \'退款成功\'；「审核中」与「已拒绝」只能计入申请量，不得直接计入实际退款支出。' },
           { kind: '计算公式', rules_name: '金额退款率公式', origin: 'business', content: '金额退款率 = 退款成功的 refund_amount 合计 / 同期有效支付订单（已支付、已完成、部分退款）的 pay_amount 合计；按笔数口径需用去重后的退款成功订单数除以有效支付订单数，计算前向用户说明用的是哪一种。' },
-          { kind: '反问规则', rules_name: '退款率分子分母口径澄清', origin: 'business', content: '用户只问「退款率高不高/退款率多少」而未说明按金额还是按订单笔数、是否按退款申请时间还是原订单下单时间对齐时，先给出默认口径并主动确认是否需要切换。' },
+          { kind: '反问规则', rules_name: '退款率分子分母口径澄清', origin: 'business', content: '仅当用户只问「退款率高不高」且完全未说明统计时间范围时，先确认时间窗口；若已给出时间范围或具体退款指标，默认按金额口径（退款成功的 refund_amount 合计 ÷ 同期有效支付 GMV、按原订单下单时间对齐）直接算出结论，末尾一行注明所用口径及可按笔数切换即可，不做问卷式追问。' },
           { kind: '枚举场景', rules_name: '退款原因枚举清单', origin: 'business', content: 'refund_reason 常见归因类别：', cases: [
             { scene: '商品自身问题', values: ['尺码不合适', '质量问题', '与描述不符'] },
             { scene: '履约与主观原因', values: ['物流破损', '拍错多拍', '不想要了'] },

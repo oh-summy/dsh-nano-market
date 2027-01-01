@@ -1,6 +1,6 @@
 # DataVoice 数说 · 技术设计文档（唯一技术事实源）
 
-> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.3.2`。
+> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.4.0`。
 
 ## 1. 术语与层级职责
 
@@ -103,7 +103,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 | 工具名 | 参数（`*` 必填，`?` 可选） | 默认值 / 上限 | 返回结构与关键语义 |
 |---|---|---|---|
-| `datavoice_query` | `sourceId*`, `tableId?`, `tables?: string[]`, `sql?`, `queries?: { name?, sql* }[]`, `limit?`, `maxRows?` | `tables` 优先于 `tableId`；`queries` 非空优先于 `sql`（最多 20 条）；`limit` 默认 **50**（上限 **500**）；`maxRows` 默认 **2000**（夹在 **200–5000**） | `{ sourceId, sourceName, kind, results[], rulesContext?, rulesTableIds? }`，每项 `{ label, columns, rows, rowCount, scope, error? }`。单条 SQL 报错写入该项 `error` 而不中断整批（三种模式见 §5.2）；`rulesContext` 非空时渲染在结果块上方并在末尾附核对提醒 |
+| `datavoice_query` | `sourceId*`, `tableId?`, `tables?: string[]`, `sql?`, `queries?: { name?, sql* }[]`, `limit?`, `maxRows?` | `tables` 优先于 `tableId`；`queries` 非空优先于 `sql`（最多 20 条）；`limit` 默认 **50**（上限 **500**）；`maxRows` 默认 **2000**（夹在 **200–5000**） | `{ sourceId, sourceName, kind, results[], rulesContext?, rulesTableIds? }`，每项 `{ label, name（与 label 同值）, columns, rows, rowCount, scope, error? }`。单条 SQL 报错写入该项 `error` 而不中断整批（三种模式见 §5.2）；非 PTC 顶层直接调用时 `rulesContext` 非空则渲染在结果块上方并在末尾附核对提醒；PTC 嵌套调用不往返回对象挂全量 `rulesContext`，改由本地离线构建器计算增量规则并通过官方 `exec.deferContext` 随外层 `run_code` 结果送达模型 |
 | `datavoice_list_sources` | 无 | — | 源配置数组（`id/kind/name/visibility/owner/params/createdAt/tags?/lastProbe?/probeOk?`，密码脱敏） |
 | `datavoice_list_tables` | `sourceId*` | 最多处理前 **200** 张（超出静默截断） | `{sourceId, tableId, displayName, tags}[]`；对缺 `schemaSnapshot` 的表懒建档写盘，完成后 `sync` |
 | `datavoice_profile_overviews` | `keyword?`, `sourceId?`, `limit?` | `limit` 默认 **12**（有效范围 **1–50**，非法或 <1 回退 12，>50 取 50）；`sources` 最多 **30** 条 | `{ generated_at, keyword?, sourceId?, zeroKeywordHit?, guide, sourceCount, sources[], totalMatchingTables, returnedTables, tablesTruncated, tables[] }`（详见 §6.2） |
@@ -118,9 +118,9 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 1. **样本模式**（未给非空 `sql` 与 `queries`）：取 `tables` / `tableId` / `listTables` 前 8，最多 10 张表，每表拉 `limit` 行样本；返回行数 `< limit` 时该项 `scope: 'full'`，否则 `'sample'`。
 2. **原生 SQL 下推**：`sqlite` / `pg` / `mysql` / `bq` / `clickhouse`；通过 `assertReadOnlySql` 只读断言后包成子查询加 `LIMIT` 执行，结果项 `scope: 'full'`（全表精确结果）；失败项带 `error`。其中 BQ 优先走 REST `POST /projects/{p}/queries`（`useLegacySql: false` + `maximumBytesBilled` 费用护栏 + 轮询异步 job），失败回退 `bq` CLI `execFile` 参数数组直传 SQL（不经 shell 解析反引号）；ClickHouse 走 HTTP `readonly=1`。
-3. **内存库计算**：`local`、`demo`、`lark-*`、`gws-*` 等非 SQL 源；将指定表（未传则 `listTables` 前 12）按 `maxRows` 上限载入一次性内存 SQLite 表/视图（同时注册 `tableId` 视图名），执行只读 SQL，结果项 `scope` 标 `'sample'` 并附带中文 `scopeNote` 明确警告「聚合数字仅为样本统计，不可当全表精确值」。
+3. **内存库计算**：`local`、`demo`、`lark-*`、`gws-*` 等非 SQL 源；将指定表（未传则 `listTables` 前 12）按 `maxRows` 上限载入一次性内存 SQLite 表/视图（同时注册 `tableId` 视图名），执行只读 SQL，按是否发生截断判定 `scope`：若本次 SQL 引用的表行数均小于 `maxRows`（默认 2000，最大 20000）即全量载入未截断，则返回 `scope: 'full'`（全量精确统计，不附样本警告）；仅当 SQL 引用到已达 `maxRows` 截断上限的表（或载入表数超 20 张上限）时才标 `'sample'` 并附带指明截断表名的中文 `scopeNote` 警告，防止「全量数据被误标样本」逼模型绕过工具翻底层文件。
 4. **tableId 规范化解析**：所有源在拉样本或内存建表前先经 `resolveCanonicalTableIds` 把传入的短表名 / `dataset.table` / 带反引号全名解析为源内登记的规范 `tableId`；歧义或未找到时返回列出可用 `tableId` 示例的明确 `error`（绝不吞掉 `sampleRows` 异常后只报 `no such table`）。`datavoice_read_profile` 对传入的 `tableId`/`tableIds` 同样先做 `resolveCanonicalTableIds` 规范化再读档案，避免带前缀标识找不到已有档案而误建新目录。
-5. **渐进式表规则随结果附带（`rule-context.ts`）**：`makeQueryTool.execute` 在 `querySourceData` 返回后调用 `buildQueryRulesContext`（`try/catch` 兜底，规则附带异常绝不阻断查数）：从 `tableId`、`tables`、`sql`、`queries[].sql` 提取涉及表名（先 `maskLiteralsKeepLen` 遮蔽字符串字面量与注释、排除 CTE 名），经唯一后缀/精确匹配解析为源内规范 `tableId`（歧义不匹配、最多 **8** 张表），只读本地 `store.readProfile`（不打远端、不触发懒建档），读取源级与这些表**已批准 `rules`**（渲染 `content` 单行化 + `cases` 取值对照 + 示例/公式 SQL 截断 220 字；单条正文上限 **700** 字、单次总文本预算 **9000** 字符，超出省略并显式指路 `read_profile`）——不渲染概述与 `pending`，未涉及表或有空规则的表不输出，完全无规则时 `rulesContext` 缺省（零噪音）。`render` 把 `rulesContext` 放在第一个结果块**上方**（防尾截断且先于看数读取），并在末尾附一行「【作答前规则核对】」（暗号逐表告知、0 行结果先对规则枚举重查、反问规则先确认）。
+5. **渐进式表规则随结果附带（`rule-context.ts`）**：`makeQueryTool.execute` 在 `querySourceData` 返回后调用 `buildQueryRulesContext`（`try/catch` 兜底，规则附带异常绝不阻断查数）：从 `tableId`、`tables`、`sql`、`queries[].sql` 提取涉及表名（先 `maskLiteralsKeepLen` 遮蔽字符串字面量与注释、排除 CTE 名），经唯一后缀/精确匹配解析为源内规范 `tableId`（歧义不匹配、最多 **8** 张表），只读本地 `store.readProfile`（不打远端、不触发懒建档），读取源级与这些表**已批准 `rules`**（渲染 `content` 单行化 + `cases` 取值对照 + 示例/公式 SQL 截断 220 字；单条正文上限 **700** 字、单次总文本预算 **9000** 字符，超出省略并显式指路 `read_profile`）——不渲染概述与 `pending`，未涉及表或有空规则的表不输出，完全无规则时 `rulesContext` 缺省（零噪音）。`render` 把 `rulesContext` 放在第一个结果块**上方**（防尾截断且先于看数读取），并在末尾附一行「【作答前规则核对】」（暗号逐表告知、0 行结果先对规则枚举重查、反问规则严格触发——已明确指标/时间窗时直接按默认口径算完并一行注明口径）。PTC 嵌套调用改走 `buildOfflineMissingRules`（只读本地 `store.listTableProfiles`/`readProfile` 零远端 `listTables` 网络调用）+ 会话级规则账本（`session-rule-ledger.ts`，LRU 256 会话、2.5s 锁超时保护自清理）去重：@ 预读按实际写入快照文本的规则键记账，`deferContext` 成功后才记键，单块截断 9000 字、整批上限 18000 字防超大块互挤。
 
 ### 5.3 `datavoice_read_profile` 三种返回
 
@@ -156,7 +156,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 | `remove_table` | `tableId` | 删除该表磁盘档案目录（源数据不动），写入 `params.excludedTables` 防止后台探测自动加回，若有 `tables` 白名单则同步剔除；返回 `{ removed }` |
 | `ai_parse` | `text`、`instruction?`、`useSchema?`、`overviewOnly?`（前端另传 `aiTag` 仅供前端区分加载态） | 按档案对象加 `aiParseInflight` 防并发锁；调用默认模型解析后只写入 `pending`；`overviewOnly: true` 时强制只产 `update_overview` 提案、丢弃全部规则输出；写 `profileNotice` 并返回 `{ overviewProposal, ruleProposals, skipped, message }` |
 
-其它 volatile 配置字段（`Config` 中 `.volatile()` 字段）：`sources`（源注册表）、`scanNonce`（本地库扫描）、`probeSourceId`/`probeTableKey`/`probeNonce`（源表扫描或单表/全源刷新）、`resolveUrl`/`resolveNonce`（链接识别）、`previewCandidate`/`previewNonce`（添加页候选预览：`previewCandidate` JSON 为 `{ kind, params, tableId? }`。不传 `tableId` 走 `buildCandidatePreview`：快照 `candidatePreview.allTables` 返回源内全部表名轻量清单（上限 1000 张），`tables` 仍只预拉首屏最多 6 张样本保证速度；传 `tableId` 走单表按需分支 `buildCandidateTableSample`：只采样这一张表的 5 行样本与列名，在 `key` 与当前 `candidatePreview.key` 一致时合并进 `tables`（最多保留最近 60 张）并写入 `candidatePreview.lastLoadedTable`（含可选 `error`）供前端清除 loading 或展示重试。前端左栏固定工具栏与表名搜索框 + 内部滚动渲染 `allTables`，BQ 勾选默认全部 `null`，子集勾选序列化进 `params.tables`）、`fsAction`/`fsParam`/`fsNonce`（飞书引导）、`credAction`/`credNonce`（凭据设置动作）、`queryTemplate`（提问模板 JSON 字符串，持久化到配置且进快照）、`tagPresets`（业务预设标签 JSON 字符串数组，空串=未自定义用内置 10 个，`'[]'`=用户清空预设，进快照供添加页与设置弹窗读取）。此外源的新增/删除/标签修改统一走 `sourceConfigAction`/`sourceConfigNonce`（`.volatile()`）指令由后端 `handleSourceConfigAction` 经进程内 `sourceActionChain` Promise 链严格串行（上一条的持久化与单次 `sync()` 快照原子写出全部完成后才执行下一条）调用 `store.addSource`/`removeSource`/`updateSources` 并回写 `sourceActionNotice`——**绝不从快照 `index.sources`（已剔除 password 等字段的脱敏 `params`）回写 `config.sources`**，防止添加/删除源或改标签时静默抹掉数据库密码；支持 `add_source` / `delete_source` / `update_source_tags` / `rename_source_tag` 四种指令。
+其它 volatile 配置字段（`Config` 中 `.volatile()` 字段）：`sources`（源注册表）、`scanNonce`（本地库扫描）、`probeSourceId`/`probeTableKey`/`probeNonce`（源表扫描或单表/全源刷新）、`resolveUrl`/`resolveNonce`（链接识别）、`previewCandidate`/`previewNonce`（添加页候选预览：`previewCandidate` JSON 为 `{ kind, params, tableId? }`。不传 `tableId` 走 `buildCandidatePreview`：快照 `candidatePreview.allTables` 返回源内全部表名轻量清单（上限 1000 张），`tables` 仍只预拉首屏最多 6 张样本保证速度；传 `tableId` 走单表按需分支 `buildCandidateTableSample`：只采样这一张表的 5 行样本与列名，在 `key` 与当前 `candidatePreview.key` 一致时合并进 `tables`（最多保留最近 60 张）并写入 `candidatePreview.lastLoadedTable`（含可选 `error`）供前端清除 loading 或展示重试。前端左栏固定工具栏与表名搜索框 + 内部滚动渲染 `allTables`，BQ 勾选默认全部 `null`，子集勾选序列化进 `params.tables`）、`fsAction`/`fsParam`/`fsNonce`（飞书引导）、`credAction`/`credNonce`（凭据设置动作）、`queryTemplate`（提问模板 JSON 字符串，持久化到配置且进快照）、`tagPresets`（业务预设标签 JSON 字符串数组，空串=未自定义用内置 10 个，`'[]'`=用户清空预设，进快照供添加页与设置弹窗读取）、`skillTargetDir`（自定义分析 Skill 目标 skills 目录，空串用默认 `DSH_AGENTS_HOME/skills` 或 `~/.agents/skills`）、`skillAction`/`skillNonce`（分析 Skill 指令通道：JSON `{ action, policy?, skillName?, skillNames?, previewId?, acceptPaths?, forceTakeover?, targetDir? }`，支持 `sync` / `apply-policy` / `preview-ai-merge` / `apply-ai-merge` / `uninstall`，经 `settings/document-updated` 监听独立派发，不占用 `handleProfileAction`）、`starterCards`（快捷卡片配置 JSON 数组字符串，最多 12 张，持久化进快照）。`skillAutoSync` 与 `starterCardsEnabled`（均为 `.volatile()` 布尔配置，默认 `true`，供前端 `settings.update` 直接持久化：前者控制插件启动与配置变更时自动同步内置 Skill 到目标 skills 目录，后者控制新建会话起始卡片开关，为 `false` 时前端完全零渲染卡片）。此外源的新增/删除/标签修改统一走 `sourceConfigAction`/`sourceConfigNonce`（`.volatile()`）指令由后端 `handleSourceConfigAction` 经进程内 `sourceActionChain` Promise 链严格串行（上一条的持久化与单次 `sync()` 快照原子写出全部完成后才执行下一条）调用 `store.addSource`/`removeSource`/`updateSources` 并回写 `sourceActionNotice`——**绝不从快照 `index.sources`（已剔除 password 等字段的脱敏 `params`）回写 `config.sources`**，防止添加/删除源或改标签时静默抹掉数据库密码；支持 `add_source` / `delete_source` / `update_source_tags` / `rename_source_tag` 四种指令。
 
 ## 7. 原生 Skill、渐进式找表与 @ 预读注入
 
@@ -166,7 +166,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 - **`datavoice-table-matching`**：
   - **入口 A（用户已指定表/源，如 `@demo.orders` 或明确表名）**：`@表` 预读已把源级与表级正式规则注入上下文，逐条优先遵守（含暗号/固定话术、反问规则、业务过滤、公式、连表）且不重复调 `read_profile`；`@数据源` 预读只含源级规则与表概述，直接用 `datavoice_query` 查数并遵守结果上方自动附带的表级规则（涉及多张表时各表暗号与源级暗号逐一告知）。取数直接用 `datavoice_query` 原生 SQL 下推（`scope: 'full'`）批量统计，严禁把 `scope: 'sample'` 的样本聚合当全量，也不在 bash 双引号里写反引号调 bq CLI（会被 shell 命令替换）。
-  - **入口 B（未指定表）四步少轮次流程**：① 提炼 2~5 个核心业务名词调用一次 `datavoice_profile_overviews({ keyword, limit: 12 })`；② 挑最像的 2~3 张候选表用一次 `datavoice_read_profile({ sourceId, tableIds })` 批量读完整规则对比（跨源可并行调用）；③ 仍分不清时用一次 `datavoice_query({ sourceId, queries: [...] })` 批量拉样本/枚举验证；④ 命中「反问规则」（`kind: '反问规则'`）且涉及当前问题时先用 `ask_user_question` 向用户确认再执行查询。
+  - **入口 B（未指定表）四步少轮次流程**：① 提炼 2~5 个核心业务名词调用一次 `datavoice_profile_overviews({ keyword, limit: 12 })`；② 挑最像的 2~3 张候选表用一次 `datavoice_read_profile({ sourceId, tableIds })` 批量读完整规则对比（跨源可并行调用）；③ 仍分不清时用一次 `datavoice_query({ sourceId, queries: [...] })` 批量拉样本/枚举验证；④ 反问规则从严触发：仅当用户问题完全缺少关键统计对象、严格命中其场景导致无法唯一计算时才先简短确认；若用户已给出明确指标/时间窗/维度，直接按默认口径算完出结论并在末尾一行注明口径假设，不抛问卷打断。
 - **`datavoice-rules-archive`**：三分类写入规范、`rules_name + kind + content` 结构与 `sql`/`cases` 条件要求、`origin` 定位说明、对话确认后 `approve_direct` / `approve` / `approve_all` 流程、`overview.keywords` 并集保护，以及回溯自进化触发条件与归口（见 §8）。
   - **对话内 Skill 触发的 4 类条件（不依赖 `backtrackAutoJudge` 后台开关，始终生效）**：① 多轮检索（>3 次）才找到表；② 因概述/`when_not_to_use` 写偏而误排除该表绕路后才发现；③ 用户补充/纠正档案外的新口径或业务事实；④ **用表取数/口径绕路（如指定表后 SQL 报错/盲试表名 ≥3 次、误把样本内存库聚合当全量后纠偏）或用户主动复盘追问「刚才怎么绕弯路/要不要把口径或示例 SQL 回填进数据档案」**。
   - **条件 ④ 的提炼纪律**：只提炼跨会话稳定的**口径/枚举含义/反问规则/验证过的标准示例 SQL**（示例 SQL 允许在此对话内 Skill 场景提议，与后台裁判拒绝写示例 SQL 区分——后台无上下文盲写易错，对话内有实测成功的 SQL 可提交待确认）；**严禁写入具体查询结果数字**（如「SH 395 条」）**与一次性工具缺陷描述**（如「某工具对 BQ 只抽 500 行有缺陷」）。未获用户明确批准前只调 `datavoice_rule_propose` 进 `pending` 待确认区。
@@ -181,8 +181,8 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 - `agent/pre-step`（`prepend: true`）处理 `source.kind === 'user'` 消息：提取 `<data_source .../>`（读取 `sourceId`、`tableId`、`label` 属性）替换为 `@label`；无标签时支持纯手打兜底 `@源ID.表名` / `@源ID`（仅当源精确匹配已注册 `id`/`name`，且表名在该源档案或 `params.tables` 中时识别表级引用；跳过 `session`/`agent` 前缀）。
 - 紧跟用户消息后插入一条 `role: 'user'`、`source.kind: 'plugin:data-voice'`、`form: 'recall'` 的上下文消息（内容包裹在 `<referenced-data-sources>` 内），因为原文中的 `<data_source>` 已替换为 `@label`，后续 step 不会重复展开。
-- 每个引用块依次注入：① 源级正式规则（含源概述摘要，标题「所属数据源档案（源级通用规则，查该源任何表都必须遵守）」）；② 若有 `tableId`：表级正式规则与概述摘要（标题「目标表数据档案（正式规则，优先级最高）」）+ **最多 10 行**真实精简样本；预读规则文本渲染 `rules_id`、`kind`、`rules_name`、`content` 与可选 `sql`（不渲染 `origin`/`cases`，枚举 `cases` 由 `query` 附带的规则块完整呈现）。若仅引用源不指定表：列出表概述摘要（最多 20 条）、前 3 张表各 5 行精简样本与剩余表名清单（源级引用末尾「【执行纪律 · 渐进披露】」明确告知表级规则随 `datavoice_query` 结果自动附带，不要把概述当表级规则，也不要为拿规则对全源逐表预读）。
-- 单次最多展开 3 个不同的 `sourceId::tableId`；整体预读包 `Promise.race` **8 秒超时**降级，不阻塞对话。消息末尾附「【执行纪律】」要求正式规则优先于样本直觉、命中暗号/话术要求须执行、反问规则先问再查、已有预读规则不重复读档案、全量统计用 `datavoice_query`。
+- 每个引用块依次注入：① 源级正式规则（含源概述摘要，标题「所属数据源档案（源级通用规则，查该源任何表都必须遵守）」）；② 若有 `tableId`：表级正式规则与概述摘要（标题「目标表数据档案（正式规则，优先级最高）」）+ **最多 10 行**真实精简样本；预读规则文本渲染 `rules_id`、`kind`、`rules_name`、`content`、枚举 `cases` 取值对照与可选 `sql`（不渲染 `origin`），保证已标记「预读已下发」的规则键其内容完整在快照文本中出现。若仅引用源不指定表：列出表概述摘要（最多 20 条）、前 3 张表各 5 行精简样本与剩余表名清单（源级引用末尾「【执行纪律 · 渐进披露】」明确告知表级规则随 `datavoice_query` 结果自动附带，不要把概述当表级规则，也不要为拿规则对全源逐表预读）。
+- 单次最多展开 3 个不同的 `sourceId::tableId`；整体预读包 `Promise.race` **8 秒超时**降级，不阻塞对话。消息末尾附「【执行纪律】」要求正式规则优先于样本直觉、命中暗号/话术要求须执行、反问规则从严触发（已明确指标/时间窗不问卷打断）、已有预读规则不重复读档案、全量统计用 `datavoice_query`。
 
 ## 8. 回溯自进化（`trace-backtrack.ts`）
 
@@ -248,6 +248,30 @@ AI 材料解析（`profile-parse.ts`）补充：单次粘贴资料上限 **24000
 - 工作区选择：顶部按 `workspaces.list` 的 `updatedAt` 实时排序展示最近 3 个工作区胶囊 + 「默认工作区」+「+ 选择文件夹新建工作区」。文件夹选择器通过 `list_workspace_dirs` 浏览目录（快捷入口、上级目录、radio 选中子目录、「打开」进入），点「使用此文件夹作为工作区」调用客户端 `workspaces.create({ path })` 注册并选中该工作区（若已是工作区则直接使用），不创建同名随意文件夹。
 - 对话列表：筛选当前选中工作区 `cwd` 匹配、非 `blank`、`origin !== 'subagent'` 且无 `parentId` 的会话，批量调用客户端 `sessions.refreshProjections(id)` 拉取真实标题（过滤仍无标题的空会话及 `note-taker` 内部会话），最多展示 12 个。严格单选（存 `sessionId` 字符串，以 `s.sessionId || s.id` 取值）：选已有会话时主按钮为「在此对话中继续提问」，否则「开始提问（新建对话）」。
 - 发送流程 `launch`：新建会话调用客户端会话管理器 **`sessions.create({ workspaceId })`**（返回字符串 `sessionId` 并同步登记本地占位，避免底层 `remote.session.create` 未同步本地列表导致的 `sessions.retain: unknown session` 报错），再经 **`sessions.using(sid, { source: 'dataVoiceQuery', facets: { conversation: true } }, ref => ref.binding.session.prompt(content, 'queue'))`** 等待会话打开就绪后发送消息，最后 `uiWorkspace.openSession(sid)`（失败时 `sessions.refresh()` 后重试）切到会话并关闭弹窗。
+
+### 9.5 独立分析 Skill 与起始快捷卡片（0.4.0 新增契约）
+
+**独立分析 Skill（3 个，标准 Agent Skills 规范）**
+
+- 唯一事实源位于包内 `skills/`（随 npm 包 `files` 发布，包含 `datavoice-processing`、`datavoice-analysis`、`datavoice-insight`）。三者不在插件运行时通过 `ctx.skills.register` 注册（避免运行时 rank=250 抢占文件版 rank=500 导致文件更新不生效），而是物化为 `<目标 skills 目录>/<skill-name>/SKILL.md` + `references/` + `scripts/` 文件，依赖 DSH 原生文件技能 watcher 自动发现与热重载。
+- 目标 skills 目录解析优先级：`skillTargetDir` 或动作入参 `targetDir` > 环境变量 `DSH_AGENTS_HOME` + `skills` > `~/.agents/skills`。
+- 同步引擎位于 `scripts/skill-sync-core.mjs`（零第三方依赖纯 ESM，同时被插件后端 `src/skill-sync.ts` 与独立一键 CLI `scripts/datavoice-skills.mjs` 复用）：
+  - 每个已托管 skill 目录内含 `.datavoice-managed.json`（`managedBy: "data-voice"`），记录上次写入的官方文件 SHA-256 基线 `files` 与本地固定 `pinned` 状态。
+  - 三方哈希对比：仅用户改 → 保留不提示；仅官方改 → 自动更新；双方都改 → 冲突（`keep-local` 默认保留本地并在快照 `skillStatus.skills[].conflicts` 返回待决列表；`overwrite` 备份后覆盖为官方；`pin-local` 记录 `{ localHash, officialHash }` 固定本地并在官方再次修改前静默）。
+  - 非托管同名目录（已存在但无本插件托管清单）绝不覆盖或删除（返回 `blocked-unmanaged`），仅在显式 `forceTakeover: true` 时先整目录备份再接管。
+  - 卸载（`uninstallManagedSkills` / CLI `--uninstall`）只删除哈希仍等于官方基线的托管文件，用户手改或自建文件一律保留并先整目录备份。
+- AI 合并冲突流程（后端 `src/skill-sync.ts`）：
+  1. `preview-ai-merge`：只读收集冲突文件本地内容与新官方内容，调用宿主 `llm.stream` + `agentDefaultModel.currentSelection()` 生成合并文本；`SKILL.md` 的 frontmatter 强制采用官方新版原样重贴（AI 只产正文），`.mjs` 脚本强制经 `node --check` 语法检查。**此阶段绝不写入任何 skill 文件**。
+  2. 预览内容原子写入 `<dataDir>/skill-merge-preview.json`，经与 `index.json` 同源的只读鉴权路由 `/plugins/data-voice/skill-merge-preview.json` 提供给前端弹窗；元信息（`previewId` 等）随快照 `skillMergePreviewMeta` 下发。
+  3. 前端左右双栏展示本地版与融合版、支持按文件勾选；用户点「确认写入」发 `apply-ai-merge` 指令（带 `previewId` 与 `acceptPaths`）。后端校验预览未过期（15 分钟 TTL）并对每个勾选文件做 **CAS 哈希校验**（磁盘当前哈希必须等于预览时记录的 `expectedLocalHash`，否则整批中止不部分写入），先备份再原子写入并把该文件基线哈希更新为当前官方哈希、清除对应 `pinned`。
+- 独立 CLI `scripts/datavoice-skills.mjs`：单文件零依赖；纯 Node `zlib` + 自研 ustar/PAX/longname tar 解析器（跨平台无需系统 tar）；默认从 npm registry 拉取 `@oh-summy/data-voice` 正式版（`--version` 指定精确版本、`--ref` 拉 GitHub 指定引用），只解出 `package/skills/` 与 `package/scripts/skill-sync-core.mjs` 后动态 import 该包对应版本的同步核心执行同步——保证任何时刻 CLI 的同步规则都与目标 skill 版本一致。
+
+**新建会话快捷卡片（`conversation.input.dock` 插槽）**
+
+- 插槽注册：`name: "conversation.input.dock"`、`id: "datavoice-starter-cards"`、`scope: "session"`（位于输入框上方整宽）。**显示范围**：仅在空白新会话（`props.session.blank !== false` / `useSession(s => s.blank)`）渲染，一旦会话有消息（`session.blank === false`）立即 `return null`；`starterCardsEnabled === false` 时同样零节点渲染。
+- 「编辑」与「直接查询」按钮均通过宿主 `props.inputActions` 操作当前输入框：构造结构化草稿 `DraftInput { text, references }`（`buildCardDraftInput`），其中 `references[]` 项为 `{ source: "dataVoice", ref: "src:<sourceId>" | "tbl:<sourceId>:<tableId>", offset, length, label, appearance: "folder" | "file", clipboardText }`（与数说 `@` 菜单 `onPick` 原生插入格式逐字段一致，底层 `restoreDraft` 还原为 `ReferenceChipNode` 原生胶囊节点，绝不填裸 XML）。排版为上面一行 `@` 胶囊、下面换行预制提示词。「编辑」只调 `setDraft` 不发送；「直接查询」先 `setDraft` 后调用官方 `inputActions.submit()` 提交（由数说 `codec.serialize` 原生序列化成 `<data_source>` 标签并由宿主 `agent/pre-step` 展开预读，与手动 `@` 后按回车 100% 一致；`inputActions` 缺失时才降级走 `sessions` 纯文本发送）。
+- 布局纯函数 `client-src/starter-layout.mjs`（构建时内联进 `lib/client.js`）：`layoutStarterRowSizes(n, maxPerRow)` 按「最少行数 + 行内均衡」计算每行张数（宽屏 maxPerRow=4 时 6→[3,3]、8→[4,4]、9→[3,3,3]、12→[4,4,4]）；窄屏按卡片容器宽度降为 maxPerRow=3（容器 <640px）或 2（容器 <480px；DSH 会话列居中限宽约 800px，容器 ≥640px 即支持每行最多 4 张）。
+- 开关契约：`starterCardsEnabled === false` 或卡片数组为空时组件直接 `return null`（DOM 中不渲染任何卡片、占位条或折叠入口）；重新开启入口在侧边栏「数据源 → 设置 → 快捷卡片」。
 
 ## 10. 兼容附录（历史包袱，不作为现行规范）
 
