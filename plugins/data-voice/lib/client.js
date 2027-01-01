@@ -5054,7 +5054,7 @@ function DataVoiceStarterCardEditor(props) {
   const icEntry = getCardIconEntry(iconId);
   const pal = getCardColorEntry(colorId);
   const accentRing = (colorId === "native" || colorId === "white") ? "#2563eb" : pal.accent;
-  const brandRing = "var(--dsw-alias-brand-primary, #2563eb)";
+  const brandRing = "#2563eb";
   const iconList = (typeof searchIcons === "function" ? searchIcons(iconQuery, iconCat) : []);
 
   const iconBtnStyle = (disabled, danger) => ({
