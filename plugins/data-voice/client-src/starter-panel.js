@@ -197,6 +197,7 @@ function DataVoiceStarterCardEditor(props) {
             h(DvConfirmDeleteButton, {
               compact: true, size: 18, radius: UI_TOKENS.radius.pill, timeoutMs: 3000,
               label: "移除该引用", title: "移除该引用（点两次确认，点外部取消）",
+              icon: h("span", { style: { fontSize: "13px", lineHeight: 1, color: "#60a5fa" } }, "×"),
               onConfirm: () => change({ items: (card.items || []).filter((_, k) => k !== i) }),
               idleStyle: { background: "transparent", border: "1px solid transparent", color: "#60a5fa", boxShadow: "none" },
               buttonProps: { "data-dv-remove-ref": i },

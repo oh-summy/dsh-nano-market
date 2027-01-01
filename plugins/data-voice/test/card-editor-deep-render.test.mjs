@@ -371,8 +371,11 @@ test("深度渲染 6：全局关闭后外部改回 starterCardsEnabled=true 时�
   let factory = null;
   const snap = { sources: [], tables: [], starterCardsEnabled: true };
   const focusHandlers = [];
+  const RealDate = Date;
+  let clockOffsetMs = 0;
+  class VmDate extends RealDate { static now() { return RealDate.now() + clockOffsetMs; } }
   const sandbox = {
-    console, URL, AbortController, Promise, Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date, Error, RegExp, Symbol,
+    console, URL, AbortController, Promise, Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date: VmDate, Error, RegExp, Symbol,
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 10, 15)), clearTimeout, setInterval: () => 0, clearInterval: () => {},
     fetch: async () => ({ ok: true, status: 200, json: async () => Object.assign({}, snap) }),
     localStorage: { getItem: () => null, setItem: () => {} }, sessionStorage: { getItem: () => null, setItem: () => {} },
@@ -400,7 +403,8 @@ test("深度渲染 6：全局关闭后外部改回 starterCardsEnabled=true 时�
   hideBtn.props.onClick({ stopPropagation: () => {} });
   await new Promise((res) => setTimeout(res, 30));
   assert.equal(r(), null, "二次确认后全局关闭返回 null");
-  // 外部改回 true，触发 focus 刷新拉取新快照
+  // 外部在保护窗之后改回 true（时钟推进 5s 越过 3.5s 防回滚保护窗），触发 focus 刷新拉取新快照
+  clockOffsetMs = 5000;
   snap.starterCardsEnabled = true;
   for (const f of focusHandlers) f();
   await new Promise((res) => setTimeout(res, 30));
