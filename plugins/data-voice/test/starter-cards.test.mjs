@@ -36,6 +36,16 @@ test('快捷卡片布局纯函数：0~12 张在宽屏按用户规则均衡分行
   assert.equal(layout.resolveMaxPerRow(420), 2);
 });
 
+
+test('formatCardSummary：预置卡给完整短摘要，自定义长文案省略绝不带逗号尾巴', () => {
+  for (const p of layout.DEFAULT_STARTER_CARDS) {
+    const s = layout.formatCardSummary(p);
+    assert.ok(s.length >= 8 && s.length <= 18 && !s.includes('…'), p.id + ' 摘要应为完整短句: ' + s);
+  }
+  const custom = layout.formatCardSummary({ prompt: '请按会员等级与城市层级分析客户分布与贡献，识别高价值客户群体特征并给出详细的运营建议方案' });
+  assert.ok(custom.endsWith('…') && !custom.includes('，…') && !/[，、：；,;:]…$/.test(custom), '省略号前不得残留标点: ' + custom);
+});
+
 test('持久化契约防回归：前端经 settings.update 修改的卡片开关与 Skill 自动同步开关必须声明 .volatile()', () => {
   const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
   assert.match(src, /starterCardsEnabled:\s*z\.boolean\(\)\.default\(true\)\.volatile\(\)/, 'starterCardsEnabled 必须为 .volatile() 才能通过 settings.update 持久化（真机实测教训）');
@@ -269,42 +279,57 @@ function findButtonsByText(node, label) {
   return out;
 }
 
-test('起始卡片组件探针（真实 lib/client.js）：默认渲染、编辑填入输入框不发送、直接查询真实发送、关闭 0 渲染', async (t) => {
-  // 1. 默认预置 6 张卡片
+test('起始卡片组件探针（真实 lib/client.js · 方案 A）：点卡片主体填入不发送、点「运行」直接发送、6张满宽不缩中间', async (t) => {
   const env = mountInVm(t, { snapshot: {} });
   const panel = env.renderPanel();
-  await new Promise((r) => setTimeout(r, 10)); // 等 refresh() 完成
+  await new Promise((r) => setTimeout(r, 10));
   panel.rerender();
-  let tree = panel.tree();
+  const tree = panel.tree();
   assert.ok(tree !== null, '开启时渲染非空');
   const cards6 = [];
-  walk(tree, (n) => { if (n.props && n.props['data-dv-card-id']) cards6.push(n); });
+  const rowEls = [];
+  walk(tree, (n) => {
+    if (n.props && n.props['data-dv-card-id']) cards6.push(n);
+    if (n.props && n.props['data-dv-row-size']) rowEls.push(n);
+  });
   assert.equal(cards6.length, 6, '默认预置渲染 6 张卡片');
+  assert.deepEqual(rowEls.map((r) => Number(r.props['data-dv-row-size'])), [3, 3], '6 张卡片排成 3+3 两行');
+  for (const c of cards6) {
+    assert.ok(String(c.props.style.maxWidth).startsWith('calc(33.3333%'), '每行 3 张卡宽应按 1/3 计算占满整行，而非按 25% 缩中间: ' + c.props.style.maxWidth);
+  }
+  assert.equal(rowEls[0].props.style.justifyContent, 'flex-start', '卡片行左对齐保证左右边缘与标题和输入框对齐');
+  // 不再出现霓虹装饰类名与 4 处装饰按钮
+  assert.ok(!findButtonsByText(tree, '编辑').length, '不再渲染独立小胶囊「编辑」按钮（编辑由点卡片主体承担）');
 
-  // 点第一张卡片「编辑」：必须传入结构化原生 @ 胶囊草稿（上面 @ 标签、下面提示词，绝无裸 XML），且不发送
-  const editBtns = findButtonsByText(tree, '编辑');
-  assert.ok(editBtns.length >= 6, '每张卡片都有编辑按钮');
-  editBtns[0].props.onClick();
-  assert.equal(env.draftSets.length, 1, '点编辑调用 inputActions.setDraft');
+  // 点第一张卡片主体任意位置：填入结构化 @ 草稿到输入框供修改，绝不发送
+  cards6[0].props.onClick();
+  assert.equal(env.draftSets.length, 1, '点卡片主体调用 inputActions.setDraft 填入修改');
   const edDraft = env.draftSets[0];
-  assert.equal(typeof edDraft, 'object', '传给 setDraft 的是 DraftInput 对象而非字符串');
-  assert.ok(Array.isArray(edDraft.references) && edDraft.references.length === 1, '草稿 references 数组包含 1 个原生引用');
-  assert.equal(edDraft.references[0].source, 'dataVoice', '引用 source 为数说原生 dataVoice（与手动 @ 完全一致）');
-  assert.equal(edDraft.references[0].ref, 'src:builtin-ecommerce', '引用 ref 为 src:builtin-ecommerce');
-  assert.equal(edDraft.references[0].offset, 0, '第一个胶囊位于草稿起始 offset=0');
-  assert.equal(edDraft.references[0].length, 1, '占位长度为 1');
-  assert.ok(edDraft.text.includes('数据源概况') === false && edDraft.text.includes('整体概况体检'), 'text 中包含预制提示词供用户修改');
-  assert.ok(!edDraft.text.includes('<data_source'), '填入输入框的文本绝不包含裸 <data_source XML 代码');
-  assert.equal(env.submitCalls.length, 0, '点编辑绝不触发 submit 发送');
-  assert.equal(env.promptCalls.length, 0, '点编辑绝不直接调会话 prompt 发送');
+  assert.equal(typeof edDraft, 'object');
+  assert.ok(Array.isArray(edDraft.references) && edDraft.references.length === 1);
+  assert.equal(edDraft.references[0].source, 'dataVoice');
+  assert.equal(edDraft.references[0].ref, 'src:builtin-ecommerce');
+  assert.ok(edDraft.text.includes('整体概况体检'), 'text 中包含预制提示词供用户修改');
+  assert.ok(!edDraft.text.includes('<data_source'), '填入输入框的文本绝不包含裸 XML');
+  assert.equal(env.submitCalls.length, 0, '点卡片主体填入绝不触发 submit');
+  assert.equal(env.promptCalls.length, 0, '点卡片主体绝不直接调会话 prompt');
 
-  // 点第一张卡片「直接查询」：填入原生胶囊草稿后调用官方 inputActions.submit() 立即发送
-  const directBtns = findButtonsByText(tree, '直接查询');
-  assert.ok(directBtns.length >= 6);
-  await directBtns[0].props.onClick();
+  // 键盘可访问性：聚焦卡片按 Enter 同样填入修改
+  const tk = {};
+  cards6[1].props.onKeyDown({ key: 'Enter', target: tk, currentTarget: tk, preventDefault() {} });
+  assert.equal(env.draftSets.length, 2, '键盘 Enter 在卡片上也可填入修改');
+  assert.equal(env.submitCalls.length, 0);
+
+  // 点第一张卡片右下角「运行」：阻止冒泡，填入原生草稿后调用官方 submit 发送
+  const directBtns = [];
+  walk(panel.tree(), (n) => { if (n.props && n.props['data-dv-action'] === 'direct') directBtns.push(n); });
+  assert.equal(directBtns.length, 6, '每张卡片有 1 颗常驻的运行按钮');
+  const mockEvt = { stopped: false, stopPropagation() { this.stopped = true; } };
+  await directBtns[0].props.onClick(mockEvt);
+  assert.equal(mockEvt.stopped, true, '运行按钮必须调用 stopPropagation 避免冒泡重复触发卡片填入');
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(env.submitCalls.length, 1, '点直接查询触发官方 inputActions.submit 发送');
-  assert.ok(env.draftSets.some((d) => d && d.references && d.references[0].ref === 'src:builtin-ecommerce'), '直接查询同样以原生 dataVoice 胶囊草稿发送');
+  assert.equal(env.submitCalls.length, 1, '点「运行」触发官方 inputActions.submit 发送');
+  assert.ok(env.draftSets.some((d) => d && d.references && d.references[0].ref === 'src:builtin-ecommerce'));
 
   // 点「关闭卡片 ×」：立即零渲染 + 持久化 settings.update(starterCardsEnabled:false)
   const closeBtns = [];

@@ -10,6 +10,26 @@ export const DEFAULT_STARTER_CARDS = [
   { id: "preset-refund-risk", title: "退款原因与风险", prompt: "请分析退款原因分布、金额退款率与主要退款集中点，找出需要优先改进的 3 个业务问题。", items: [{ sourceId: "builtin-ecommerce", tableId: "refunds", label: "refunds" }] },
 ];
 
+export const DEFAULT_CARD_SUMMARIES = {
+  "preset-overview": "看核心表、数据范围与整体质量",
+  "preset-gmv-trend": "近 6 个月走势与完整月环比",
+  "preset-channel": "渠道贡献排行与结构变化",
+  "preset-customer-tier": "会员分布与高价值客群特征",
+  "preset-repurchase": "整体复购与会员等级差异",
+  "preset-refund-risk": "退款原因排行与金额退款率",
+};
+
+/** 卡片一句话短摘要：预置卡给精炼完整短句；自定义提示词最多 34 字并去掉句尾标点再省略，绝不出现「，…」半截话 */
+export function formatCardSummary(card) {
+  const c = card || {};
+  const prompt = String(c.prompt || "").replace(/\s+/g, " ").trim();
+  const preset = DEFAULT_STARTER_CARDS.find((p) => p.id === c.id);
+  if (preset && prompt === preset.prompt) return DEFAULT_CARD_SUMMARIES[preset.id] || preset.title;
+  if (prompt.length <= 34) return prompt || String(c.title || "自定义分析");
+  const cut = prompt.slice(0, 34).replace(/[，、：；,;:.·\s]+$/, "");
+  return (cut || prompt.slice(0, 32)) + "…";
+}
+
 export function resolveMaxPerRow(containerWidth) {
   // 注意：DSH 会话内容列本身居中限宽约 800px（1440 窗口下约 806px），因此以卡片可读最小宽度定断点而非窗口宽度：
   // 容器 >=640px 时每行最多 4 张（每张约 150~195px，宽屏笔记本与显示器均可一行 4 个）；

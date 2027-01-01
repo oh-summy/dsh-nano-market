@@ -158,6 +158,26 @@ const DEFAULT_STARTER_CARDS = [
   { id: "preset-refund-risk", title: "退款原因与风险", prompt: "请分析退款原因分布、金额退款率与主要退款集中点，找出需要优先改进的 3 个业务问题。", items: [{ sourceId: "builtin-ecommerce", tableId: "refunds", label: "refunds" }] },
 ];
 
+const DEFAULT_CARD_SUMMARIES = {
+  "preset-overview": "看核心表、数据范围与整体质量",
+  "preset-gmv-trend": "近 6 个月走势与完整月环比",
+  "preset-channel": "渠道贡献排行与结构变化",
+  "preset-customer-tier": "会员分布与高价值客群特征",
+  "preset-repurchase": "整体复购与会员等级差异",
+  "preset-refund-risk": "退款原因排行与金额退款率",
+};
+
+/** 卡片一句话短摘要：预置卡给精炼完整短句；自定义提示词最多 34 字并去掉句尾标点再省略，绝不出现「，…」半截话 */
+function formatCardSummary(card) {
+  const c = card || {};
+  const prompt = String(c.prompt || "").replace(/\s+/g, " ").trim();
+  const preset = DEFAULT_STARTER_CARDS.find((p) => p.id === c.id);
+  if (preset && prompt === preset.prompt) return DEFAULT_CARD_SUMMARIES[preset.id] || preset.title;
+  if (prompt.length <= 34) return prompt || String(c.title || "自定义分析");
+  const cut = prompt.slice(0, 34).replace(/[，、：；,;:.·\s]+$/, "");
+  return (cut || prompt.slice(0, 32)) + "…";
+}
+
 function resolveMaxPerRow(containerWidth) {
   // 注意：DSH 会话内容列本身居中限宽约 800px（1440 窗口下约 806px），因此以卡片可读最小宽度定断点而非窗口宽度：
   // 容器 >=640px 时每行最多 4 张（每张约 150~195px，宽屏笔记本与显示器均可一行 4 个）；
@@ -4794,7 +4814,7 @@ function DataVoiceStarterCardEditor(props) {
       ),
     ),
     h("div", null,
-      h("div", { style: { fontSize: "11.5px", color: "#64748b", marginBottom: "4px" } }, "预制提示词（「编辑」填入输入框供修改；「直接查询」立即发送）"),
+      h("div", { style: { fontSize: "11.5px", color: "#64748b", marginBottom: "4px" } }, "预制提示词（新建会话页点卡片主体填入输入框修改；点卡片右下角「运行」立即发送）"),
       h("textarea", { value: card.prompt, rows: 3, placeholder: "例如：请分析该表近 3 个月核心指标的环比变化与异常点…", onChange: (e) => props.onChange(Object.assign({}, card, { prompt: e.target.value })), style: Object.assign({}, dvscInputStyle(), { resize: "vertical", lineHeight: 1.55 }) }),
     ),
   );
@@ -5147,86 +5167,106 @@ function DataVoiceStarterPanel(props) {
   };
 
   const maxPerRow = resolveMaxPerRow(width);
-  const gap = 8;
-  const unitMaxWidthCss = "calc(" + (100 / maxPerRow).toFixed(4) + "% - " + ((gap * (maxPerRow - 1)) / maxPerRow).toFixed(2) + "px)";
   const rows = sliceCardsIntoRows(cards, maxPerRow);
-
-  const sparkIcon = h("svg", { width: 11, height: 11, viewBox: "0 0 16 16", fill: "none", style: { flex: "none" } },
-    h("path", { d: "M8 1.5L9.9 6.1L14.5 8L9.9 9.9L8 14.5L6.1 9.9L1.5 8L6.1 6.1L8 1.5Z", fill: "url(#dvscGrad)" }),
-    h("defs", null, h("linearGradient", { id: "dvscGrad", x1: "1.5", y1: "1.5", x2: "14.5", y2: "14.5", gradientUnits: "userSpaceOnUse" },
-      h("stop", { offset: "0%", stopColor: "#22d3ee" }), h("stop", { offset: "100%", stopColor: "#6366f1" })
-    ))
+  // 统一整组列数（6 张为 3 列、8/12 张为 4 列），行左对齐，杜绝按 maxPerRow 限宽又居中导致 75% 缩中间错位
+  const colsInGrid = rows.reduce((m, r) => Math.max(m, r.length), 1);
+  const gap = 10;
+  const unitMaxWidthCss = "calc(" + (100 / colsInGrid).toFixed(4) + "% - " + ((gap * (colsInGrid - 1)) / colsInGrid).toFixed(2) + "px)";
+  // 原生线性图标：标准多齿齿轮（一眼可辨是设置）、关闭叉、运行斜箭头
+  const svgStrokeProps = { fill: "none", stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } };
+  const gearIcon = h("svg", Object.assign({ width: 15, height: 15, viewBox: "0 0 24 24" }, svgStrokeProps),
+    h("path", { d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" }),
+    h("circle", { cx: "12", cy: "12", r: "3" })
   );
-  const gearIcon = h("svg", { width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round" },
-    h("circle", { cx: "8", cy: "8", r: "2.4" }),
-    h("path", { d: "M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" })
+  const closeIcon = h("svg", Object.assign({ width: 14, height: 14, viewBox: "0 0 24 24" }, svgStrokeProps),
+    h("path", { d: "M18 6 6 18M6 6l12 12" })
+  );
+  const runArrowIcon = h("svg", { width: 11, height: 11, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } },
+    h("path", { d: "M7 17 17 7M8 7h9v9" })
   );
 
   const hudCss = [
-    ".dvsc-hud{position:relative;width:100%;align-self:stretch;box-sizing:border-box}",
-    ".dvsc-chip{position:relative;box-sizing:border-box;overflow:hidden;",
-    "background:linear-gradient(135deg,color-mix(in srgb,var(--dsw-specific-input-major,#ffffff) 88%,transparent),color-mix(in srgb,var(--dsw-alias-bg-base,#ffffff) 72%,transparent));",
-    "border:1px solid color-mix(in srgb,var(--dsw-alias-border-l2,rgba(120,130,150,0.24)) 70%,transparent);",
-    "border-radius:10px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);",
-    "transition:transform .16s cubic-bezier(.2,.8,.2,1),border-color .16s,box-shadow .16s}",
-    ".dvsc-chip:before{content:'';position:absolute;left:0;top:11px;bottom:11px;width:2px;border-radius:2px;",
-    "background:linear-gradient(180deg,#22d3ee,#6366f1);opacity:.65;transition:opacity .16s,box-shadow .16s}",
-    ".dvsc-chip:hover{transform:translateY(-1px);border-color:rgba(34,211,238,0.42);box-shadow:0 8px 22px -14px rgba(6,182,212,0.35)}",
-    ".dvsc-chip:hover:before{opacity:1;box-shadow:0 0 10px rgba(34,211,238,0.5)}",
-    ".dvsc-tag{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;line-height:15px;padding:0 5px;border-radius:4px;",
-    "background:rgba(6,182,212,0.08);color:color-mix(in srgb,#0891b2 72%,var(--dsw-alias-label-primary,#0e7490));",
-    "border:1px solid rgba(6,182,212,0.15);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}",
-    ".dvsc-btn-edit{height:22px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:500;border:1px solid color-mix(in srgb,var(--dsw-alias-border-l2,#cbd5e1) 60%,transparent);background:transparent;cursor:pointer;",
-    "color:var(--dsw-alias-label-secondary,#64748b);transition:all .14s;display:inline-flex;align-items:center;justify-content:center;font-family:inherit;flex:none}",
-    ".dvsc-btn-edit:hover{border-color:rgba(6,182,212,0.35);color:var(--dsw-alias-label-primary,#0f172a)}",
-    ".dvsc-btn-run{height:22px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:500;cursor:pointer;",
-    "display:inline-flex;align-items:center;justify-content:center;gap:3px;border:1px solid rgba(6,182,212,0.3);",
-    "background:linear-gradient(135deg,rgba(34,211,238,0.11),rgba(99,102,241,0.12));",
-    "color:color-mix(in srgb,#0284c7 74%,var(--dsw-alias-label-primary,#0e7490));transition:all .14s;white-space:nowrap;font-family:inherit;flex:none}",
-    ".dvsc-btn-run:hover{border-color:rgba(6,182,212,0.6);box-shadow:0 0 12px -2px rgba(34,211,238,0.35)}",
-    ".dvsc-btn-run:disabled{opacity:.5;cursor:default;box-shadow:none}",
-    ".dvsc-icon-btn{width:22px;height:22px;border-radius:6px;border:0;background:transparent;cursor:pointer;",
-    "color:var(--dsw-alias-label-tertiary,#94a3b8);opacity:.6;display:inline-flex;align-items:center;justify-content:center;font-size:14px;transition:all .14s;padding:0;font-family:inherit}",
-    ".dvsc-icon-btn:hover{opacity:1;background:rgba(6,182,212,0.1);color:#0891b2}",
+    ".dvsc-panel{position:relative;width:100%;align-self:stretch;box-sizing:border-box}",
+    ".dvsc-card{box-sizing:border-box;cursor:pointer;user-select:none;",
+      "background:var(--dsw-alias-card-fill,#fafafa);border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.10));",
+      "border-radius:10px;transition:background-color .14s ease,border-color .14s ease}",
+    ".dvsc-card:hover{background:var(--dsw-alias-card-fill-hover,#f3f4f6)}",
+    ".dvsc-card:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:2px}",
+    ".dvsc-card .dvsc-run{height:28px;min-width:58px;padding:0 9px;border-radius:7px;font-size:12px;font-weight:500;line-height:1;",
+      "border:0;background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,0.06));color:var(--dsw-alias-label-primary,#0f172a);",
+      "cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:3px;white-space:nowrap;flex:none;",
+      "font-family:inherit;transition:background-color .14s ease,opacity .14s ease}",
+    ".dvsc-card:hover .dvsc-run{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,0.07))}",
+    ".dvsc-card .dvsc-run:hover{background:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,0.12))}",
+    ".dvsc-card .dvsc-run:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:1px}",
+    ".dvsc-card .dvsc-run:disabled{opacity:.5;cursor:default}",
+    ".dvsc-icon-btn{width:26px;height:26px;border-radius:6px;border:0;background:transparent;cursor:pointer;padding:0;",
+      "color:var(--dsw-alias-label-tertiary,#94a3b8);display:inline-flex;align-items:center;justify-content:center;font-family:inherit;",
+      "transition:background-color .14s ease,color .14s ease}",
+    ".dvsc-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,0.06));color:var(--dsw-alias-label-primary,#0f172a)}",
+    ".dvsc-icon-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:1px}",
   ].join("\n");
 
-  return h("div", { ref: boxRef, "data-dv-starter-cards": "1", className: "dvsc-hud", style: { width: "100%", alignSelf: "stretch", display: "flex", flexDirection: "column", gap: "7px", marginBottom: "10px", fontFamily: "inherit" } },
+  const sourceNamesMap = getSourceNames();
+  const cardSourceText = (card) => {
+    const parts = [];
+    for (const it of (card.items || [])) {
+      if (!it || !it.sourceId) continue;
+      if (it.tableId) parts.push(String(it.label || it.tableId));
+      else {
+        const rawName = String(sourceNamesMap[it.sourceId] || it.label || it.sourceId);
+        const cleanName = rawName.replace(/（模拟数据）|\(模拟数据\)/g, "").replace(/^示例\s*[·・]\s*/, "").trim();
+        parts.push(cleanName || rawName);
+      }
+    }
+    return parts.join(" · ");
+  };
+
+  return h("div", { ref: boxRef, "data-dv-starter-cards": "1", className: "dvsc-panel", style: { width: "100%", alignSelf: "stretch", boxSizing: "border-box", display: "flex", flexDirection: "column", gap: "10px", marginBottom: "12px", fontFamily: "inherit" } },
     h("style", null, hudCss),
-    h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", paddingLeft: "2px" } },
-      h("div", { style: { display: "inline-flex", alignItems: "center", gap: "7px", fontSize: "11px", fontWeight: 500, letterSpacing: "0.04em", color: "var(--dsw-alias-label-tertiary, #64748b)" } },
-        h("span", { style: { width: "6px", height: "6px", borderRadius: "50%", background: "linear-gradient(135deg,#22d3ee,#6366f1)", boxShadow: "0 0 8px rgba(34,211,238,0.6)", display: "inline-block" } }),
-        h("span", { style: { color: "var(--dsw-alias-label-secondary, #475569)", fontWeight: 600 } }, "快捷分析"),
-        h("span", { style: { opacity: 0.7, letterSpacing: 0, fontWeight: 400 } }, "点击编辑 · 一键运行"),
+    h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", minHeight: "26px" } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0, flexWrap: "wrap" } },
+        h("span", { style: { fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-secondary, #64748b)" } }, "快捷分析"),
+        toast
+          ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary, #64748b)" } }, toast)
+          : h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" } }, "点卡片填入修改 · 点运行直接查")
       ),
-      h("div", { style: { display: "flex", alignItems: "center", gap: "4px" } },
-        toast ? h("span", { style: { fontSize: "11px", color: "#0891b2", marginRight: "4px" } }, toast) : null,
+      h("div", { style: { display: "flex", alignItems: "center", gap: "2px", flex: "none" } },
         h("button", { type: "button", "data-dv-action": "config", onClick: () => setSettingsOpen(true), title: "配置快捷卡片", "aria-label": "配置快捷卡片", className: "dvsc-icon-btn" }, gearIcon),
-        h("button", { type: "button", "data-dv-action": "hide", onClick: hideAll, title: "关闭卡片（新建空白会话不再显示，可在数据源设置中重新开启）", "aria-label": "关闭卡片", className: "dvsc-icon-btn" }, "×"),
-      ),
+        h("button", { type: "button", "data-dv-action": "hide", onClick: hideAll, title: "关闭卡片（可在数据源设置中重新开启）", "aria-label": "关闭卡片", className: "dvsc-icon-btn" }, closeIcon)
+      )
     ),
-    rows.map((row, rIdx) => h("div", { key: "row_" + rIdx, "data-dv-row-size": String(row.length), style: { display: "flex", justifyContent: "center", gap: gap + "px", alignItems: "stretch", width: "100%" } },
-      row.map((card) => h("div", {
-        key: card.id, "data-dv-card-id": card.id, className: "dvsc-chip",
-        style: { flex: "1 1 0", minWidth: 0, maxWidth: unitMaxWidthCss, boxSizing: "border-box", padding: "8px 11px 8px 13px", display: "flex", flexDirection: "column", gap: "4px" },
-      },
-        h("div", { style: { display: "flex", alignItems: "center", gap: "5px", minWidth: 0 } },
-          sparkIcon,
-          h("div", { style: { fontSize: "12.5px", fontWeight: 600, letterSpacing: "-0.01em", color: "var(--dsw-alias-label-primary, #0f172a)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: card.title }, card.title),
-        ),
-        h("div", { style: { display: "flex", alignItems: "center", gap: "4px", overflow: "hidden", minHeight: "15px" } },
-          (card.items || []).slice(0, 2).map((it, k) => h("span", { key: k, className: "dvsc-tag", style: { maxWidth: "calc(50% - 4px)" }, title: it.label || it.tableId || it.sourceId }, "@" + (it.tableId || (index && index.sources ? (index.sources.find((s) => s.id === it.sourceId) || {}).name : "") || it.label || it.sourceId))),
-          (card.items || []).length > 2 ? h("span", { style: { fontSize: "10px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" } }, "+" + (card.items.length - 2)) : null,
-          (card.items || []).length === 0 ? h("span", { style: { fontSize: "10px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", fontFamily: "ui-monospace, monospace" } }, "@select-source") : null,
-        ),
-        h("div", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #64748b)", lineHeight: "1.35", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: card.prompt || "" }, card.prompt || "（点击配置提示词）"),
-        h("div", { style: { display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "5px", marginTop: "2px" } },
-          h("button", { type: "button", "data-dv-action": "edit", onClick: () => doEdit(card), className: "dvsc-btn-edit" }, "编辑"),
-          h("button", { type: "button", "data-dv-action": "direct", disabled: Boolean(busyId), onClick: () => void doDirect(card), className: "dvsc-btn-run" }, busyId === card.id ? "…" : h("span", { style: { display: "inline-flex", alignItems: "center", gap: "3px" } }, "直接查询", h("span", { style: { fontSize: "11px", opacity: 0.85 } }, "↗"))),
-        ),
-      )),
+    rows.map((row, rIdx) => h("div", { key: "row_" + rIdx, "data-dv-row-size": String(row.length), style: { display: "flex", justifyContent: "flex-start", alignItems: "stretch", gap: gap + "px", width: "100%" } },
+      row.map((card) => {
+        const srcText = cardSourceText(card);
+        const summary = formatCardSummary(card);
+        return h("div", {
+          key: card.id, "data-dv-card-id": card.id, "data-dv-action": "fill", className: "dvsc-card",
+          role: "button", tabIndex: 0, "aria-label": card.title + "，点击填入输入框修改",
+          title: "点击填入输入框修改" + (card.prompt ? "\n\n" + card.prompt : ""),
+          onClick: () => doEdit(card),
+          onKeyDown: (e) => {
+            if (!e || e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") { if (e.preventDefault) e.preventDefault(); doEdit(card); }
+          },
+          style: { flex: "1 1 0", minWidth: 0, maxWidth: unitMaxWidthCss, padding: "12px 14px", display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "6px", minHeight: "102px", color: "var(--dsw-alias-label-primary, #0f172a)" },
+        },
+          h("div", { style: { fontSize: "13px", fontWeight: 600, lineHeight: "19px", color: "var(--dsw-alias-label-primary, #0f172a)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, card.title),
+          h("div", { style: { fontSize: "12px", lineHeight: "17px", minHeight: "17px", color: "var(--dsw-alias-label-secondary, #64748b)", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden", wordBreak: "break-word" } }, summary),
+          h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", minHeight: "28px", marginTop: "2px" } },
+            h("span", { title: srcText || card.title, style: { flex: "1 1 auto", minWidth: 0, fontSize: "12px", lineHeight: "16px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, srcText || "快捷分析"),
+            h("button", {
+              type: "button", "data-dv-action": "direct", disabled: Boolean(busyId), className: "dvsc-run",
+              "aria-label": "直接运行：" + card.title, title: "不修改，直接发送查询",
+              onClick: (e) => { if (e && typeof e.stopPropagation === "function") e.stopPropagation(); void doDirect(card); },
+              onKeyDown: (e) => { if (e && typeof e.stopPropagation === "function") e.stopPropagation(); },
+            }, busyId === card.id ? "运行中…" : h(React.Fragment, null, "运行", runArrowIcon))
+          )
+        );
+      })
     )),
     settingsOpen ? h("div", { style: { position: "fixed", inset: 0, zIndex: 10080, background: "rgba(15,23,42,0.38)", display: "flex", alignItems: "center", justifyContent: "center", padding: "16px" }, onClick: () => { setSettingsOpen(false); void refresh(); } },
-      h("div", { style: { width: "880px", maxWidth: "95vw", maxHeight: "86vh", overflowY: "auto", background: "#fff", borderRadius: "14px", boxShadow: "0 24px 64px rgba(15,23,42,0.28)" }, onClick: (e) => e.stopPropagation() },
+      h("div", { style: { width: "880px", maxWidth: "95vw", maxHeight: "86vh", overflowY: "auto", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", border: "1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.08))", borderRadius: "14px", boxShadow: "0 24px 64px rgba(15,23,42,0.28)" }, onClick: (e) => e.stopPropagation() },
         h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 20px 0" } },
           h("span", { style: { fontSize: "15px", fontWeight: 600 } }, "快捷卡片设置"),
           h("button", { type: "button", onClick: () => { setSettingsOpen(false); void refresh(); }, style: dvscBtnStyle("ghost", { fontSize: "20px" }) }, "×"),
