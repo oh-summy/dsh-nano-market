@@ -5973,7 +5973,9 @@ function DataVoiceStarterPanel(props) {
           if (seq !== refreshSeqRef.current) return;
           const guard = localSaveGuardRef.current;
           if (guard) {
-            if (cardSig(j.starterCards) === guard.sig || Date.now() - guard.at > 3500) {
+            const cardsMatch = cardSig(j.starterCards) === guard.sig;
+            const enabledMatch = guard.enabled === undefined || j.starterCardsEnabled === guard.enabled;
+            if ((cardsMatch && enabledMatch) || Date.now() - guard.at > 3500) {
               localSaveGuardRef.current = null;
             } else {
               // 保存保护窗内且磁盘快照还没追平刚保存的配置：绝不拿旧快照回滚本地状态
@@ -6044,7 +6046,8 @@ function DataVoiceStarterPanel(props) {
   const currentSessionKey = String((props.session && (props.session.sessionId || props.session.id)) || props.sessionId || sessionHookId || "__blank_session__");
   const isSessionCollapsed = collapsedFor !== null && collapsedFor === currentSessionKey;
 
-  const enabled = enabledLocal !== null ? enabledLocal : (index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : true);
+  // 以服务器 index.starterCardsEnabled 为唯一真源（外部/其他入口改回 true 时能自动恢复显示）；enabledLocal 仅在快照未载入时兜底
+  const enabled = index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : (enabledLocal !== null ? enabledLocal : true);
   const cardsRaw = index ? index.starterCards : "";
   const cards = React.useMemo(() => {
     const norm = normalizeStarterCards(cardsRaw);
@@ -6063,8 +6066,11 @@ function DataVoiceStarterPanel(props) {
     try {
       const w = getWriter();
       if (!w || typeof w.saveStarterCardsEnabled !== "function") throw new Error("配置写入通道不可用");
-      await w.saveStarterCardsEnabled(false);
+      localSaveGuardRef.current = { at: Date.now(), sig: cardSig(cardsRaw), enabled: false };
+      refreshSeqRef.current += 1;
       setEnabledLocal(false);
+      setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: false }));
+      await w.saveStarterCardsEnabled(false);
     } catch (e) {
       showToast("关闭保存失败：" + (e && e.message ? e.message : String(e)), 4000);
     }
@@ -6197,7 +6203,7 @@ function DataVoiceStarterPanel(props) {
     ) : null,
     settingsOpen ? h("div", { style: { position: "fixed", inset: 0, zIndex: 10080, background: "rgba(15,23,42,0.38)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px" }, onClick: () => { setSettingsOpen(false); void refresh(); } },
       h("div", { style: { width: "880px", maxWidth: "96vw", height: "min(86vh, 820px)", maxHeight: "88vh", display: "flex", flexDirection: "column", overflow: "hidden", background: "#f8fafc", color: "var(--dsw-alias-label-primary, #0f172a)", border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, borderRadius: UI_TOKENS.radius.lg, boxShadow: "0 24px 64px rgba(15,23,42,0.24)" }, onClick: (e) => e.stopPropagation() },
-h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onClose: () => { setSettingsOpen(false); void refresh(); }, onSaved: (savedCards, savedEnabled) => { const nextCards = savedCards || cards; const enVal = savedEnabled !== false; localSaveGuardRef.current = { at: Date.now(), sig: cardSig(nextCards) }; refreshSeqRef.current += 1; setEnabledLocal(enVal); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: enVal, starterCards: JSON.stringify(nextCards) })); } }),
+h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onClose: () => { setSettingsOpen(false); void refresh(); }, onSaved: (savedCards, savedEnabled) => { const nextCards = savedCards || cards; const enVal = savedEnabled !== false; localSaveGuardRef.current = { at: Date.now(), sig: cardSig(nextCards), enabled: enVal }; refreshSeqRef.current += 1; setEnabledLocal(enVal); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: enVal, starterCards: JSON.stringify(nextCards) })); } }),
       ),
     ) : null,
   );

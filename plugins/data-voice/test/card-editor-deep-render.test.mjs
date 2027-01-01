@@ -363,3 +363,46 @@ test('深度渲染 5：起始页三按钮语义——折叠仅当前会话生效
   tree = renderSid('session-C');
   assert.equal(tree, null, '全局关闭后其他新建会话同样不显示卡片');
 });
+
+test("深度渲染 6：全局关闭后外部改回 starterCardsEnabled=true 时，面板能通过快照刷新恢复显示（不被历史 enabledLocal 永久锁死）", async () => {
+  const renderer = createDeepRenderer();
+  const code = fs.readFileSync(path.resolve(__dirname, "../lib/client.js"), "utf8")
+    .replace("function DataVoiceStarterPanel(props) {", "globalThis.__testStarterPanel2 = DataVoiceStarterPanel; function DataVoiceStarterPanel(props) {");
+  let factory = null;
+  const snap = { sources: [], tables: [], starterCardsEnabled: true };
+  const focusHandlers = [];
+  const sandbox = {
+    console, URL, AbortController, Promise, Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date, Error, RegExp, Symbol,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 10, 15)), clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => Object.assign({}, snap) }),
+    localStorage: { getItem: () => null, setItem: () => {} }, sessionStorage: { getItem: () => null, setItem: () => {} },
+    document: { baseURI: "http://127.0.0.1:3080/", head: { appendChild: () => {} }, createElement: () => ({ style: {} }), addEventListener: () => {}, removeEventListener: () => {}, querySelectorAll: () => [], hidden: true },
+    window: { location: { href: "http://127.0.0.1:3080/" }, addEventListener: (type, fn) => { if (type === "focus") focusHandlers.push(fn); }, removeEventListener: () => {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    __ModuleLoader__: { load(def) { factory = () => def.factory((m) => m === "react" ? renderer.ReactShim : {}); } },
+  };
+  sandbox.window.__ModuleLoader__ = sandbox.__ModuleLoader__;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: "lib/client.js" });
+  factory();
+  const Panel = sandbox.__testStarterPanel2;
+  const writer = { saveStarterCardsEnabled: async (v) => { snap.starterCardsEnabled = v; } };
+  const p = { session: { blank: true, sessionId: "sx" }, writer, inputActions: { setDraft: () => {} } };
+  const r = () => renderer.render(() => renderer.ReactShim.createElement(Panel, p));
+  r();
+  await new Promise((res) => setTimeout(res, 30));
+  assert.ok(findAll(r(), (n) => n.props && n.props["data-dv-chip-card"]).length >= 1, "初始有卡片");
+  // 两次点击确认全局关闭
+  let hideBtn = findOne(r(), (n) => n.type === "button" && n.props["data-dv-action"] === "hide");
+  hideBtn.props.onClick({ stopPropagation: () => {} });
+  hideBtn = findOne(r(), (n) => n.type === "button" && n.props["data-dv-action"] === "hide");
+  hideBtn.props.onClick({ stopPropagation: () => {} });
+  await new Promise((res) => setTimeout(res, 30));
+  assert.equal(r(), null, "二次确认后全局关闭返回 null");
+  // 外部改回 true，触发 focus 刷新拉取新快照
+  snap.starterCardsEnabled = true;
+  for (const f of focusHandlers) f();
+  await new Promise((res) => setTimeout(res, 30));
+  assert.ok(findAll(r(), (n) => n.props && n.props["data-dv-chip-card"]).length >= 1, "外部恢复 true 并刷新快照后卡片重新显示，不被旧 enabledLocal=false 锁死");
+});
