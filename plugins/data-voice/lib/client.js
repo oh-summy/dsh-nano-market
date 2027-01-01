@@ -2693,9 +2693,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     for (const s of sources) {
       const p = s.params || {};
       const v = String(p.rootPath || p.dbPath || "");
-      if (v.indexOf("/Users/") === 0) { const parts = v.split("/"); return "/" + parts[1] + "/" + parts[2]; }
+      if (v.indexOf("/Users/") === 0 || v.indexOf("/home/") === 0) { const parts = v.split("/"); return "/" + parts[1] + "/" + parts[2]; }
     }
-    return "/Users/rocky";
+    return "~";
   })();
   const normPath = (p) => {
     let s = String(p || "").trim();
