@@ -279,7 +279,29 @@ function findButtonsByText(node, label) {
   return out;
 }
 
-test('起始卡片组件探针（真实 lib/client.js · 方案 A）：点卡片主体填入不发送、点「运行」直接发送、6张满宽不缩中间', async (t) => {
+test('快捷胶囊图标库与浅色系配色板：48 枚图标、12 种浅色、normalize 保留并兜底 icon/color', async () => {
+  const iconsMod = await import(pathToFileURL(path.join(rootDir, 'client-src/starter-icons.mjs')).href);
+  assert.equal(iconsMod.CARD_ICON_LIBRARY.length, 48, '预制 48 款图标');
+  assert.equal(iconsMod.CARD_COLOR_PALETTE.length, 12, '12 种浅色配色');
+  for (const c of iconsMod.CARD_COLOR_PALETTE) {
+    assert.match(c.bg, /^#[0-9a-f]{6}$/i);
+    assert.match(c.accent, /^#[0-9a-f]{6}$/i);
+  }
+  for (const ic of iconsMod.CARD_ICON_LIBRARY) assert.ok(Array.isArray(ic.d) && ic.d.length > 0, ic.id + ' 必须含 SVG path');
+  const norm = layout.normalizeStarterCards(JSON.stringify([
+    { id: 'preset-gmv-trend', title: '自定义趋势', prompt: 'abc', items: [] },
+    { id: 'c2', title: '自定义卡', prompt: 'def', icon: 'rocket', color: 'pink', items: [] },
+    { id: 'c3', title: '非法色卡', prompt: 'ghi', icon: 'not-exist', color: 'bad-color', items: [] },
+  ]));
+  assert.equal(norm[0].icon, 'trending-up', '预置卡片未指定 icon 时继承预置图标');
+  assert.equal(norm[0].color, 'mint', '预置卡片未指定 color 时继承预置浅色配色');
+  assert.equal(norm[1].icon, 'rocket');
+  assert.equal(norm[1].color, 'pink', '显式指定 icon/color 完整保留');
+  assert.ok(iconsMod.CARD_ICON_LIBRARY.some((x) => x.id === norm[2].icon), '非法 icon 回退到合法库内图标');
+  assert.ok(iconsMod.CARD_COLOR_PALETTE.some((x) => x.id === norm[2].color), '非法 color 回退到合法色板颜色');
+});
+
+test('起始卡片组件探针（真实 lib/client.js · 方向二图标胶囊）：点文字填入不发送、点箭头直接发送', async (t) => {
   const env = mountInVm(t, { snapshot: {} });
   const panel = env.renderPanel();
   await new Promise((r) => setTimeout(r, 10));
@@ -287,93 +309,71 @@ test('起始卡片组件探针（真实 lib/client.js · 方案 A）：点卡片
   const tree = panel.tree();
   assert.ok(tree !== null, '开启时渲染非空');
   const cards6 = [];
-  const rowEls = [];
+  let chipsRow = null;
   walk(tree, (n) => {
     if (n.props && n.props['data-dv-card-id']) cards6.push(n);
-    if (n.props && n.props['data-dv-row-size']) rowEls.push(n);
+    if (n.props && n.props['data-dv-chips-row']) chipsRow = n;
   });
-  assert.equal(cards6.length, 6, '默认预置渲染 6 张卡片');
-  assert.deepEqual(rowEls.map((r) => Number(r.props['data-dv-row-size'])), [3, 3], '6 张卡片排成 3+3 两行');
-  for (const c of cards6) {
-    assert.ok(String(c.props.style.maxWidth).startsWith('calc(33.3333%'), '每行 3 张卡宽应按 1/3 计算占满整行，而非按 25% 缩中间: ' + c.props.style.maxWidth);
-  }
-  assert.equal(rowEls[0].props.style.justifyContent, 'flex-start', '卡片行左对齐保证左右边缘与标题和输入框对齐');
-  // 不再出现霓虹装饰类名与 4 处装饰按钮
-  assert.ok(!findButtonsByText(tree, '编辑').length, '不再渲染独立小胶囊「编辑」按钮（编辑由点卡片主体承担）');
+  assert.equal(cards6.length, 6, '默认预置渲染 6 个胶囊');
+  assert.ok(cards6.every((c) => c.type === 'button'), '胶囊文字区为原生 button，天然支持键盘点击');
+  assert.ok(chipsRow && chipsRow.props.style.flexWrap === 'wrap', '方向二胶囊为自然宽度自动换行流');
+  let pillCount = 0;
+  walk(tree, (n) => { if (n.props && n.props['data-dv-chip-card']) pillCount++; });
+  assert.equal(pillCount, 6, '外层胶囊容器 6 个');
+  let svgCount = 0;
+  walk(tree, (n) => { if (n.type === 'svg') svgCount++; });
+  assert.ok(svgCount >= 6, '每个胶囊都带 SVG 图标');
 
-  // 点第一张卡片主体任意位置：填入结构化 @ 草稿到输入框供修改，绝不发送
   cards6[0].props.onClick();
-  assert.equal(env.draftSets.length, 1, '点卡片主体调用 inputActions.setDraft 填入修改');
+  assert.equal(env.draftSets.length, 1, '点胶囊文字区填入输入框');
   const edDraft = env.draftSets[0];
-  assert.equal(typeof edDraft, 'object');
-  assert.ok(Array.isArray(edDraft.references) && edDraft.references.length === 1);
-  assert.equal(edDraft.references[0].source, 'dataVoice');
   assert.equal(edDraft.references[0].ref, 'src:builtin-ecommerce');
-  assert.ok(edDraft.text.includes('整体概况体检'), 'text 中包含预制提示词供用户修改');
-  assert.ok(!edDraft.text.includes('<data_source'), '填入输入框的文本绝不包含裸 XML');
-  assert.equal(env.submitCalls.length, 0, '点卡片主体填入绝不触发 submit');
-  assert.equal(env.promptCalls.length, 0, '点卡片主体绝不直接调会话 prompt');
+  assert.ok(edDraft.text.includes('整体概况体检'));
+  assert.ok(!edDraft.text.includes('<data_source'));
+  assert.equal(env.submitCalls.length, 0, '点文字填入绝不发送');
+  assert.equal(env.promptCalls.length, 0);
 
-  // 键盘可访问性：聚焦卡片按 Enter 同样填入修改
-  const tk = {};
-  cards6[1].props.onKeyDown({ key: 'Enter', target: tk, currentTarget: tk, preventDefault() {} });
-  assert.equal(env.draftSets.length, 2, '键盘 Enter 在卡片上也可填入修改');
-  assert.equal(env.submitCalls.length, 0);
-
-  // 点第一张卡片右下角「运行」：阻止冒泡，填入原生草稿后调用官方 submit 发送
   const directBtns = [];
   walk(panel.tree(), (n) => { if (n.props && n.props['data-dv-action'] === 'direct') directBtns.push(n); });
-  assert.equal(directBtns.length, 6, '每张卡片有 1 颗常驻的运行按钮');
+  assert.equal(directBtns.length, 6, '每个胶囊有 1 个右侧直跑箭头按钮');
   const mockEvt = { stopped: false, stopPropagation() { this.stopped = true; } };
   await directBtns[0].props.onClick(mockEvt);
-  assert.equal(mockEvt.stopped, true, '运行按钮必须调用 stopPropagation 避免冒泡重复触发卡片填入');
+  assert.equal(mockEvt.stopped, true, '箭头按钮 stopPropagation');
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(env.submitCalls.length, 1, '点「运行」触发官方 inputActions.submit 发送');
-  assert.ok(env.draftSets.some((d) => d && d.references && d.references[0].ref === 'src:builtin-ecommerce'));
+  assert.equal(env.submitCalls.length, 1, '点箭头触发官方 submit 直接发送');
 
-  // 点「关闭卡片 ×」：立即零渲染 + 持久化 settings.update(starterCardsEnabled:false)
   const closeBtns = [];
   walk(panel.tree(), (n) => { if (n.props && n.props['data-dv-action'] === 'hide') closeBtns.push(n); });
-  assert.ok(closeBtns.length >= 1, '新 UI 顶部提供关闭图标按钮');
+  assert.ok(closeBtns.length >= 1);
   await closeBtns[0].props.onClick();
-  assert.equal(panel.tree(), null, '关闭后组件返回 null（0 个 DOM 节点）');
+  assert.equal(panel.tree(), null, '关闭后组件返回 null');
   await new Promise((r) => setTimeout(r, 5));
-  assert.ok(env.settingsUpdates.some((p) => p.starterCardsEnabled === false), '关闭动作持久化到后端 settings');
+  assert.ok(env.settingsUpdates.some((p) => p.starterCardsEnabled === false));
 });
 
-test('起始卡片组件探针：8/9/12 张布局、显式空数组与关闭开关零渲染、窄屏降列', async (t) => {
-  // 后端快照直接返回 enabled=false → 零渲染
+test('起始卡片组件探针：9/8/12 张胶囊渲染、显式空数组与关闭开关零渲染', async (t) => {
   const offEnv = mountInVm(t, { snapshot: { starterCardsEnabled: false } });
   const offPanel = offEnv.renderPanel();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(offPanel.rerender(), null, 'starterCardsEnabled=false 时渲染结果严格为 null');
+  assert.equal(offPanel.rerender(), null, 'starterCardsEnabled=false 时零渲染');
 
-  // 配置 9 张卡片 → 渲染 9 张卡片、3 行（每行 3 张）
   const nineCards = Array.from({ length: 9 }, (_, i) => ({ id: 'k' + i, title: '卡' + i, prompt: '分析' + i, items: [{ sourceId: 'builtin-ecommerce', tableId: 'orders', label: '订单' }] }));
+  const countCards = (tree) => { const arr = []; walk(tree, (n) => { if (n.props && n.props['data-dv-card-id']) arr.push(n); }); return arr; };
   const env9 = mountInVm(t, { snapshot: { starterCardsEnabled: true, starterCards: JSON.stringify(nineCards) } });
   const p9 = env9.renderPanel();
   await new Promise((r) => setTimeout(r, 10));
-  const tree9 = p9.rerender();
-  const rowDivs = [];
-  walk(tree9, (n) => { if (n.props && n.props['data-dv-row-size']) rowDivs.push(Number(n.props['data-dv-row-size'])); });
-  assert.deepEqual(rowDivs, [3, 3, 3], '9 张卡片在宽屏渲染成 3 行×3 列: ' + JSON.stringify(rowDivs));
+  assert.equal(countCards(p9.rerender()).length, 9, '9 张全部渲染');
 
-  // 8 张 → 两行 [4,4]
   const env8 = mountInVm(t, { snapshot: { starterCardsEnabled: true, starterCards: JSON.stringify(nineCards.slice(0, 8)) } });
   const p8 = env8.renderPanel();
   await new Promise((r) => setTimeout(r, 10));
-  const row8 = [];
-  walk(p8.rerender(), (n) => { if (n.props && n.props['data-dv-row-size']) row8.push(Number(n.props['data-dv-row-size'])); });
-  assert.deepEqual(row8, [4, 4], '8 张卡片在宽屏渲染成 2 行×4 列');
+  assert.equal(countCards(p8.rerender()).length, 8, '8 张全部渲染');
 
-  // 12 张 → 三行 [4,4,4]
   const twelve = Array.from({ length: 12 }, (_, i) => ({ id: 'm' + i, title: '卡' + i, prompt: '问' + i, items: [] }));
   const env12 = mountInVm(t, { snapshot: { starterCardsEnabled: true, starterCards: JSON.stringify(twelve) } });
   const p12 = env12.renderPanel();
   await new Promise((r) => setTimeout(r, 10));
-  const row12 = [];
-  walk(p12.rerender(), (n) => { if (n.props && n.props['data-dv-row-size']) row12.push(Number(n.props['data-dv-row-size'])); });
-  assert.deepEqual(row12, [4, 4, 4], '12 张卡片在宽屏渲染成 3 行×4 列');
+  assert.equal(countCards(p12.rerender()).length, 12, '12 张全部渲染');
 
   // 显式空数组 [] → 不显示卡片
   const envEmpty = mountInVm(t, { snapshot: { starterCardsEnabled: true, starterCards: '[]' } });

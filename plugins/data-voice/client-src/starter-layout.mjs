@@ -1,13 +1,14 @@
 // 新建会话「数说快捷数据卡片」纯逻辑（无 DOM / 无宿主依赖）——独立单测，构建时内联进 lib/client.js。
+import { resolveCardIcon, resolveCardColor } from "./starter-icons.mjs";
 export const MAX_STARTER_CARDS = 12;
 
 export const DEFAULT_STARTER_CARDS = [
-  { id: "preset-overview", title: "数据源概况体检", prompt: "请对引用的数据源做一次整体概况体检：说明有哪些核心表、每张表大致数据规模与时间范围、业务上能回答什么问题，并给出整体观察结论。", items: [{ sourceId: "builtin-ecommerce", label: "示例 · 电商零售全链路" }] },
-  { id: "preset-gmv-trend", title: "成交趋势与环比", prompt: "请分析该数据源近 6 个月的成交额与订单量趋势，计算最近完整月份对比上一完整月份的环比变化，并说明主要变化点。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }] },
-  { id: "preset-channel", title: "渠道业绩拆解", prompt: "请按渠道拆解有效成交额与订单量，找出贡献最高的 Top 3 渠道与下滑最明显的渠道，简要分析结构占比变化。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }] },
-  { id: "preset-customer-tier", title: "客户分层盘点", prompt: "请按会员等级与城市层级分析客户分布与贡献，识别高价值客户群体特征，并给出分层运营建议。", items: [{ sourceId: "builtin-ecommerce", tableId: "customers", label: "customers" }] },
-  { id: "preset-repurchase", title: "复购与会员洞察", prompt: "请结合订单表和客户表分析整体复购表现与不同会员等级的复购差异，找出复购提升的切入点。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }, { sourceId: "builtin-ecommerce", tableId: "customers", label: "customers" }] },
-  { id: "preset-refund-risk", title: "退款原因与风险", prompt: "请分析退款原因分布、金额退款率与主要退款集中点，找出需要优先改进的 3 个业务问题。", items: [{ sourceId: "builtin-ecommerce", tableId: "refunds", label: "refunds" }] },
+  { id: "preset-overview", title: "数据源概况体检", icon: "activity", color: "sky", prompt: "请对引用的数据源做一次整体概况体检：说明有哪些核心表、每张表大致数据规模与时间范围、业务上能回答什么问题，并给出整体观察结论。", items: [{ sourceId: "builtin-ecommerce", label: "示例 · 电商零售全链路" }] },
+  { id: "preset-gmv-trend", title: "成交趋势与环比", icon: "trending-up", color: "mint", prompt: "请分析该数据源近 6 个月的成交额与订单量趋势，计算最近完整月份对比上一完整月份的环比变化，并说明主要变化点。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }] },
+  { id: "preset-channel", title: "渠道业绩拆解", icon: "bar-chart", color: "amber", prompt: "请按渠道拆解有效成交额与订单量，找出贡献最高的 Top 3 渠道与下滑最明显的渠道，简要分析结构占比变化。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }] },
+  { id: "preset-customer-tier", title: "客户分层盘点", icon: "users", color: "violet", prompt: "请按会员等级与城市层级分析客户分布与贡献，识别高价值客户群体特征，并给出分层运营建议。", items: [{ sourceId: "builtin-ecommerce", tableId: "customers", label: "customers" }] },
+  { id: "preset-repurchase", title: "复购与会员洞察", icon: "repeat", color: "pink", prompt: "请结合订单表和客户表分析整体复购表现与不同会员等级的复购差异，找出复购提升的切入点。", items: [{ sourceId: "builtin-ecommerce", tableId: "orders", label: "orders" }, { sourceId: "builtin-ecommerce", tableId: "customers", label: "customers" }] },
+  { id: "preset-refund-risk", title: "退款原因与风险", icon: "rotate-ccw", color: "rose", prompt: "请分析退款原因分布、金额退款率与主要退款集中点，找出需要优先改进的 3 个业务问题。", items: [{ sourceId: "builtin-ecommerce", tableId: "refunds", label: "refunds" }] },
 ];
 
 export const DEFAULT_CARD_SUMMARIES = {
@@ -105,7 +106,11 @@ export function normalizeStarterCards(raw) {
       items.push(Object.assign({ sourceId }, tableId ? { tableId } : {}, { label: String(it.label || tableId || sourceId).slice(0, 80) }));
       if (items.length >= 20) break;
     }
-    out.push({ id: makeCardId(item.id, out.length, title || prompt.slice(0, 16)), title: title || prompt.slice(0, 18) || "未命名卡片", prompt, items });
+    const presetDef = DEFAULT_STARTER_CARDS.find((p) => p.id === item.id);
+    const idx = out.length;
+    const icon = resolveCardIcon(item.icon || (presetDef && presetDef.icon), idx);
+    const color = resolveCardColor(item.color || (presetDef && presetDef.color), idx);
+    out.push({ id: makeCardId(item.id, out.length, title || prompt.slice(0, 16)), title: title || prompt.slice(0, 18) || "未命名卡片", prompt, items, icon, color });
     if (out.length >= MAX_STARTER_CARDS) break;
   }
   return out;
