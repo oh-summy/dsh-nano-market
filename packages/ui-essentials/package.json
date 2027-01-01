@@ -1,0 +1,44 @@
+{
+  "name": "@oh-summy/ui-essentials",
+  "version": "0.1.0",
+  "private": false,
+  "description": "DSH 插件共享的图标与色系色板基础数据包（96 款分类线性图标 + 4 大家族色板 token + 检索/解析工具，零运行时依赖，构建期内联使用）。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./icons": {
+      "types": "./src/index.d.ts",
+      "default": "./src/icons.js"
+    },
+    "./palette": {
+      "types": "./src/index.d.ts",
+      "default": "./src/palette.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node -e \"import('./src/index.js').then(() => console.log('ui-essentials pure ESM ready (no build step needed)'))\"",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "dsh",
+    "icons",
+    "palette",
+    "design-tokens",
+    "color-palette",
+    "ui"
+  ],
+  "files": [
+    "src",
+    "README.md"
+  ]
+}

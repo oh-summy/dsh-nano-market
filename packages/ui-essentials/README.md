@@ -1,0 +1,58 @@
+# @oh-summy/ui-essentials（DSH 插件共享图标与色板基础数据包）
+
+面向 DSH 插件开发者的**纯数据、零运行时依赖**共享设计资产库。解决多个插件各自手写 SVG path、各配各的颜色 hex 导致风格不统一、重复造轮子的问题。
+
+## 为什么采用「共享数据包 + 构建期内联」（而不是运行时跨插件互相调用）
+
+- **运行时零耦合**：DSH 各插件在独立沙箱中打包运行，插件 C 在运行时直接 require 插件 A 的代码，一旦 A 未安装/未启用就会报错。本包只包含纯数据与纯函数（图标 SVG path 数组、颜色 token 字符串），各插件在**构建时把用到的数据内联进自己的 `lib/`** 即可独立运行。
+- **体积极小**：全部 96 个图标 + 29 组色板压缩后仅约 10 KB，且支持按分类 `searchIcons` 筛选子集。
+- **跨插件值一致**：只要插件 A 和插件 C 都引用同一个 `color: "mint"` 或 `icon: "rocket"`，它们渲染出的颜色 hex 与图标矢量路径 100% 一致。
+
+## 内容清单
+
+### 1. 图标库 `ICON_LIBRARY`（96 枚，统一 24×24 线性风格）
+按 8 大业务/用途域归类（`ICON_CATEGORIES`），每枚图标可属于 1 个或多个分类，并带中英文 `keywords` 方便搜索：
+- `data-analytics` 数据与分析（趋势、柱状、折线、饼图、仪表、漏斗、分层、直方、散点、基准锚点等）
+- `commerce` 电商交易（购物袋、购物车、包裹、价格标签、优惠券、退款回转、活动赠品、门店、条码等）
+- `finance` 财务支付（钱包、成交金额、银行卡、账单、成本、回款、银行、利润、结算对账等）
+- `customer` 客户会员（用户群、VIP 皇冠、爱心留存、复购、拉新、客诉工单、地域、满意度等）
+- `logistics` 仓储物流（物流车、仓库、签收、路径、库存周转、全球渠道等）
+- `risk-quality` 质量风控（脉冲体检、盾牌合规、预警、筛选清洗、完整性核验、孤儿断链、异常缺陷等）
+- `workflow` 流程效率（闪电提效、刷新同步、时效周期、目标达成、增长起飞、AB 分支、立即执行等）
+- `general` 通用标记（灵感洞察、完成、商业经营、报告文档、收藏、关联、信息等）
+
+### 2. 色板库 `COLOR_PALETTE`（4 大家族，每组含 bg/border/accent/text/hoverBg 完整 token）
+- **`native` 原生与白底**：
+  - `native` **跟随 DSH 底色**：`bg` 为 `var(--dsw-alias-card-fill, #ffffff)`，自动适配 DSH 浅色/深色主题，`accent` 和 `text` 同步跟随主题主文字色，深色模式下绝不会出现「深底深字」。
+  - `white` **纯白色**：固定 `#ffffff` 底 + 柔和灰描边 `#e3e6eb` + 中性深灰图标色。
+- **`pastel` 浅色系**：晴空蓝、静谧蓝、薰衣草紫、樱花粉、珊瑚红、暖杏橙、奶油琥珀、薄荷绿、青瓷青、鼠尾草绿、柠檬奶油、浅亚麻灰（12 色，`CARD_COLOR_PALETTE` = native 2 色 + pastel 12 色共 14 色，专为快捷胶囊/标签提供）。
+- **`accent` 主色强调**：8 种品牌/图表强调色配套色板。
+- **`semantic` 语义状态**：成功、警告、危险、信息、中性状态 5 色。
+
+## 使用方式
+
+### 在插件源码中（Node / TS 插件包）
+安装本包后（或以相对路径引用 `packages/ui-essentials/src/index.js`）：
+
+```js
+import { searchIcons, ICON_CATEGORIES, CARD_COLOR_PALETTE, getColorsByFamily, getCardIconEntry, getCardColorEntry } from "@oh-summy/ui-essentials";
+
+// 按分类 + 关键词检索图标
+const list = searchIcons("退款", "commerce");
+
+// 取图标矢量路径数组（用 <svg viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round"> 渲染 d）
+const icon = getCardIconEntry("rocket"); // icon.d => ["M4.5 16.5...", ...]
+
+// 取颜色 token（可直接写入 React/CSS 内联样式，兼容 CSS var()）
+const nativeChip = getCardColorEntry("native"); // { bg: "var(--dsw-alias-card-fill, #fff)", accent: "var(--dsw-alias-label-primary, ...)", ... }
+const whiteChip = getCardColorEntry("white");   // { bg: "#ffffff", ... }
+```
+
+### 仓库内插件引用的防坑规则（重要）
+
+- **禁止在发布插件的 `package.json` `dependencies` 中写 `"file:../../packages/..."`**：市场分发、用户本机 `npm pack` 或 `installBundle` 安装时，`../../packages` 在用户的机器上不存在，会导致安装失败。
+- 本仓库（`dsh-nano-market`）内插件统一采用**构建期内联**：前端构建脚本读取 `packages/ui-essentials/src/{icons,palette,resolver}.js` 剥掉 `import`/`export` 内联进 `lib/client.js`；Node/TS 单测可直接 `import "../../packages/ui-essentials/src/index.js"`（纯 ESM 免构建）。
+- 未来本包发布到 npm 后，外部独立仓库插件可直接以普通 semver 版本号（如 `"@oh-summy/ui-essentials": "^0.1.0"`）依赖并打包进自己的产物。
+
+### 内联进纯 JS 客户端包（如 `lib/client.js` 非模块打包脚本）
+读取 `src/icons.js`、`src/palette.js`、`src/resolver.js`，剥离 `import ... from "./..."` 行与 `export ` 前缀，按顺序拼进模块工厂作用域即可（顶层标识符已设计为互不冲突）。数说插件 `scripts/build-client.mjs` 即采用此方式。

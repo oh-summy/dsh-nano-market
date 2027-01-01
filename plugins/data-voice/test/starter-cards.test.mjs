@@ -281,11 +281,17 @@ function findButtonsByText(node, label) {
 
 test('快捷胶囊图标库与浅色系配色板：48 枚图标、12 种浅色、normalize 保留并兜底 icon/color', async () => {
   const iconsMod = await import(pathToFileURL(path.join(rootDir, 'client-src/starter-icons.mjs')).href);
-  assert.equal(iconsMod.CARD_ICON_LIBRARY.length, 48, '预制 48 款图标');
-  assert.equal(iconsMod.CARD_COLOR_PALETTE.length, 12, '12 种浅色配色');
+  assert.equal(iconsMod.CARD_ICON_LIBRARY.length, 96, '共享基础包 96 款图标');
+  assert.equal(iconsMod.CARD_COLOR_PALETTE.length, 14, '原生与白底 2 款 + 浅色系 12 款 = 14 款');
+  assert.equal(iconsMod.CARD_COLOR_PALETTE[0].id, 'native', '第一位为跟随 DSH 底色');
+  assert.equal(iconsMod.CARD_COLOR_PALETTE[1].id, 'white', '第二位为纯白色');
+  assert.ok(iconsMod.getCardColorEntry('native').bg.includes('var(--dsw-alias-card-fill'), '跟随 DSH 底色引用宿主 token');
+  assert.equal(iconsMod.getCardColorEntry('white').bg, '#ffffff', '纯白色固定 #ffffff');
+  assert.equal(iconsMod.resolveCardColor('native'), 'native');
+  assert.equal(iconsMod.resolveCardColor('white'), 'white');
+  assert.ok(iconsMod.searchIcons('退款', 'commerce').length >= 1, '共享包 searchIcons 可按分类+关键词检索');
   for (const c of iconsMod.CARD_COLOR_PALETTE) {
-    assert.match(c.bg, /^#[0-9a-f]{6}$/i);
-    assert.match(c.accent, /^#[0-9a-f]{6}$/i);
+    if (!c.bg.startsWith("var(")) { assert.match(c.bg, /^#[0-9a-f]{6}$/i); assert.match(c.accent, /^#[0-9a-f]{6}$/i); }
   }
   for (const ic of iconsMod.CARD_ICON_LIBRARY) assert.ok(Array.isArray(ic.d) && ic.d.length > 0, ic.id + ' 必须含 SVG path');
   const norm = layout.normalizeStarterCards(JSON.stringify([

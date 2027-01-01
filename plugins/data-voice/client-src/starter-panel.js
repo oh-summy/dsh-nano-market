@@ -50,6 +50,7 @@ function DataVoiceStarterCardEditor(props) {
   const [srcPick, setSrcPick] = React.useState("");
   const [tblPick, setTblPick] = React.useState("");
   const [iconOpen, setIconOpen] = React.useState(false);
+  const [iconCat, setIconCat] = React.useState("all");
   const index = props.index;
   const sources = (index && Array.isArray(index.sources)) ? index.sources : [];
   const tables = (index && Array.isArray(index.tables)) ? index.tables : [];
@@ -111,12 +112,12 @@ function DataVoiceStarterCardEditor(props) {
               return h("button", {
                 key: c.id, type: "button", title: c.label, "aria-label": "配色：" + c.label, "data-dv-color-swatch": c.id,
                 onClick: () => props.onChange(Object.assign({}, card, { color: c.id })),
-                style: { width: "26px", height: "26px", borderRadius: "8px", cursor: "pointer", background: c.bg, border: selected ? ("2px solid " + c.accent) : ("1px solid " + c.border), boxSizing: "border-box", padding: 0 },
+                style: { width: "26px", height: "26px", borderRadius: "8px", cursor: "pointer", background: c.bg, border: selected ? ("2px solid " + (c.id === "native" ? "var(--dsw-alias-brand-primary, #2563eb)" : c.accent)) : ("1px solid " + c.border), boxShadow: c.id === "native" && !selected ? "inset 0 0 0 1px rgba(148,163,184,0.35)" : "none", boxSizing: "border-box", padding: 0 },
               });
             }),
           ),
           h("div", { title: "起始页胶囊实时预览", style: { display: "inline-flex", alignItems: "center", height: "35px", borderRadius: "18px", background: pal.bg, border: "1px solid " + pal.border, overflow: "hidden", marginLeft: "auto" } },
-            h("span", { style: { display: "inline-flex", alignItems: "center", gap: "7px", padding: "0 5px 0 12px", fontSize: "12.5px", fontWeight: 500, color: "#2c313a" } },
+            h("span", { style: { display: "inline-flex", alignItems: "center", gap: "7px", padding: "0 5px 0 12px", fontSize: "12.5px", fontWeight: 500, color: pal.text } },
               miniIcon(icEntry, 15, pal.accent),
               card.title || "卡片标题"
             ),
@@ -130,17 +131,25 @@ function DataVoiceStarterCardEditor(props) {
             style: { display: "inline-flex", alignItems: "center", gap: "8px", height: "30px", padding: "0 10px", borderRadius: "7px", border: "1px solid rgba(15,23,42,0.12)", background: "#fff", color: "#334155", fontSize: "12px", cursor: "pointer" }
           },
             miniIcon(icEntry, 15, pal.accent),
-            h("span", null, "当前图标：" + icEntry.label + "（共 48 款可选）" + (iconOpen ? " ▴ 收起" : " ▾ 展开挑选"))
+            h("span", null, "当前图标：" + icEntry.label + "（共享库共 96 款）" + (iconOpen ? " ▴ 收起" : " ▾ 展开挑选"))
           ),
-          iconOpen ? h("div", { style: { marginTop: "8px", display: "grid", gridTemplateColumns: "repeat(8, minmax(0, 1fr))", gap: "5px", padding: "8px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.08)", background: "#fff" } },
-            CARD_ICON_LIBRARY.map((ic) => {
-              const sel = ic.id === iconId;
-              return h("button", {
-                key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
-                onClick: () => { props.onChange(Object.assign({}, card, { icon: ic.id })); setIconOpen(false); },
-                style: { height: "32px", borderRadius: "7px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", background: sel ? pal.bg : "#fff", border: sel ? ("1.5px solid " + pal.accent) : "1px solid rgba(15,23,42,0.07)" }
-              }, miniIcon(ic, 16, sel ? pal.accent : "#475569"));
-            })
+          iconOpen ? h("div", { style: { marginTop: "8px", display: "flex", flexDirection: "column", gap: "6px" } },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+              h("span", { style: { fontSize: "11.5px", color: "#64748b" } }, "按分类筛选："),
+              h("select", { value: iconCat, onChange: (e) => setIconCat(e.target.value), "aria-label": "图标分类筛选", style: { height: "28px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.14)", fontSize: "12px", background: "#fff", color: "#1f2328", fontFamily: "inherit" } },
+                (typeof ICON_CATEGORIES !== "undefined" ? ICON_CATEGORIES : [{ id: "all", label: "全部" }]).map((c) => h("option", { key: c.id, value: c.id }, c.label + (c.id === "all" ? "（全部 96）" : "")))
+              )
+            ),
+            h("div", { style: { display: "grid", gridTemplateColumns: "repeat(8, minmax(0, 1fr))", gap: "5px", padding: "8px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.08)", background: "#fff" } },
+              searchIcons("", iconCat).map((ic) => {
+                const sel = ic.id === iconId;
+                return h("button", {
+                  key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
+                  onClick: () => { props.onChange(Object.assign({}, card, { icon: ic.id })); },
+                  style: { height: "32px", borderRadius: "7px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", background: sel ? pal.bg : "#fff", border: sel ? ("1.5px solid " + pal.accent) : "1px solid rgba(15,23,42,0.07)" }
+                }, miniIcon(ic, 16, sel ? pal.accent : "#475569"));
+              })
+            )
           ) : null
         )
       );
@@ -184,7 +193,7 @@ function DataVoiceStarterSettings(props) {
         "在新对话页显示卡片（关闭后完全隐藏，不显示任何卡片）",
       ),
     ),
-    h("div", { style: { fontSize: "12px", color: "#64748b", lineHeight: 1.6 } }, "当前 " + cards.length + " / 12 张 · 图标胶囊流：每张可独立挑选 48 款线性图标与 12 种浅色系配色，宽度自动与下方输入框外框严格对齐。"),
+    h("div", { style: { fontSize: "12px", color: "#64748b", lineHeight: 1.6 } }, "当前 " + cards.length + " / 12 张 · 图标胶囊流：共享基础包 96 款分类图标与原生/浅色等 14 款配色（含跟随 DSH 底色与纯白），宽度自动与输入框外框对齐。"),
     cards.map((c, i) => h(DataVoiceStarterCardEditor, {
       key: c.id || ("idx_" + i),
       card: c, index: props.index, idxLabel: "#" + (i + 1), first: i === 0, last: i === cards.length - 1,
@@ -587,6 +596,7 @@ function DataVoiceStarterPanel(props) {
             type: "button", "data-dv-card-id": card.id, "data-dv-action": "fill", className: "dvsc-pill-main",
             "aria-label": card.title + "，点击填入输入框修改",
             title: "点击填入输入框修改" + (card.prompt ? (NL_T + NL_T + card.prompt) : ""),
+            style: { color: pal.text },
             onClick: () => doEdit(card)
           }, iconSvg, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "220px" } }, card.title)),
           h("button", {
