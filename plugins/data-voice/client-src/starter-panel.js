@@ -101,7 +101,7 @@ function DataVoiceStarterCardEditor(props) {
   const compactSelectStyle = { height: "28px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.13)", fontSize: "12px", background: "#fff", color: "#1f2328", fontFamily: "inherit", outline: "none", boxSizing: "border-box" };
   const labelStyle = (topAlign) => ({ fontSize: "12px", color: "#64748b", textAlign: "right", whiteSpace: "nowrap", alignSelf: topAlign ? "flex-start" : "center", paddingTop: topAlign ? "8px" : 0 });
 
-  return h("div", { style: { border: "1px solid " + (expanded ? "rgba(37,99,235,0.22)" : "rgba(15,23,42,0.09)"), borderRadius: "10px", background: "#fff", overflow: "hidden", boxShadow: expanded ? "0 1px 3px rgba(15,23,42,0.04)" : "none" } },
+  return h("div", { style: { flexShrink: 0, border: "1px solid " + (expanded ? "rgba(37,99,235,0.22)" : "rgba(15,23,42,0.09)"), borderRadius: "10px", background: "#fff", overflow: "hidden", boxShadow: expanded ? "0 1px 3px rgba(15,23,42,0.04)" : "none" } },
 
     // 折叠头（整行可点切换展开/折叠；右侧操作按钮阻止冒泡）
     h("div", {

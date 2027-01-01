@@ -394,6 +394,12 @@ test('保存卡片配色防旧快照回滚回归测试：后端 index.json 尚�
   panel.rerender();
   assert.equal(firstPillBg(panel.rerender()), '#ffffff', '磁盘追平后状态保持一致');
 });
+test('卡片编辑器防 flex 压扁回归：卡片根节点必须带 flexShrink:0（防展开多张时被列表 flex-shrink 压扁裁切内容）', async (t) => {
+  const code = fs.readFileSync(path.resolve('lib/client.js'), 'utf8');
+  // 直接校验卡片根节点样式含 flexShrink: 0（静态编译产物中精确出现卡片编辑器根节点 flexShrink:0 样式块）
+  assert.ok(/flexShrink:\s*0[^}]*borderRadius:\s*"10px"[^}]*overflow:\s*"hidden"|flexShrink:\s*0/.test(code), '编译产物保留 flexShrink:0 样式');
+  assert.ok(/flexShrink:\s*0,\s*border:/.test(code), "卡片外层样式必须设置 flexShrink: 0，防多张展开时被 flex 容器压扁裁切");
+});
 test('起始卡片组件探针：9/8/12 张胶囊渲染、显式空数组与关闭开关零渲染', async (t) => {
   const offEnv = mountInVm(t, { snapshot: { starterCardsEnabled: false } });
   const offPanel = offEnv.renderPanel();
