@@ -226,3 +226,140 @@ test("深度渲染 3：精美自定义数据源选择面板（无原生 select �
   assert.equal(findOne(tree, (n) => n.props && n.props["data-dv-source-panel"]), null, "添加后数据源面板自动收起");
   assert.ok(JSON.stringify(tree).includes("订单表"), "卡片数据源行已出现刚绑定的「订单表」标签");
 });
+
+
+test('深度渲染 4：所有删除均有二次确认（卡片删除按钮两次点击才删；引用小标签移除也需两次点击）', () => {
+  const renderer = createDeepRenderer();
+  const code = fs.readFileSync(path.resolve(__dirname, '../lib/client.js'), 'utf8')
+    .replace('function DataVoiceStarterCardEditor(props) {', 'globalThis.__testEditor = DataVoiceStarterCardEditor; function DataVoiceStarterCardEditor(props) {');
+  let factory = null;
+  const sandbox = {
+    console, URL, AbortController, Promise, Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date, Error, RegExp, Symbol,
+    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    document: { baseURI: 'http://127.0.0.1:3080/', addEventListener: () => {}, removeEventListener: () => {}, querySelectorAll: () => [] },
+    window: { location: { href: 'http://127.0.0.1:3080/' }, addEventListener: () => {}, removeEventListener: () => {} },
+    __ModuleLoader__: { load(def) { factory = () => def.factory((m) => m === 'react' ? renderer.ReactShim : {}); } },
+  };
+  sandbox.window.__ModuleLoader__ = sandbox.__ModuleLoader__;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: 'lib/client.js' });
+  factory();
+  const Editor = sandbox.__testEditor;
+
+  let deletedCount = 0;
+  function H(props) {
+    const [card, setCard] = renderer.ReactShim.useState(props.card);
+    return renderer.ReactShim.createElement(Editor, {
+      card, index: { sources: [{ id: 's1', name: '源A' }], tables: [] },
+      idxLabel: '#1', first: true, last: true, expanded: true,
+      onToggleExpand: () => {}, onChange: (nc) => setCard(nc),
+      onUp: () => {}, onDown: () => {}, onDelete: () => { deletedCount++; },
+    });
+  }
+  const props = { card: { id: 'c1', title: '卡一', prompt: 'p', items: [{ sourceId: 's1', label: '源A' }], icon: 'activity', color: 'sky' } };
+  const renderIt = () => renderer.render(() => renderer.ReactShim.createElement(H, props));
+
+  // 卡片删除：点第一次 -> deletedCount 仍为 0，按钮进入 confirming 态
+  let delBtn = findOne(renderIt(), (n) => n.type === 'button' && n.props['data-dv-card-delete']);
+  assert.ok(delBtn, '渲染出真实卡片删除 <button>');
+  assert.equal(delBtn.props['data-confirm-state'], 'idle');
+  delBtn.props.onClick({ stopPropagation: () => {} });
+  let tree = renderIt();
+  delBtn = findOne(tree, (n) => n.type === 'button' && n.props['data-dv-card-delete']);
+  assert.equal(deletedCount, 0, '第一次点击卡片删除不执行');
+  assert.equal(delBtn.props['data-confirm-state'], 'confirming', '进入确认态');
+  assert.ok(JSON.stringify(delBtn.props.children).includes('确认?'), '显示确认?提示');
+  delBtn.props.onClick({ stopPropagation: () => {} });
+  assert.equal(deletedCount, 1, '第二次点击才真正执行 onDelete');
+
+  // 引用移除小按钮：点第一次引用仍在，点第二次才移除
+  let rmBtn = findOne(renderIt(), (n) => n.type === 'button' && n.props['data-dv-remove-ref'] !== undefined);
+  assert.ok(rmBtn, '引用标签上有二次确认移除按钮');
+  rmBtn.props.onClick({ stopPropagation: () => {} });
+  tree = renderIt();
+  assert.ok(findOne(tree, (n) => n.props && n.props.title && String(n.props.title).startsWith('发送时自动携带 @')), '第一次点击移除引用不移除');
+  rmBtn = findOne(tree, (n) => n.type === 'button' && n.props['data-dv-remove-ref'] !== undefined);
+  rmBtn.props.onClick({ stopPropagation: () => {} });
+  tree = renderIt();
+  assert.equal(findOne(tree, (n) => n.props && n.props.title && String(n.props.title).startsWith('发送时自动携带 @')), null, '第二次点击移除引用成功');
+});
+
+test('深度渲染 5：起始页三按钮语义——折叠仅当前会话生效（其他会话展开），叉关闭需二次确认且全局持久化隐藏所有新会话', async () => {
+  const renderer = createDeepRenderer();
+  const code = fs.readFileSync(path.resolve(__dirname, '../lib/client.js'), 'utf8')
+    .replace('function DataVoiceStarterPanel(props) {', 'globalThis.__testStarterPanel = DataVoiceStarterPanel; function DataVoiceStarterPanel(props) {');
+  let factory = null;
+  const snap = { sources: [], tables: [], starterCardsEnabled: true };
+  const savedFlags = [];
+  const sandbox = {
+    console, URL, AbortController, Promise, Object, Array, Math, JSON, String, Number, Boolean, Set, Map, Date, Error, RegExp, Symbol,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 10, 20)), clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => snap }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    document: { baseURI: 'http://127.0.0.1:3080/', head: { appendChild: () => {} }, createElement: () => ({ style: {}, setAttribute: () => {} }), addEventListener: () => {}, removeEventListener: () => {}, querySelectorAll: () => [], hidden: true },
+    window: { location: { href: 'http://127.0.0.1:3080/' }, innerWidth: 1440, addEventListener: () => {}, removeEventListener: () => {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    __ModuleLoader__: { load(def) { factory = () => def.factory((m) => m === 'react' ? renderer.ReactShim : {}); } },
+  };
+  sandbox.window.__ModuleLoader__ = sandbox.__ModuleLoader__;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: 'lib/client.js' });
+  factory();
+  const Panel = sandbox.__testStarterPanel;
+
+  function H(props) {
+    return renderer.ReactShim.createElement(Panel, Object.assign({}, props, {
+      writer: { saveStarterCardsEnabled: async (v) => { savedFlags.push(v); } },
+      inputActions: { setDraft: () => {}, submit: () => {} },
+    }));
+  }
+  let currentSid = 'session-A';
+  const propsFor = (sid) => ({ sessionId: sid, session: { blank: true } });
+  const renderSid = (sid) => { currentSid = sid; return renderer.render(() => renderer.ReactShim.createElement(H, propsFor(currentSid))); };
+
+  // 等待初始 loadIndex 拉取快照
+  renderSid('session-A');
+  await new Promise((r) => setTimeout(r, 30));
+  let tree = renderSid('session-A');
+  const chipsCount = (t) => findAll(t, (n) => n.props && n.props['data-dv-chip-card']).length;
+  assert.ok(chipsCount(tree) >= 6, 'session-A 初始展示卡片胶囊');
+
+  // 1. 折叠按钮：当前 session-A 折叠，切到 session-B 不受影响，切回 session-A 仍保持折叠
+  findOne(tree, (n) => n.props && n.props['data-dv-action'] === 'collapse-session').props.onClick();
+  tree = renderSid('session-A');
+  assert.equal(chipsCount(tree), 0, '当前会话折叠后不渲染胶囊');
+  assert.ok(JSON.stringify(tree).includes('已折叠 · 仅本次会话'), '显示仅本次会话折叠提示');
+  tree = renderSid('session-B');
+  assert.ok(chipsCount(tree) >= 6, '其他会话 session-B 仍然默认展开显示卡片（不受 session-A 折叠影响）');
+  assert.ok(findOne(tree, (n) => n.props && n.props['data-dv-action'] === 'config'), 'session-B 右上角设置按钮正常存在');
+  tree = renderSid('session-A');
+  assert.equal(chipsCount(tree), 0, '切回 session-A 保持该会话的折叠偏好');
+  findOne(tree, (n) => n.props && n.props['data-dv-action'] === 'collapse-session').props.onClick();
+  tree = renderSid('session-A');
+  assert.ok(chipsCount(tree) >= 6, '再次点击折叠按钮恢复当前会话展开');
+
+  // 2. 叉关闭：第一次点击进入确认态但绝不写入全局关闭、也不隐藏；第二次点击才全局持久化关闭
+  const findHideBtn = (t) => findOne(t, (n) => n.type === 'button' && n.props['data-dv-action'] === 'hide');
+  findHideBtn(tree).props.onClick({ stopPropagation: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  tree = renderSid('session-A');
+  assert.equal(savedFlags.length, 0, '叉第一次点击（未二次确认）不触发全局关闭写入');
+  assert.ok(chipsCount(tree) >= 6, '第一次点击后当前会话卡片依然可见');
+  assert.equal(findHideBtn(tree).props['data-confirm-state'], 'confirming', '叉按钮进入确认态');
+
+  findHideBtn(tree).props.onClick({ stopPropagation: () => {} });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = renderSid('session-A');
+  assert.deepEqual(savedFlags, [false], '叉第二次点击确认后写入 starterCardsEnabled=false（全局所有新会话关闭）');
+  assert.equal(tree, null, '关闭后起始页面板返回 null 不渲染任何卡片');
+
+  // 切换到 session-C（其他新建会话）也应同样为 null（全局关闭生效）
+  tree = renderSid('session-C');
+  assert.equal(tree, null, '全局关闭后其他新建会话同样不显示卡片');
+});

@@ -2,21 +2,13 @@
 // 可依赖 client.js 顶层已定义的：React、P、createSourcesWriter、loadIndex，以及 starter-layout.mjs 内联的纯函数。
 
 function dvscBtnStyle(variant, extra) {
-  const base = { height: "28px", padding: "0 11px", borderRadius: "7px", fontSize: "12px", fontWeight: 500, cursor: "pointer", border: "1px solid transparent", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px", whiteSpace: "nowrap", transition: "all .14s" };
+  const base = { height: "28px", padding: "0 11px", borderRadius: UI_TOKENS.radius.sm, fontSize: "12px", fontWeight: 500, cursor: "pointer", border: UI_TOKENS.borderWidth + " solid transparent", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px", whiteSpace: "nowrap", transition: "background-color .14s ease,border-color .14s ease,color .14s ease" };
   const v = variant === "primary"
     ? { background: "#2563eb", color: "#fff", borderColor: "#2563eb" }
     : variant === "ghost"
       ? { background: "transparent", color: "#64748b", borderColor: "transparent" }
-      : variant === "danger"
-        ? { background: "#fff", color: "#dc2626", borderColor: "rgba(220,38,38,0.3)" }
-        : { background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #334155)", borderColor: "rgba(15,23,42,0.14)" };
+      : { background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #334155)", borderColor: UI_TOKENS.color.borderBase };
   return Object.assign(base, v, extra || {});
-}
-
-function dvscInputStyle() {
-  return { width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-base, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", fontSize: "13px", fontFamily: "inherit", outline: "none" }
-
-;
 }
 
 async function dvscSendDirect(ctx, sessionId, text) {
@@ -46,13 +38,6 @@ async function dvscSendDirect(ctx, sessionId, text) {
 }
 
 // ---------- 卡片编辑表单（可折叠卡片：折叠头一行目录 + 展开态严格两列标签表单网格） ----------
-function dvscTrashIcon(color) {
-  return React.createElement("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: color || "#dc2626", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", style: { display: "block" } },
-    h0Path("M3 6h18"), h0Path("M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"), h0Path("M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"), h0Path("M10 11v6M14 11v6")
-  );
-}
-function h0Path(d) { return React.createElement("path", { key: d, d }); }
-
 function dvscMiniSvg(entry, size, color, strokeWidth) {
   const h = React.createElement;
   return h("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: color, strokeWidth: strokeWidth || 1.85, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } },
@@ -61,6 +46,7 @@ function dvscMiniSvg(entry, size, color, strokeWidth) {
 }
 
 const DvSharedIconColorPanel = createIconColorPicker(React).IconColorPanel;
+const DvConfirmDeleteButton = createConfirmDeleteButton(React).ConfirmDeleteButton;
 function DataVoiceStarterCardEditor(props) {
   const h = React.createElement;
   const card = props.card;
@@ -104,11 +90,11 @@ function DataVoiceStarterCardEditor(props) {
   const icEntry = getCardIconEntry(iconId);
   const pal = getCardColorEntry(colorId);
 
-  const miniBtn = (disabled, danger) => ({
-    width: "26px", height: "26px", flex: "none", padding: 0, borderRadius: "6px",
-    border: "1px solid rgba(15,23,42,0.09)", background: "#fff", cursor: disabled ? "default" : "pointer",
+  const miniBtn = (disabled) => ({
+    width: "28px", height: "28px", flex: "none", padding: 0, borderRadius: UI_TOKENS.radius.sm,
+    border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, background: "#fff", cursor: disabled ? "default" : "pointer",
     display: "inline-flex", alignItems: "center", justifyContent: "center",
-    color: danger ? "#dc2626" : "#475569", opacity: disabled ? 0.32 : 1, fontSize: "12.5px", lineHeight: 1,
+    color: UI_TOKENS.color.textMuted, opacity: disabled ? 0.32 : 1, fontSize: "12.5px", lineHeight: 1, boxSizing: "border-box",
   });
   const labelStyle = (topAlign) => ({ fontSize: "12px", color: "#64748b", textAlign: "right", whiteSpace: "nowrap", alignSelf: topAlign ? "flex-start" : "center", paddingTop: topAlign ? "8px" : 0 });
   const titleChars = Array.from(card.title || "").length;
@@ -119,7 +105,7 @@ function DataVoiceStarterCardEditor(props) {
   const qq = String(srcQuery || "").trim().toLowerCase();
   const filteredSources = sources.filter((src) => !qq || String(src.name || "").toLowerCase().includes(qq) || String(src.id || "").toLowerCase().includes(qq));
 
-  return h("div", { style: { flexShrink: 0, border: "1px solid " + (expanded || styleOpen ? "rgba(37,99,235,0.22)" : "rgba(15,23,42,0.09)"), borderRadius: "10px", background: "#fff", overflow: "hidden", boxShadow: expanded ? "0 1px 3px rgba(15,23,42,0.04)" : "none" } },
+  return h("div", { style: { flexShrink: 0, border: UI_TOKENS.borderWidth + " solid " + (expanded || styleOpen ? UI_TOKENS.color.brandSoftBorder : UI_TOKENS.color.borderBase), borderRadius: UI_TOKENS.radius.md, background: "#fff", overflow: "hidden", boxShadow: expanded ? "0 1px 3px rgba(15,23,42,0.04)" : "none" } },
 
     // 第一行：序号（点击折叠/展开） + Logo（点击开关图标颜色面板） + 标题输入框（点击直接改字） + 空白热区（点击折叠/展开） + 右侧按钮组
     h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", minHeight: "46px", boxSizing: "border-box", background: (expanded || styleOpen) ? "#fbfdff" : "#fff", userSelect: "none" } },
@@ -130,7 +116,7 @@ function DataVoiceStarterCardEditor(props) {
         "aria-label": (expanded ? "收起卡片序号 " : "展开卡片序号 ") + props.idxLabel,
         title: expanded ? "点击序号收起卡片" : "点击序号展开卡片（编辑数据源和提示词）",
         onClick: toggleExpand,
-        style: { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px", height: "28px", minWidth: "42px", padding: "0 6px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.09)", background: expanded ? "#eff6ff" : "#f8fafc", color: expanded ? "#2563eb" : "#64748b", fontSize: "11.5px", fontWeight: 600, cursor: "pointer", flex: "none", fontFamily: "inherit", boxSizing: "border-box" },
+        style: { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px", height: "28px", minWidth: "42px", padding: "0 6px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + (expanded ? UI_TOKENS.color.brandSoftBorder : UI_TOKENS.color.borderSoft), background: expanded ? "#eff6ff" : "#f8fafc", color: expanded ? "#2563eb" : "#64748b", fontSize: "11.5px", fontWeight: 600, cursor: "pointer", flex: "none", fontFamily: "inherit", boxSizing: "border-box" },
       },
         h("span", { style: { fontSize: "9px", lineHeight: 1, width: "8px" } }, expanded ? "▾" : "▸"),
         h("span", null, props.idxLabel)
@@ -143,7 +129,7 @@ function DataVoiceStarterCardEditor(props) {
         title: "点击切换 Logo 图标和配色（预览模式，点外部空白处收起）",
         "aria-label": "更换图标和配色：" + icEntry.label,
         onClick: () => setStyleOpen(!styleOpen),
-        style: { width: "30px", height: "30px", borderRadius: "8px", border: "1px solid " + (styleOpen ? "#2563eb" : (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.32)" : pal.border)), background: pal.bg, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, flex: "none", boxSizing: "border-box" }
+        style: { width: "30px", height: "30px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + (styleOpen ? "#2563eb" : (colorId === "white" || colorId === "native" ? "rgba(100,116,139,0.32)" : pal.border)), background: pal.bg, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, flex: "none", boxSizing: "border-box" }
       }, dvscMiniSvg(icEntry, 17, pal.accent)),
 
       h("input", {
@@ -164,24 +150,29 @@ function DataVoiceStarterCardEditor(props) {
         title: expanded ? "点击空白处收起卡片" : "点击空白处展开卡片",
         "aria-label": (expanded ? "空白热区收起卡片 " : "空白热区展开卡片 ") + (card.title || ""),
         onClick: toggleExpand,
-        style: { flex: 1, alignSelf: "stretch", minWidth: "24px", cursor: "pointer", borderRadius: "6px" },
+        style: { flex: 1, alignSelf: "stretch", minWidth: "24px", cursor: "pointer", borderRadius: UI_TOKENS.radius.sm },
       }),
 
       h("div", { style: { display: "flex", alignItems: "center", gap: "5px", flex: "none" } },
-        h("button", { type: "button", title: "上移", "aria-label": "上移卡片", disabled: props.first, onClick: stop(props.onUp), style: miniBtn(props.first, false) }, "↑"),
-        h("button", { type: "button", title: "下移", "aria-label": "下移卡片", disabled: props.last, onClick: stop(props.onDown), style: miniBtn(props.last, false) }, "↓"),
-        h("button", { type: "button", title: "删除卡片", "aria-label": "删除卡片", onClick: stop(props.onDelete), style: miniBtn(false, true) }, dvscTrashIcon("#dc2626")),
+        h("button", { type: "button", title: "上移", "aria-label": "上移卡片", disabled: props.first, onClick: stop(props.onUp), style: miniBtn(props.first) }, "↑"),
+        h("button", { type: "button", title: "下移", "aria-label": "下移卡片", disabled: props.last, onClick: stop(props.onDown), style: miniBtn(props.last) }, "↓"),
+        h(DvConfirmDeleteButton, {
+          size: 28, radius: UI_TOKENS.radius.sm, timeoutMs: 3000,
+          label: "删除卡片", title: "删除这张卡片（第一次点击确认，再点一次执行）",
+          onConfirm: () => { if (typeof props.onDelete === "function") props.onDelete(); },
+          buttonProps: { "data-dv-card-delete": card.id },
+        }),
         h("button", {
           type: "button",
           "data-dv-toggle-card": card.id,
           onClick: stop(toggleExpand),
-          style: { height: "26px", marginLeft: "4px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.09)", background: expanded ? "#eff6ff" : "#fff", color: expanded ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", minWidth: "46px" }
+          style: { height: "28px", marginLeft: "4px", padding: "0 8px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, background: expanded ? "#eff6ff" : "#fff", color: expanded ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", minWidth: "46px" }
         }, expanded ? "收起" : "展开")
       )
     ),
 
     // Logo 与配色面板（共享包 IconColorPanel：配色置顶、默认实时预览不自动收起，点外部空白或再点 Logo 收起）
-    styleOpen ? h("div", { ref: stylePanelRef, style: { margin: "0 12px 10px", padding: "9px 10px", borderRadius: "10px", border: "1px solid rgba(15,23,42,0.09)", background: "#f8fafc" } },
+    styleOpen ? h("div", { ref: stylePanelRef, style: { margin: "0 12px 10px", padding: "9px 10px", borderRadius: UI_TOKENS.radius.md, border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, background: UI_TOKENS.color.bgCanvas } },
       h(DvSharedIconColorPanel, {
         icon: iconId,
         color: colorId,
@@ -200,17 +191,23 @@ function DataVoiceStarterCardEditor(props) {
           (card.items || []).map((it, i) => h("span", {
             key: it.sourceId + "::" + (it.tableId || ""),
             title: "发送时自动携带 @" + (it.tableId ? (it.label || it.tableId) : srcNameOf(it.sourceId)),
-            style: { display: "inline-flex", alignItems: "center", gap: "4px", height: "24px", boxSizing: "border-box", background: "#eff6ff", color: "#1d4ed8", border: "1px solid rgba(29,78,216,0.14)", borderRadius: "6px", padding: "0 4px 0 8px", fontSize: "11.5px", maxWidth: "250px" }
+            style: { display: "inline-flex", alignItems: "center", gap: "4px", height: "24px", boxSizing: "border-box", background: "#eff6ff", color: UI_TOKENS.color.brandSoftText, border: UI_TOKENS.borderWidth + " solid rgba(29,78,216,0.16)", borderRadius: UI_TOKENS.radius.sm, padding: "0 3px 0 8px", fontSize: "11.5px", maxWidth: "250px" }
           },
             h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, (it.tableId ? it.label : srcNameOf(it.sourceId))),
-            h("button", { type: "button", title: "移除该引用", "aria-label": "移除数据源引用", onClick: () => change({ items: (card.items || []).filter((_, k) => k !== i) }), style: { border: 0, background: "none", color: "#60a5fa", cursor: "pointer", padding: "0 2px", fontSize: "13px", lineHeight: 1, display: "inline-flex" } }, "×")
+            h(DvConfirmDeleteButton, {
+              compact: true, size: 18, radius: UI_TOKENS.radius.pill, timeoutMs: 3000,
+              label: "移除该引用", title: "移除该引用（点两次确认，点外部取消）",
+              onConfirm: () => change({ items: (card.items || []).filter((_, k) => k !== i) }),
+              idleStyle: { background: "transparent", border: "1px solid transparent", color: "#60a5fa", boxShadow: "none" },
+              buttonProps: { "data-dv-remove-ref": i },
+            })
           )),
           h("button", {
             type: "button",
             ref: srcTriggerRef,
             "data-dv-source-trigger": card.id,
             onClick: () => setPickerOpen(!pickerOpen),
-            style: { height: "24px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.12)", background: pickerOpen ? "#eff6ff" : "#fff", color: pickerOpen ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" }
+            style: { height: "24px", padding: "0 8px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + (pickerOpen ? UI_TOKENS.color.brandSoftBorder : UI_TOKENS.color.borderBase), background: pickerOpen ? UI_TOKENS.color.brandSoftBg : "#fff", color: pickerOpen ? "#1d4ed8" : UI_TOKENS.color.textMuted, fontSize: "11.5px", cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" }
           }, pickerOpen ? "收起引用" : "+ 引用数据源"),
           h("span", { style: { fontSize: "11px", color: "#94a3b8", marginLeft: "2px" } }, (card.items || []).length ? "运行时自动携带 @ 引用" : "未绑定（仅发送提示词文本）")
         ),
@@ -219,7 +216,7 @@ function DataVoiceStarterCardEditor(props) {
         pickerOpen ? h("div", {
           ref: srcPanelRef,
           "data-dv-source-panel": card.id,
-          style: { border: "1px solid rgba(15,23,42,0.11)", borderRadius: "12px", background: "#fff", boxShadow: "0 8px 28px rgba(15,23,42,0.09)", overflow: "hidden", display: "flex", flexDirection: "column" },
+          style: { border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, borderRadius: UI_TOKENS.radius.md, background: "#fff", boxShadow: "0 8px 28px rgba(15,23,42,0.09)", overflow: "hidden", display: "flex", flexDirection: "column" },
         },
           h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", borderBottom: "1px solid rgba(15,23,42,0.07)", background: "#fafbfc" } },
             dvscMiniSvg(searchIconEntry, 14, "#94a3b8"),
@@ -240,7 +237,7 @@ function DataVoiceStarterCardEditor(props) {
               return h("button", {
                 key: src.id, type: "button", "data-dv-source-option": src.id,
                 onClick: () => { setSrcPick(src.id); setTblPick(""); },
-                style: { display: "flex", alignItems: "center", gap: "10px", width: "100%", padding: "6px 8px", borderRadius: "8px", border: selected ? "1px solid rgba(37,99,235,0.28)" : "1px solid transparent", background: selected ? "#eff6ff" : "transparent", cursor: "pointer", textAlign: "left", fontFamily: "inherit", boxSizing: "border-box" },
+                style: { display: "flex", alignItems: "center", gap: "10px", width: "100%", padding: "6px 8px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + (selected ? UI_TOKENS.color.brandSoftBorder : "transparent"), background: selected ? "#eff6ff" : "transparent", cursor: "pointer", textAlign: "left", fontFamily: "inherit", boxSizing: "border-box" },
               },
                 h("span", { style: { width: "30px", height: "30px", borderRadius: "8px", background: selected ? "#dbeafe" : "#f1f5f9", display: "inline-flex", alignItems: "center", justifyContent: "center", flex: "none", boxSizing: "border-box" } },
                   dvscMiniSvg(dbIconEntry, 15, selected ? "#2563eb" : "#64748b")
@@ -264,7 +261,7 @@ function DataVoiceStarterCardEditor(props) {
                 return h("button", {
                   key: op.id || "__all__", type: "button", "data-dv-scope-chip": op.id || "all",
                   onClick: () => setTblPick(op.id),
-                  style: { height: "24px", padding: "0 10px", borderRadius: "12px", border: "1px solid " + (on ? "#2563eb" : "rgba(15,23,42,0.12)"), background: on ? "#eff6ff" : "#fff", color: on ? "#1d4ed8" : "#475569", fontSize: "11.5px", fontWeight: on ? 600 : 400, cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" },
+                  style: { height: "24px", padding: "0 10px", borderRadius: UI_TOKENS.radius.pill, border: UI_TOKENS.borderWidth + " solid " + (on ? UI_TOKENS.color.brandSoftBorder : UI_TOKENS.color.borderBase), background: on ? UI_TOKENS.color.brandSoftBg : "#fff", color: on ? UI_TOKENS.color.brandSoftText : UI_TOKENS.color.textMuted, fontSize: "11.5px", fontWeight: on ? 600 : 400, cursor: "pointer", fontFamily: "inherit", boxSizing: "border-box" },
                 }, op.label);
               })
             )
@@ -288,7 +285,7 @@ function DataVoiceStarterCardEditor(props) {
         placeholder: "输入点击胶囊后填入输入框的提示词…",
         "aria-label": "预制提示词",
         onChange: (e) => change({ prompt: e.target.value }),
-        style: { width: "100%", boxSizing: "border-box", padding: "6px 10px", borderRadius: "7px", border: "1px solid rgba(15,23,42,0.13)", background: "#fff", color: "#0f172a", fontSize: "12.5px", lineHeight: 1.5, fontFamily: "inherit", outline: "none", resize: "vertical", minHeight: "54px" }
+        style: { width: "100%", boxSizing: "border-box", padding: "6px 10px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, background: "#fff", color: UI_TOKENS.color.textMain, fontSize: "12.5px", lineHeight: 1.5, fontFamily: "inherit", outline: "none", resize: "vertical", minHeight: "54px" }
       })
     ) : null
   );
@@ -421,12 +418,12 @@ function DataVoiceStarterSettings(props) {
       ),
       h("div", { style: { display: "flex", alignItems: "center", gap: "12px", flex: "none" } },
         toggleNode,
-        props.onClose ? h("button", { type: "button", "aria-label": "关闭卡片设置", onClick: props.onClose, style: { width: "28px", height: "28px", border: 0, borderRadius: "7px", background: "transparent", color: "#64748b", fontSize: "20px", lineHeight: 1, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center" } }, "×") : null
+        props.onClose ? h("button", { type: "button", "aria-label": "关闭卡片设置", onClick: props.onClose, style: { width: "28px", height: "28px", border: 0, borderRadius: UI_TOKENS.radius.sm, background: "transparent", color: UI_TOKENS.color.textMuted, fontSize: "20px", lineHeight: 1, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center" } }, "×") : null
       )
     ),
 
     h("div", { style: { flexShrink: 0, padding: "11px 22px 10px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" } },
-      h("span", { style: { display: "inline-flex", alignItems: "center", height: "22px", padding: "0 9px", borderRadius: "11px", background: "#e2e8f0", color: "#475569", fontSize: "11.5px", fontWeight: 500 } }, "共 " + cards.length + " / " + MAX_STARTER_CARDS + " 张"),
+      h("span", { style: { display: "inline-flex", alignItems: "center", height: "22px", padding: "0 9px", borderRadius: UI_TOKENS.radius.pill, background: UI_TOKENS.color.bgTray, color: UI_TOKENS.color.textMuted, fontSize: "11.5px", fontWeight: 500 } }, "共 " + cards.length + " / " + MAX_STARTER_CARDS + " 张"),
       h("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } }, toolbarBtns)
     ),
 
@@ -533,6 +530,8 @@ function DataVoiceSkillSettings(props) {
   const index = props.index || {};
   const [autoSync, setAutoSync] = React.useState(index.skillAutoSync !== false);
   const [busy, setBusy] = React.useState(false);
+  const busyTimerRef = React.useRef(null);
+  React.useEffect(() => () => { if (busyTimerRef.current) { clearTimeout(busyTimerRef.current); busyTimerRef.current = null; } }, []);
   const [previewMeta, setPreviewMeta] = React.useState(null);
   React.useEffect(() => { setAutoSync(index.skillAutoSync !== false); }, [index.skillAutoSync]);
   const metaProp = index.skillMergePreviewMeta;
@@ -557,7 +556,7 @@ function DataVoiceSkillSettings(props) {
       if (props.onRefresh) props.onRefresh([300, 900, 2000, 4000, 8000, 14000, 22000, 32000, 45000, 60000]);
     }
     catch (e) { window.alert("操作发送失败：" + (e && e.message ? e.message : String(e))); }
-    finally { setTimeout(() => setBusy(false), 1500); }
+    finally { if (busyTimerRef.current) clearTimeout(busyTimerRef.current); busyTimerRef.current = setTimeout(() => { busyTimerRef.current = null; setBusy(false); }, 1500); }
   };
 
   const st = index.skillStatus || {};
@@ -640,6 +639,11 @@ function DataVoiceStarterPanel(props) {
   const [busyId, setBusyId] = React.useState("");
   const [toast, setToast] = React.useState("");
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [collapsedFor, setCollapsedFor] = React.useState(null);
+  const uiTimersRef = React.useRef(new Set());
+  const later = React.useCallback((fn, ms) => { const id = setTimeout(() => { uiTimersRef.current.delete(id); fn(); }, ms); uiTimersRef.current.add(id); return id; }, []);
+  React.useEffect(() => { const bag = uiTimersRef.current; return () => { for (const id of bag) clearTimeout(id); bag.clear(); }; }, []);
+  const showToast = React.useCallback((text, ms = 2600) => { setToast(text || ""); if (text) later(() => setToast(""), ms); }, [later]);
   const refreshSeqRef = React.useRef(0);
   const localSaveGuardRef = React.useRef(null);
   const cardSig = (raw) => {
@@ -724,6 +728,8 @@ function DataVoiceStarterPanel(props) {
   const blankFromHook = hasUseSession ? props.useSession((s) => Boolean(s && s.blank)) : undefined;
   const blankFromProp = props.session && typeof props.session.blank === "boolean" ? Boolean(props.session.blank) : undefined;
   const isBlankSession = blankFromHook !== undefined ? blankFromHook : (blankFromProp !== undefined ? blankFromProp : true);
+  const currentSessionKey = String(props.sessionId || (props.session && props.session.id) || "__blank_session__");
+  const isSessionCollapsed = collapsedFor !== null && collapsedFor === currentSessionKey;
 
   const enabled = enabledLocal !== null ? enabledLocal : (index && typeof index.starterCardsEnabled === "boolean" ? index.starterCardsEnabled : true);
   const cardsRaw = index ? index.starterCards : "";
@@ -747,8 +753,7 @@ function DataVoiceStarterPanel(props) {
       await w.saveStarterCardsEnabled(false);
       setEnabledLocal(false);
     } catch (e) {
-      setToast("关闭保存失败：" + (e && e.message ? e.message : String(e)));
-      setTimeout(() => setToast(""), 4000);
+      showToast("关闭保存失败：" + (e && e.message ? e.message : String(e)), 4000);
     }
   };
 
@@ -765,13 +770,12 @@ function DataVoiceStarterPanel(props) {
       props.inputActions.setDraft(draftInput);
     }
     try {
-      setTimeout(() => {
+      later(() => {
         const els = document.querySelectorAll('[contenteditable="true"], textarea');
         for (const el of els) { if (el.offsetParent !== null && typeof el.focus === "function") { el.focus(); break; } }
       }, 60);
     } catch {}
-    setToast("已填入输入框，可直接修改后发送");
-    setTimeout(() => setToast(""), 2400);
+    showToast("已填入输入框，可直接修改后发送", 2400);
   };
 
   const doDirect = async (card) => {
@@ -782,17 +786,17 @@ function DataVoiceStarterPanel(props) {
       if (props.inputActions && typeof props.inputActions.setDraft === "function" && typeof props.inputActions.submit === "function") {
         // 原生 @ 胶囊 + 提示词填入后走官方 submit 发送（与手动敲 @ 选源再回车 100% 一致，发送后 session.blank 变 false 卡片自动隐藏）
         props.inputActions.setDraft(draftInput);
-        setToast("已开始查询");
-        setTimeout(() => { try { props.inputActions.submit(); } catch {} }, 80);
+        showToast("已开始查询", 2200);
+        later(() => { try { props.inputActions.submit(); } catch {} }, 80);
         setBusyId("");
         return;
       }
       const text = buildCardPromptText(card, validSourceIds);
       await dvscSendDirect(ctx, props.sessionId, text);
-      setToast("已开始查询");
+      showToast("已开始查询", 2200);
     } catch (e) {
-      setToast("发送失败：" + (e && e.message ? e.message : String(e)) + "（可点「编辑」填入输入框）");
-    } finally { setBusyId(""); setTimeout(() => setToast(""), 3500); }
+      showToast("发送失败：" + (e && e.message ? e.message : String(e)), 3500);
+    } finally { setBusyId(""); }
   };
 
   const runArrowIcon = h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } },
@@ -802,7 +806,8 @@ function DataVoiceStarterPanel(props) {
     h("circle", { cx: "12", cy: "12", r: "3" }),
     h("path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" })
   );
-  const closeIcon = h("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", style: { flex: "none", display: "block" } },
+  const foldIcon = (isCol) => h("svg", { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", display: "block" } }, isCol ? h("path", { d: "m6 9 6 6 6-6" }) : h("path", { d: "m18 15-6-6-6 6" }));
+  const closeIcon = h("svg", { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", style: { flex: "none", display: "block" } },
     h("path", { d: "M18 6 6 18M6 6l12 12" })
   );
 
@@ -811,18 +816,18 @@ function DataVoiceStarterPanel(props) {
     ".dvsc-pill:hover{background:var(--dvsc-hover-bg,#eceef2)}",
     ".dvsc-pill-main{display:inline-flex;align-items:center;gap:7px;height:33px;padding:0 5px 0 12px;border:0;background:transparent;cursor:pointer;font-family:inherit;color:var(--dsw-alias-label-primary,#2c313a);font-size:12.5px;font-weight:500;min-width:0;transition:opacity .14s ease}",
     ".dvsc-pill-main:hover{opacity:.85}",
-    ".dvsc-pill-main:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:-2px;border-radius:16px}",
-    ".dvsc-pill-run{display:inline-flex;align-items:center;justify-content:center;width:29px;height:33px;margin-right:2px;padding:0;border:0;background:transparent;cursor:pointer;border-radius:0 16px 16px 0;transition:background-color .14s ease}",
+    ".dvsc-pill-main:focus-visible{outline:2px solid #2563eb;outline-offset:-2px;border-radius:999px}",
+    ".dvsc-pill-run{display:inline-flex;align-items:center;justify-content:center;width:29px;height:33px;margin-right:2px;padding:0;border:0;background:transparent;cursor:pointer;border-radius:0 999px 999px 0;transition:background-color .14s ease}",
     ".dvsc-pill-run:hover{background:rgba(255,255,255,0.72)}",
     ".dvsc-pill-run:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:-2px}",
     ".dvsc-pill-run:disabled{opacity:.5;cursor:default}",
-    ".dvsc-icon-btn{width:26px;height:26px;border-radius:6px;border:0;background:transparent;cursor:pointer;padding:0;color:var(--dsw-alias-label-tertiary,#a0a6b0);display:inline-flex;align-items:center;justify-content:center;font-family:inherit;transition:background-color .14s ease,color .14s ease}",
-    ".dvsc-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,0.06));color:var(--dsw-alias-label-primary,#1f2328)}",
+    ".dvsc-icon-btn{width:28px;height:28px;border-radius:8px;border:1px solid transparent;background:transparent;cursor:pointer;padding:0;color:#64748b;display:inline-flex;align-items:center;justify-content:center;font-family:inherit;box-sizing:border-box;transition:background-color .14s ease,color .14s ease,border-color .14s ease}",
+    ".dvsc-icon-btn:hover{background:rgba(15,23,42,0.05);color:#334155}",
     ".dvsc-icon-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:1px}",
-    ".dvsc-title-inline{border:1px solid transparent;background:transparent;border-radius:6px;height:28px;padding:0 7px;font-family:inherit;font-size:13px;font-weight:600;color:#0f172a;outline:none;box-sizing:border-box;cursor:text;transition:background .12s,border-color .12s,box-shadow .12s}",
+    ".dvsc-title-inline{border:1px solid transparent;background:transparent;border-radius:8px;height:28px;padding:0 7px;font-family:inherit;font-size:13px;font-weight:600;color:#0f172a;outline:none;box-sizing:border-box;cursor:text;transition:background .12s,border-color .12s,box-shadow .12s}",
     ".dvsc-title-inline:hover{background:#f1f5f9;border-color:rgba(15,23,42,0.1)}",
     ".dvsc-title-inline:focus{background:#fff;border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.12)}"
-  ].join(String.fromCharCode(10));
+  ].join(String.fromCharCode(10)) + String.fromCharCode(10) + CONFIRM_DELETE_CSS;
 
   const panelWidthStyle = dockBox
     ? { width: (dockBox.width + "px"), maxWidth: "100%", marginLeft: (dockBox.marginLeft + "px"), alignSelf: "flex-start", flex: "none" }
@@ -834,14 +839,23 @@ function DataVoiceStarterPanel(props) {
     h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", height: "22px", padding: "0 2px" } },
       h("div", { style: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0 } },
         h("span", { style: { fontSize: "11.5px", fontWeight: 500, color: "var(--dsw-alias-label-tertiary, #9aa0aa)" } }, "快捷分析"),
+        isSessionCollapsed ? h("span", { style: { fontSize: "11px", color: "#94a3b8" } }, "已折叠 · 仅本次会话") : null,
         toast ? h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-secondary, #64748b)" } }, toast) : null
       ),
-      h("div", { style: { display: "flex", alignItems: "center", gap: "2px", flex: "none" } },
-        h("button", { type: "button", "data-dv-action": "config", onClick: () => setSettingsOpen(true), title: "配置快捷卡片（图标与浅色配色）", "aria-label": "配置快捷卡片", className: "dvsc-icon-btn" }, gearIcon),
-        h("button", { type: "button", "data-dv-action": "hide", onClick: hideAll, title: "关闭卡片（可在数据源设置中重新开启）", "aria-label": "关闭卡片", className: "dvsc-icon-btn" }, closeIcon)
+      h("div", { style: { display: "flex", alignItems: "center", gap: "4px", flex: "none" } },
+        h("button", { type: "button", "data-dv-action": "collapse-session", onClick: () => setCollapsedFor(isSessionCollapsed ? null : currentSessionKey), title: isSessionCollapsed ? "展开卡片（仅当前会话）" : "折叠卡片（仅当前会话生效，不影响其他新建会话）", "aria-label": isSessionCollapsed ? "展开当前会话卡片" : "折叠当前会话卡片", className: "dvsc-icon-btn" }, foldIcon(isSessionCollapsed)),
+        h("button", { type: "button", "data-dv-action": "config", onClick: () => setSettingsOpen(true), title: "设置快捷卡片（名称、图标、配色、提示词）", "aria-label": "设置快捷卡片", className: "dvsc-icon-btn" }, gearIcon),
+        h(DvConfirmDeleteButton, {
+          fixedWidth: true, size: 28, radius: UI_TOKENS.radius.sm, timeoutMs: 3500,
+          label: "关闭卡片显示", title: "关闭显示（所有新建会话都不再显示；点两次确认，可在左侧数说面板「卡片」设置中重新开启）",
+          icon: closeIcon, confirmContent: "?",
+          onConfirm: () => { void hideAll(); },
+          idleStyle: { background: "transparent", border: "1px solid transparent", color: "#64748b", boxShadow: "none" },
+          buttonProps: { "data-dv-action": "hide", "aria-label": "关闭卡片" },
+        })
       )
     ),
-    h("div", { "data-dv-chips-row": "1", title: "点胶囊文字填入输入框修改，点右侧箭头一键直接运行", style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "9px" } },
+    !isSessionCollapsed ? h("div", { "data-dv-chips-row": "1", title: "点胶囊文字填入输入框修改，点右侧箭头一键直接运行", style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "9px" } },
       cards.map((card, cIdx) => {
         const icEntry = getCardIconEntry(resolveCardIcon(card.icon, cIdx));
         const pal = getCardColorEntry(resolveCardColor(card.color, cIdx));
@@ -850,7 +864,7 @@ function DataVoiceStarterPanel(props) {
         );
         return h("div", {
           key: card.id, "data-dv-chip-card": card.id, className: "dvsc-pill",
-          style: { "--dvsc-hover-bg": pal.hoverBg, height: "35px", borderRadius: "18px", background: pal.bg, border: ("1px solid " + pal.border) }
+          style: { "--dvsc-hover-bg": pal.hoverBg, height: "35px", borderRadius: UI_TOKENS.radius.pill, background: pal.bg, border: (UI_TOKENS.borderWidth + " solid " + pal.border) }
         },
           h("button", {
             type: "button", "data-dv-card-id": card.id, "data-dv-action": "fill", className: "dvsc-pill-main",
@@ -867,9 +881,9 @@ function DataVoiceStarterPanel(props) {
           }, busyId === card.id ? h("span", { style: { fontSize: "12px" } }, "…") : runArrowIcon)
         );
       })
-    ),
+    ) : null,
     settingsOpen ? h("div", { style: { position: "fixed", inset: 0, zIndex: 10080, background: "rgba(15,23,42,0.38)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px" }, onClick: () => { setSettingsOpen(false); void refresh(); } },
-      h("div", { style: { width: "880px", maxWidth: "96vw", height: "min(86vh, 820px)", maxHeight: "88vh", display: "flex", flexDirection: "column", overflow: "hidden", background: "#f8fafc", color: "var(--dsw-alias-label-primary, #0f172a)", border: "1px solid rgba(15,23,42,0.08)", borderRadius: "16px", boxShadow: "0 24px 64px rgba(15,23,42,0.24)" }, onClick: (e) => e.stopPropagation() },
+      h("div", { style: { width: "880px", maxWidth: "96vw", height: "min(86vh, 820px)", maxHeight: "88vh", display: "flex", flexDirection: "column", overflow: "hidden", background: "#f8fafc", color: "var(--dsw-alias-label-primary, #0f172a)", border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, borderRadius: UI_TOKENS.radius.lg, boxShadow: "0 24px 64px rgba(15,23,42,0.24)" }, onClick: (e) => e.stopPropagation() },
 h(DataVoiceStarterSettings, { ctx, writer: props.writer, index, initialCards: cards, initialEnabled: enabled, inline: false, onClose: () => { setSettingsOpen(false); void refresh(); }, onSaved: (savedCards, savedEnabled) => { const nextCards = savedCards || cards; const enVal = savedEnabled !== false; localSaveGuardRef.current = { at: Date.now(), sig: cardSig(nextCards) }; refreshSeqRef.current += 1; setEnabledLocal(enVal); setIndex((prev) => Object.assign({}, prev || {}, { starterCardsEnabled: enVal, starterCards: JSON.stringify(nextCards) })); } }),
       ),
     ) : null,

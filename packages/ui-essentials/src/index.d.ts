@@ -27,3 +27,8 @@ export declare const PICKER_TAB_DEFS: IconPickerTabDef[];
 export declare function bindPopoverOutsideDismiss(doc: Pick<Document, "addEventListener" | "removeEventListener"> | null | undefined, isInsideTarget: (target: EventTarget | null) => boolean, onDismiss: () => void): () => void;
 export interface IconColorPanelProps { icon?: string; color?: string; onChange?: (patch: { icon?: string; color?: string }) => void; onClose?: () => void; closeOnSelectIcon?: boolean; closeOnSelectColor?: boolean; swatches?: ColorToken[]; recentLimit?: number; storageKey?: string }
 export declare function createIconColorPicker(React: any): { IconColorPanel: (props: IconColorPanelProps) => any; PICKER_TAB_DEFS: IconPickerTabDef[] };
+export interface UITokens { borderWidth: string; radius: { xs: string; sm: string; md: string; lg: string; pill: string }; color: Record<string, string> }
+export declare const UI_TOKENS: UITokens;
+export declare const CONFIRM_DELETE_CSS: string;
+export interface ConfirmDeleteButtonProps { onConfirm?: () => void; label?: string; title?: string; confirmTitle?: string; confirmContent?: any; compact?: boolean; size?: number; fixedWidth?: boolean; radius?: string; timeoutMs?: number; icon?: any; idleStyle?: Record<string, any>; buttonProps?: Record<string, any> }
+export declare function createConfirmDeleteButton(React: any): { ConfirmDeleteButton: (props: ConfirmDeleteButtonProps) => any; CONFIRM_DELETE_CSS: string };

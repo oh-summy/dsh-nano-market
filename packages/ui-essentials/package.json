@@ -28,6 +28,14 @@
     "./picker": {
       "types": "./src/index.d.ts",
       "default": "./src/picker.js"
+    },
+    "./tokens-ui": {
+      "types": "./src/index.d.ts",
+      "default": "./src/tokens-ui.js"
+    },
+    "./confirm-button": {
+      "types": "./src/index.d.ts",
+      "default": "./src/confirm-button.js"
     }
   },
   "scripts": {

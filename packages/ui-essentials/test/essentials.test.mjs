@@ -156,3 +156,68 @@ test("bindPopoverOutsideDismiss：点击内部不关闭，点击外部触发 onD
   off();
   assert.equal(listeners.mousedown, undefined);
 });
+
+import { UI_TOKENS, CONFIRM_DELETE_CSS, createConfirmDeleteButton } from "../src/index.js";
+
+test("UI_TOKENS 浅色系尺度：边框统一 1px、圆角尺度分明、浅色系选中色已定义，抖动 CSS 合法", () => {
+  assert.equal(UI_TOKENS.borderWidth, "1px");
+  assert.deepEqual(Object.values(UI_TOKENS.radius), ["6px", "8px", "10px", "16px", "999px"]);
+  assert.ok(UI_TOKENS.color.borderSoft.startsWith("rgba(15,23,42,"));
+  assert.equal(UI_TOKENS.color.brandSoftBg, "#eff6ff");
+  assert.ok(CONFIRM_DELETE_CSS.includes("@keyframes dvscConfirmShake"));
+});
+
+test("ConfirmDeleteButton：首击原地抖动+进入确认态不删，二次点击才执行；定时器超时复原；卸载清理定时器与监听无泄漏；点外部取消确认", async () => {
+  // 可控假定时器与假 document
+  const timers = new Map(); let tSeq = 0;
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => { const id = ++tSeq; timers.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  const docListeners = new Map();
+  const fakeDoc = { addEventListener: (t, fn) => { docListeners.set(t + "_" + fn.toString().length + "_" + Math.random(), fn); }, removeEventListener: (t, fn) => { for (const k of Array.from(docListeners.keys())) { if (docListeners.get(k) === fn) docListeners.delete(k); } } };
+  const prevDoc = globalThis.document;
+  globalThis.document = fakeDoc;
+  const hooks = [];
+  const effects = [];
+  let hookIdx = 0, cleanups = [];
+  const ReactMock = {
+    createElement: (type, props, ...children) => ({ type, props: Object.assign({}, props || {}, { children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }) }),
+    useState: (init) => { const i = hookIdx++; if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init; const set = (v) => { hooks[i] = typeof v === "function" ? v(hooks[i]) : v; }; return [hooks[i], set]; },
+    useRef: (init) => { const i = hookIdx++; if (!(i in hooks)) hooks[i] = { current: init }; return hooks[i]; },
+    useEffect: (fn) => { const i = hookIdx++; effects.push({ i, fn }); },
+  };
+  const runEffects = () => { const list = effects.splice(0); for (const e of list) { if (!hooks["ef" + e.i]) { const c = e.fn(); hooks["ef" + e.i] = true; cleanups.push(c); } } };
+  const { ConfirmDeleteButton } = createConfirmDeleteButton(ReactMock);
+  try {
+    let deleted = 0;
+    const mk = () => { hookIdx = 0; return ConfirmDeleteButton({ onConfirm: () => { deleted++; }, label: "删除卡片", compact: false }); };
+    let btn = mk(); runEffects();
+    assert.equal(btn.props["data-confirm-state"], "idle");
+    btn.props.onClick({ stopPropagation: () => {} });
+    assert.equal(deleted, 0, "第一次点击绝不执行删除");
+    btn = mk();
+    assert.equal(btn.props["data-confirm-state"], "confirming");
+    assert.equal(btn.props.children[0].props.className, "dvsc-shake-run", "确认态带原地抖动动画类");
+    assert.ok(JSON.stringify(btn.props.children).includes("确认?"), "确认态显示确认问号文案");
+    // 超时自动复原
+    for (const [id, t] of Array.from(timers.entries())) { timers.delete(id); t.fn(); }
+    btn = mk();
+    assert.equal(btn.props["data-confirm-state"], "idle", "超时后自动复原为普通态");
+    // 第一次点击后点第二次真正删除
+    btn.props.onClick({ stopPropagation: () => {} });
+    btn = mk();
+    btn.props.onClick({ stopPropagation: () => {} });
+    assert.equal(deleted, 1, "第二次点击真正执行删除");
+    assert.equal(timers.size, 0, "确认删除后定时器已清除");
+    // 再进确认态然后模拟组件卸载 -> 所有定时器与监听清理
+    btn = mk();
+    btn.props.onClick({ stopPropagation: () => {} });
+    assert.equal(timers.size, 1);
+    cleanups.forEach((c) => { if (typeof c === "function") c(); });
+    assert.equal(timers.size, 0, "卸载时定时器全部清理，无内存泄漏");
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});

@@ -1,3 +1,4 @@
+import { UI_TOKENS } from "./tokens-ui.js";
 import { ICON_LIBRARY, ICON_CATEGORIES, searchIcons } from "./icons.js";
 import { CARD_COLOR_PALETTE } from "./palette.js";
 import { resolveCardIcon, resolveCardColor, getCardIconEntry, getCardColorEntry } from "./resolver.js";
@@ -88,7 +89,7 @@ export function createIconColorPicker(React) {
         return h("button", {
           key: c.id, type: "button", title: c.label, "aria-label": "配色：" + c.label, "data-dv-color-swatch": c.id,
           onClick: () => pickColor(c.id),
-          style: { width: "20px", height: "20px", borderRadius: "5px", cursor: "pointer", background: bgVal, border: bdVal, boxShadow: selected ? ("0 0 0 1.5px #f8fafc, 0 0 0 3.5px #2563eb") : "none", boxSizing: "border-box", padding: 0, flex: "none" },
+          style: { width: "20px", height: "20px", borderRadius: UI_TOKENS.radius.xs, cursor: "pointer", background: bgVal, border: bdVal, boxShadow: selected ? ("0 0 0 1.5px #f8fafc, 0 0 0 3.5px #2563eb") : "none", boxSizing: "border-box", padding: 0, flex: "none" },
         });
       }),
       h("span", { style: { fontSize: "11px", color: "#64748b", marginLeft: "3px", flex: "none" } }, pal.label),
@@ -102,7 +103,7 @@ export function createIconColorPicker(React) {
           return h("button", {
             key: t.id, type: "button", title: t.title, "data-dv-icon-tab": t.id, "aria-label": "图标分类：" + t.title,
             onClick: () => { setTab(t.id); setQuery(""); },
-            style: { height: "24px", padding: "0 8px", borderRadius: "12px", border: "1px solid " + (active ? "#2563eb" : "rgba(15,23,42,0.1)"), background: active ? "#2563eb" : "#fff", color: active ? "#ffffff" : "#475569", fontSize: "11.5px", fontWeight: active ? 600 : 500, cursor: "pointer", whiteSpace: "nowrap", flex: "none", fontFamily: "inherit", boxSizing: "border-box" },
+            style: { height: "24px", padding: "0 9px", borderRadius: UI_TOKENS.radius.pill, border: UI_TOKENS.borderWidth + " solid " + (active ? UI_TOKENS.color.brandSoftBorder : UI_TOKENS.color.borderSoft), background: active ? UI_TOKENS.color.brandSoftBg : UI_TOKENS.color.surface, color: active ? UI_TOKENS.color.brandSoftText : UI_TOKENS.color.textMuted, fontSize: "11.5px", fontWeight: active ? 600 : 500, cursor: "pointer", whiteSpace: "nowrap", flex: "none", fontFamily: "inherit", boxSizing: "border-box" },
           }, t.label);
         })
       ),
@@ -111,17 +112,17 @@ export function createIconColorPicker(React) {
         onChange: (e) => setQuery(e.target.value),
         placeholder: "搜索图标…",
         "aria-label": "搜索图标",
-        style: { width: "122px", flex: "none", height: "25px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.13)", background: "#fff", color: "#1f2328", fontSize: "11.5px", fontFamily: "inherit", outline: "none", boxSizing: "border-box" },
+        style: { width: "122px", flex: "none", height: "25px", padding: "0 8px", borderRadius: UI_TOKENS.radius.sm, border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderBase, background: "#fff", color: UI_TOKENS.color.textMain, fontSize: "11.5px", fontFamily: "inherit", outline: "none", boxSizing: "border-box" },
       })
     );
 
-    const gridNode = h("div", { "data-dv-picker-icon-grid": "1", style: { maxHeight: "176px", overflowY: "auto", display: "grid", gridTemplateColumns: "repeat(auto-fill, 30px)", gap: "4px", alignContent: "start", padding: "5px", borderRadius: "8px", background: "#fff", border: "1px solid rgba(15,23,42,0.07)" } },
+    const gridNode = h("div", { "data-dv-picker-icon-grid": "1", style: { maxHeight: "176px", overflowY: "auto", display: "grid", gridTemplateColumns: "repeat(auto-fill, 30px)", gap: "4px", alignContent: "start", padding: "5px", borderRadius: UI_TOKENS.radius.sm, background: "#fff", border: UI_TOKENS.borderWidth + " solid " + UI_TOKENS.color.borderSoft } },
       list.length ? list.map((ic) => {
         const sel = ic.id === iconId;
         return h("button", {
           key: ic.id, type: "button", title: ic.label, "aria-label": "图标：" + ic.label, "data-dv-icon-pick": ic.id,
           onClick: () => pickIcon(ic.id),
-          style: { width: "30px", height: "30px", boxSizing: "border-box", borderRadius: "7px", cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, background: sel ? selIconBg : "#fff", border: sel ? ("1.5px solid " + accentRing) : "1px solid rgba(15,23,42,0.05)" },
+          style: { width: "30px", height: "30px", boxSizing: "border-box", borderRadius: UI_TOKENS.radius.sm, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0, background: sel ? selIconBg : "#fff", border: UI_TOKENS.borderWidth + " solid " + (sel ? accentRing : UI_TOKENS.color.borderMuted), boxShadow: sel ? ("0 0 0 2px " + UI_TOKENS.color.brandRing) : "none" },
         }, miniSvg(ic, 16, sel ? selIconAccent : "#475569"));
       }) : h("div", { style: { gridColumn: "1 / -1", fontSize: "12px", color: "#94a3b8", padding: "10px 6px" } }, "没有匹配的图标，换个关键词试试")
     );

@@ -107,3 +107,16 @@ const whiteChip = getCardColorEntry("white");   // { bg: "#ffffff", ... }
 
 ### 内联进纯 JS 客户端包（如 `lib/client.js` 非模块打包脚本）
 读取 `src/icons.js`、`src/palette.js`、`src/resolver.js`，剥离 `import ... from "./..."` 行与 `export ` 前缀，按顺序拼进模块工厂作用域即可（顶层标识符已设计为互不冲突）。数说插件 `scripts/build-client.mjs` 即采用此方式。
+
+## 视觉统一 Token（`tokens-ui.js`）与通用二次确认按钮（`confirm-button.js`）
+
+- **`UI_TOKENS`**：统一浅色系设计尺度，避免各插件边框粗细（1px / 1.5px / 2px）和圆角（6/7/8/12px）混用：
+  - `borderWidth: "1px"`（所有边框宽度统一 `1px`）；
+  - `radius`：`xs="6px"`（小色块/徽章）、`sm="8px"`（按钮/输入框/宫格格子）、`md="10px"`（卡片/面板/托盘）、`lg="16px"`（大弹窗）、`pill="999px"`（胶囊/chip/分类胶囊）；
+  - `color`：`borderSoft` / `borderBase`（浅色系边框与分割线色）、`brandSoftBg` / `brandSoftBorder` / `brandSoftText`（浅蓝底选中态，保持浅色系但一眼区分选中）、`dangerBg` / `dangerBorder`（二次确认浅红底与描边）。
+- **`createConfirmDeleteButton(React)` → `ConfirmDeleteButton` + `CONFIRM_DELETE_CSS`**（所有删除/关闭类操作的统一二次确认交互）：
+  - 第一次点击：按钮原地播放 `dvscShake` 抖动动画（内层元素 key 重挂载保证连续触发重播），按钮变为浅红底 + `?`（`compact` 模式）或 `确认?` / 自定义 `confirmContent` 提示；**此时绝不执行删除**；
+  - 第二次点击：才真正调用 `onConfirm()`；
+  - 防误触复原：超时（默认 3 秒，`timeoutMs` 可调）自动复原，或点击按钮外部空白处自动取消确认（不拦截其他点击）；
+  - **资源安全**：`setTimeout` 定时器在确认、超时、取消、组件卸载时全部清理；外部点击 `mousedown` 监听通过 `bindPopoverOutsideDismiss` 在 `useEffect` cleanup 中解绑——无定时器泄漏、无监听器累积。
+  - 注意：使用该组件时必须把 `CONFIRM_DELETE_CSS` 拼进页面 `<style>`（如数说的 `hudCss`）以包含抖动动画样式。

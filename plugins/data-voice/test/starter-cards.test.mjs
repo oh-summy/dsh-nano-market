@@ -279,7 +279,7 @@ function findButtonsByText(node, label) {
   return out;
 }
 
-test('快捷胶囊图标库与浅色系配色板：48 枚图标、12 种浅色、normalize 保留并兜底 icon/color', async () => {
+test('快捷胶囊图标库与浅色系配色板：96 枚共享图标、14 种配色（含原生与纯白）、normalize 保留并兜底 icon/color', async () => {
   const iconsMod = await import(pathToFileURL(path.join(rootDir, 'client-src/starter-icons.mjs')).href);
   assert.equal(iconsMod.CARD_ICON_LIBRARY.length, 96, '共享基础包 96 款图标');
   assert.equal(iconsMod.CARD_COLOR_PALETTE.length, 14, '原生与白底 2 款 + 浅色系 12 款 = 14 款');
@@ -349,12 +349,13 @@ test('起始卡片组件探针（真实 lib/client.js · 方向二图标胶囊�
   assert.equal(env.submitCalls.length, 1, '点箭头触发官方 submit 直接发送');
 
   const closeBtns = [];
-  walk(panel.tree(), (n) => { if (n.props && n.props['data-dv-action'] === 'hide') closeBtns.push(n); });
-  assert.ok(closeBtns.length >= 1);
-  await closeBtns[0].props.onClick();
-  assert.equal(panel.tree(), null, '关闭后组件返回 null');
+  walk(panel.tree(), (n) => { if (n.props && (n.props['data-dv-action'] === 'hide' || (n.props.buttonProps && n.props.buttonProps['data-dv-action'] === 'hide'))) closeBtns.push(n); });
+  assert.ok(closeBtns.length >= 1, '右上角有带二次确认的全局关闭按钮');
+  assert.ok(!env.settingsUpdates.some((p) => p.starterCardsEnabled === false), '未确认前绝不写入全局关闭');
+  closeBtns[0].props.onConfirm();
   await new Promise((r) => setTimeout(r, 5));
-  assert.ok(env.settingsUpdates.some((p) => p.starterCardsEnabled === false));
+  assert.equal(panel.tree(), null, '二次确认执行全局关闭后组件返回 null');
+  assert.ok(env.settingsUpdates.some((p) => p.starterCardsEnabled === false), '确认后持久化写入 starterCardsEnabled=false（所有新建会话不显示）');
 });
 
 test('保存卡片配色防旧快照回滚回归测试：后端 index.json 尚未追平时，乐观新色不被 refresh 旧快照覆盖', async (t) => {
