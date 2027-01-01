@@ -150,6 +150,33 @@ test("跨源同名表命名空间隔离：demo.orders 与 builtin.orders 各自�
   assert.ok(sink[1].content[0].text.includes("【表 orders 正式规则】（sourceId=srcB）") && sink[1].content[0].text.includes("srcB-UNIQUE-MARK"));
 });
 
+test("非 SQL 源内存库跨表并集载入：指定 tableId 查主表、queries 里跨表引用子表也能全部成功，且普通列名错误不乱加误导提示", async (t) => {
+  const dir = useTempDir(t);
+  const csvDir = path.join(dir, "csvs");
+  fs.mkdirSync(csvDir, { recursive: true });
+  fs.writeFileSync(path.join(csvDir, "orders.csv"), "order_id,pay\n1,100\n2,200\n", "utf8");
+  fs.writeFileSync(path.join(csvDir, "refunds.csv"), "refund_id,order_id,amt\nr1,1,30\n", "utf8");
+  const store = new DataVoiceStore(dir);
+  const sourceId = "csv_union_src";
+  await store.addSource({ id: sourceId, kind: "local", name: "CSV并集测试", visibility: "personal", owner: "u", params: { rootPath: csvDir }, createdAt: "" });
+  const query = createDataVoiceTools({ store, tenant: "default" }).find((x) => x.name === "datavoice_query");
+
+  const r = await query.execute({
+    sourceId,
+    tableId: "orders",
+    queries: [
+      { name: "join_all", sql: "SELECT COUNT(*) AS cnt FROM orders o LEFT JOIN refunds r ON o.order_id = r.order_id" },
+      { name: "bad_col", sql: "SELECT non_existent_col FROM orders" },
+      { name: "bad_tbl", sql: "SELECT * FROM missing_table_xyz" },
+    ],
+  });
+  const byName = Object.fromEntries(r.results.map((x) => [x.name, x]));
+  assert.equal(byName.join_all.error, undefined, "跨表 JOIN 不应报 no such table（已自动并集载入）: " + byName.join_all.error);
+  assert.equal(byName.join_all.rows[0].cnt, 2);
+  assert.ok(byName.bad_col.error && !byName.bad_col.error.includes("仅载入了部分表") && !byName.bad_col.error.includes("已载入表"), "普通列名拼写错误不附带误导性表载入后缀: " + byName.bad_col.error);
+  assert.ok(byName.bad_tbl.error && /已载入表|源内可用 tableId/.test(byName.bad_tbl.error) && byName.bad_tbl.error.includes("orders"), "真正的表未找到错误应清晰列出可用表名: " + byName.bad_tbl.error);
+});
+
 test("Skill 脚本支持 --input - 直接读 stdin JSON 数组（与 --help 承诺一致，无需写临时 CSV）", () => {
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const metricScript = path.join(root, "skills/datavoice-analysis/scripts/metric_calc.mjs");

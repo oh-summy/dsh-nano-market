@@ -5983,7 +5983,21 @@ async function querySourceData(deps, args) {
 		let targetIds = [];
 		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
 		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 12).map((r) => r.tableId);
+		let allRefs = null;
+		try {
+			allRefs = await adapter.listTables(cfg);
+		} catch {
+			allRefs = null;
+		}
+		const sqlCands = [];
+		if (args?.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) sqlCands.push(t);
+		if (Array.isArray(args?.queries)) for (const q of args.queries) {
+			const sql = q && typeof q === "object" ? String(q.sql || "") : "";
+			if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) sqlCands.push(t);
+		}
+		if (!targetIds.length && allRefs) targetIds = allRefs.slice(0, 12).map((r) => r.tableId);
+		for (const c of sqlCands) if (!targetIds.includes(c)) targetIds.push(c);
+		targetIds = targetIds.slice(0, 30);
 		const resolved = await resolveCanonicalTableIds(adapter, cfg, targetIds);
 		let canonicalTargets = Array.from(new Set(resolved.canonical));
 		let truncatedTables = false;
@@ -6021,7 +6035,8 @@ async function querySourceData(deps, args) {
 			loadErrors.push("表 " + tid + " 载入样本失败: " + String(e?.message || e).slice(0, 120));
 		}
 		const results = [];
-		const defaultTargets = !args.tableId && !args.tables && canonicalTargets.length < 20 ? "（本次未指定 tableId，仅载入了部分表：" + canonicalTargets.map((x) => x.split(".").pop()).join("、") + "；如需跨全源查表请传 tableId 或 tables）" : "";
+		const loadedLabel = canonicalTargets.map((x) => x.split(".").pop()).join("、");
+		const makeScopeHint = (errText) => /no such table/i.test(errText) ? "（本次内存库已载入表：" + loadedLabel + "；如需跨更多表查询请在 tables 参数中显式指定）" : "";
 		for (const t of sqlTasks) try {
 			const clean = assertReadOnlySql(t.sql, "sqlite");
 			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
@@ -6037,7 +6052,8 @@ async function querySourceData(deps, args) {
 				...isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}
 			});
 		} catch (e) {
-			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
+			const baseMsg = String(e?.message || e).slice(0, 180);
+			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : makeScopeHint(baseMsg);
 			results.push({
 				label: t.label,
 				name: t.label,

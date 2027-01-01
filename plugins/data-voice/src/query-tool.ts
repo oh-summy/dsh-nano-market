@@ -18,6 +18,7 @@ import { runClickhouseReadOnlyQuery } from "./adapters/clickhouse.js";
 import { assertReadOnlySql, toLossless, quoteIdent, renderMarkdownTable, clampLimit, maskLiteralsKeepLen, wrapSqlWithLimit } from "./sql-util.js";
 import { buildQueryRulesContext } from "./rule-context.js";
 import { buildOfflineMissingRules } from "./rule-context.js";
+import { extractSqlTableCandidates } from "./rule-context.js";
 import { getSessionRuleLedger, ruleKeySource, ruleKeyTable, runWithSessionRuleLock, buildRuleDeferMessage, sessionIdOfAgent } from "./session-rule-ledger.js";
 
 export { assertReadOnlySql, toLossless };
@@ -262,10 +263,20 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
     let targetIds: string[] = [];
     if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
     else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-    if (!targetIds.length) {
-      const refs = await adapter.listTables(cfg);
-      targetIds = refs.slice(0, 12).map((r) => r.tableId);
+    let allRefs: Array<{ tableId: string }> | null = null;
+    try { allRefs = await adapter.listTables(cfg); } catch { allRefs = null; }
+    // 显式传了 tableId/tables 时，SQL/queries 里跨表引用的表也一并并集载入内存库（避免跨表 SQL 报假 no such table）
+    const sqlCands: string[] = [];
+    if (args?.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) sqlCands.push(t);
+    if (Array.isArray(args?.queries)) {
+      for (const q of args.queries) {
+        const sql = q && typeof q === "object" ? String((q as Record<string, unknown>).sql || "") : "";
+        if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) sqlCands.push(t);
+      }
     }
+    if (!targetIds.length && allRefs) targetIds = allRefs.slice(0, 12).map((r) => r.tableId);
+    for (const c of sqlCands) { if (!targetIds.includes(c)) targetIds.push(c); }
+    targetIds = targetIds.slice(0, 30);
     const resolved = await resolveCanonicalTableIds(adapter, cfg, targetIds);
     // 安全：绝不回退使用未通过解析的原始 targetIds（防路径穿越或任意文件读取）；未匹配的表名已在 loadErrors 给出明确原因
     let canonicalTargets = Array.from(new Set(resolved.canonical));
@@ -299,7 +310,8 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
       }
     }
     const results: ResultSetItem[] = [];
-    const defaultTargets = !args.tableId && !args.tables && canonicalTargets.length < 20 ? "（本次未指定 tableId，仅载入了部分表：" + canonicalTargets.map((x) => x.split(".").pop()).join("、") + "；如需跨全源查表请传 tableId 或 tables）" : "";
+    const loadedLabel = canonicalTargets.map((x) => x.split(".").pop()).join("、");
+    const makeScopeHint = (errText: string) => (/no such table/i.test(errText) ? ("（本次内存库已载入表：" + loadedLabel + "；如需跨更多表查询请在 tables 参数中显式指定）") : "");
     for (const t of sqlTasks) {
       try {
         const clean = assertReadOnlySql(t.sql, "sqlite");
@@ -313,7 +325,8 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
           ...(isSample ? { scopeNote: hitTrunc ? makeSampleScopeNote(hitTrunc, maxScan) : "本次载入表数量超过单次上限（仅部分表载入内存），统计并非全表精确结果。" } : {}),
         });
       } catch (e) {
-        const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
+        const baseMsg = String((e as Error)?.message || e).slice(0, 180);
+        const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : makeScopeHint(baseMsg);
         results.push({ label: t.label, name: t.label, columns: [], rows: [], rowCount: 0, scope: "sample", error: String((e as Error)?.message || e).slice(0, 180) + extraHint });
       }
     }
